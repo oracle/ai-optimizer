@@ -29,6 +29,59 @@ variable "optimizer_branch" {
   default     = ""
 }
 
+variable "optimizer_authentication" {
+  description = "Authentication authority: OCI IAM OIDC, an externally managed OIDC provider, or Oracle database accounts."
+  type        = string
+  default     = "oci_oidc"
+  validation {
+    condition     = contains(["oci_oidc", "external_oidc", "local_database"], var.optimizer_authentication)
+    error_message = "optimizer_authentication must be 'oci_oidc', 'external_oidc', or 'local_database'."
+  }
+}
+
+variable "external_oidc_issuer" {
+  description = "Exact token issuer for an externally managed OIDC provider."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_discovery_url" {
+  description = "Optional OIDC discovery endpoint. Defaults to the issuer's well-known OpenID configuration URL."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_audience" {
+  description = "Audience required in external OIDC access tokens for AI Optimizer Server."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_required_scopes" {
+  description = "Scopes required in external OIDC access tokens."
+  type        = set(string)
+  default     = []
+}
+
+variable "external_oidc_admin_subject" {
+  description = "Exact external OIDC subject mapped to the reserved AI Optimizer Admin."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_client_id" {
+  description = "Confidential OIDC client identifier used by the Streamlit client."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_client_secret" {
+  description = "Confidential OIDC client secret used by the Streamlit client."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
 check "optimizer_branch_required" {
   assert {
     condition     = var.optimizer_version != "Branch" || var.optimizer_branch != ""

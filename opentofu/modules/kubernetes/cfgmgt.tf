@@ -18,6 +18,7 @@ locals {
     db_username              = var.db_conn.username
     db_password              = var.db_conn.password
     db_service               = var.db_conn.service
+    oidc_enabled             = var.oidc_issuer != ""
     oidc_client_secret       = var.oidc_client_secret
     deploy_buildkit          = var.byo_ocir_url == ""
     deploy_optimizer         = var.deploy_optimizer

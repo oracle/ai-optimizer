@@ -68,6 +68,93 @@ def _admin_database_identity(app_settings: Settings) -> str | None:
     return app_settings.db_username.upper()
 
 
+def _configured_admin(app_settings: Settings) -> tuple[str | None, str, str | None, str | None]:
+    return (
+        _admin_database_identity(app_settings),
+        "OIDC" if app_settings.auth_mode == "oidc" else "DATABASE_END_USER",
+        app_settings.oidc_issuer if app_settings.auth_mode == "oidc" else None,
+        app_settings.oidc_admin_subject if app_settings.auth_mode == "oidc" else None,
+    )
+
+
+def _is_existing_admin(user: tuple, authority: tuple) -> bool:
+    user_id, auth_source, database_username, issuer, subject, role, status = user
+    if bytes(user_id) != ADMIN_USER_ID.bytes or role != "ADMIN" or status != "ACTIVE":
+        return False
+    if authority[0] == "OIDC":
+        return (auth_source, database_username, issuer, subject) == (
+            "OIDC",
+            None,
+            authority[4],
+            authority[5],
+        )
+    return auth_source == "DATABASE_END_USER" and database_username is not None and issuer is None and subject is None
+
+
+async def _migrate_pristine_authority(
+    conn: oracledb.AsyncConnection,
+    existing: tuple,
+    expected: tuple,
+    app_settings: Settings,
+) -> bool:
+    if existing[1:4] != expected[1:4]:
+        return False
+    for table in ("aio_users", "aio_auth_sessions", "aio_auth_audit"):
+        await execute_sql(conn, f"LOCK TABLE {table} IN EXCLUSIVE MODE")
+    users = await execute_sql(
+        conn,
+        "SELECT user_id, auth_source, database_username, issuer, subject, role, status "
+        "FROM aio_users ORDER BY user_id FETCH FIRST 2 ROWS ONLY",
+        max_rows=2,
+    )
+    if not users or len(users) != 1 or not _is_existing_admin(users[0], existing):
+        return False
+    activity = await execute_sql(
+        conn,
+        "SELECT (SELECT COUNT(*) FROM aio_auth_sessions), (SELECT COUNT(*) FROM aio_auth_audit) FROM dual",
+        max_rows=1,
+    )
+    if activity != [(0, 0)]:
+        return False
+
+    await execute_sql(
+        conn,
+        "UPDATE aio_auth_authority SET auth_mode = :auth_mode, schema_version = :schema_version, "
+        "database_identity = :database_identity, application_schema = :application_schema, "
+        "oidc_issuer = :oidc_issuer, oidc_admin_subject = :oidc_admin_subject, "
+        "last_validated = SYSTIMESTAMP WHERE authority_id = 1",
+        dict(
+            zip(
+                (
+                    "auth_mode",
+                    "schema_version",
+                    "database_identity",
+                    "application_schema",
+                    "oidc_issuer",
+                    "oidc_admin_subject",
+                ),
+                expected,
+                strict=True,
+            )
+        ),
+    )
+    database_username, auth_source, issuer, subject = _configured_admin(app_settings)
+    await execute_sql(
+        conn,
+        "UPDATE aio_users SET auth_source = :auth_source, database_username = :database_username, "
+        "issuer = :issuer, subject = :subject, last_login = NULL, updated = SYSTIMESTAMP "
+        "WHERE user_id = :user_id",
+        {
+            "user_id": ADMIN_USER_ID.bytes,
+            "auth_source": auth_source,
+            "database_username": database_username,
+            "issuer": issuer,
+            "subject": subject,
+        },
+    )
+    return True
+
+
 def _auth_user_from_row(row: tuple) -> AuthUser:
     return AuthUser(
         user_id=UUID(bytes=bytes(row[0])),
@@ -422,70 +509,76 @@ async def cleanup_expired_sessions(batch_size: int = SESSION_CLEANUP_BATCH_SIZE)
 
 async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
     """Bind an uninitialized CORE schema to the configured deployment authority."""
-    admin_database_identity = _admin_database_identity(app_settings)
+    admin_database_identity, auth_source, issuer, subject = _configured_admin(app_settings)
     identity = await authority_identity()
     expected = _configured_authority(app_settings, identity)
     pool = require_core_pool()
     async with pool.acquire() as conn:
-        rows = await execute_sql(
-            conn,
-            "SELECT auth_mode, schema_version, database_identity, application_schema, "
-            "oidc_issuer, oidc_admin_subject, initialized, last_validated "
-            "FROM aio_auth_authority",
-            max_rows=2,
-        )
-        if rows:
-            existing = tuple(rows[0][:6]) if len(rows) == 1 else ()
-            if existing != expected:
-                raise ValueError("Authentication authority does not match the configured deployment")
-        else:
+        previous_autocommit = conn.autocommit
+        conn.autocommit = False
+        try:
+            rows = await execute_sql(
+                conn,
+                "SELECT auth_mode, schema_version, database_identity, application_schema, "
+                "oidc_issuer, oidc_admin_subject, initialized, last_validated "
+                "FROM aio_auth_authority FOR UPDATE",
+                max_rows=2,
+            )
+            if rows:
+                existing = tuple(rows[0][:6]) if len(rows) == 1 else ()
+                if existing != expected and not await _migrate_pristine_authority(
+                    conn, existing, expected, app_settings
+                ):
+                    raise ValueError("Authentication authority does not match the configured deployment")
+            else:
+                await execute_sql(
+                    conn,
+                    "INSERT INTO aio_auth_authority (authority_id, auth_mode, schema_version, "
+                    "database_identity, application_schema, oidc_issuer, oidc_admin_subject) "
+                    "VALUES (1, :auth_mode, :schema_version, :database_identity, :application_schema, "
+                    ":oidc_issuer, :oidc_admin_subject)",
+                    dict(
+                        zip(
+                            (
+                                "auth_mode",
+                                "schema_version",
+                                "database_identity",
+                                "application_schema",
+                                "oidc_issuer",
+                                "oidc_admin_subject",
+                            ),
+                            expected,
+                            strict=True,
+                        )
+                    ),
+                )
+
             await execute_sql(
                 conn,
-                "INSERT INTO aio_auth_authority (authority_id, auth_mode, schema_version, "
-                "database_identity, application_schema, oidc_issuer, oidc_admin_subject) "
-                "VALUES (1, :auth_mode, :schema_version, :database_identity, :application_schema, "
-                ":oidc_issuer, :oidc_admin_subject)",
-                dict(
-                    zip(
-                        (
-                            "auth_mode",
-                            "schema_version",
-                            "database_identity",
-                            "application_schema",
-                            "oidc_issuer",
-                            "oidc_admin_subject",
-                        ),
-                        expected,
-                        strict=True,
-                    )
-                ),
+                "MERGE INTO aio_users target USING (SELECT :user_id user_id FROM dual) source "
+                "ON (target.user_id = source.user_id) "
+                "WHEN NOT MATCHED THEN INSERT (user_id, username, auth_source, database_username, "
+                "issuer, subject, display_name, role, status) VALUES (:user_id, 'Admin', :auth_source, "
+                ":database_username, :issuer, :subject, 'Admin', 'ADMIN', 'ACTIVE')",
+                {
+                    "user_id": ADMIN_USER_ID.bytes,
+                    "auth_source": auth_source,
+                    "database_username": admin_database_identity,
+                    "issuer": issuer,
+                    "subject": subject,
+                },
             )
-
-        auth_source = "OIDC" if app_settings.auth_mode == "oidc" else "DATABASE_END_USER"
-        issuer = app_settings.oidc_issuer if app_settings.auth_mode == "oidc" else None
-        subject = app_settings.oidc_admin_subject if app_settings.auth_mode == "oidc" else None
-        await execute_sql(
-            conn,
-            "MERGE INTO aio_users target USING (SELECT :user_id user_id FROM dual) source "
-            "ON (target.user_id = source.user_id) "
-            "WHEN NOT MATCHED THEN INSERT (user_id, username, auth_source, database_username, "
-            "issuer, subject, display_name, role, status) VALUES (:user_id, 'Admin', :auth_source, "
-            ":database_username, :issuer, :subject, 'Admin', 'ADMIN', 'ACTIVE')",
-            {
-                "user_id": ADMIN_USER_ID.bytes,
-                "auth_source": auth_source,
-                "database_username": admin_database_identity,
-                "issuer": issuer,
-                "subject": subject,
-            },
-        )
-        await conn.commit()
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            conn.autocommit = previous_autocommit
     return await verify_authority(app_settings)
 
 
 async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
     """Verify immutable authority, Admin identity, and session hygiene."""
-    admin_database_identity = _admin_database_identity(app_settings)
     identity = await authority_identity()
     expected = _configured_authority(app_settings, identity)
     pool = require_core_pool()
@@ -509,12 +602,7 @@ async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
             {"user_id": ADMIN_USER_ID.bytes},
             max_rows=1,
         )
-        expected_admin = (
-            admin_database_identity,
-            "OIDC" if app_settings.auth_mode == "oidc" else "DATABASE_END_USER",
-            app_settings.oidc_issuer if app_settings.auth_mode == "oidc" else None,
-            app_settings.oidc_admin_subject if app_settings.auth_mode == "oidc" else None,
-        )
+        expected_admin = _configured_admin(app_settings)
         if not admin_rows or tuple(admin_rows[0]) != expected_admin:
             raise ValueError("Reserved Admin identity does not match authentication authority")
         await execute_sql(

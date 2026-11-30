@@ -83,6 +83,24 @@ infrastructure   = "VM"
 EOF
 ```
 
+### Authentication
+
+`optimizer_authentication` selects one authority:
+
+- `oci_oidc` provisions OCI IAM OIDC and is the default;
+- `external_oidc` consumes an existing OIDC registration;
+- `local_database` uses Oracle database accounts.
+
+For external OIDC, provide the issuer, audience, required scopes, Admin subject, confidential client ID, and client secret through the `external_oidc_*` variables. The provider must issue signed JWT access tokens for the configured audience. AI Optimizer does not deploy or manage the provider.
+
+Register `https://<client-host>/oauth2callback` as both the callback and post-logout redirect with the provider. The generated OCI secret or supplied external secret is stored in OpenTofu state, so protect state and plan artifacts.
+
+With `local_database`, retrieve the sensitive Client login after apply:
+
+```bash
+tofu output -json optimizer_database_login
+```
+
 ### 3. Deploy
 
 ```bash
@@ -139,7 +157,7 @@ To use this infrastructure in another project:
    tofu apply
    ```
 
-The apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user is granted the application and becomes AI Optimizer Admin. The generated OAuth client secret is stored in OpenTofu state; protect state and plan artifacts.
+With the default `oci_oidc` selection, the apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user is granted the application and becomes AI Optimizer Admin.
 
 ## Testing
 

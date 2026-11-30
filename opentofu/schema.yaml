@@ -46,6 +46,18 @@ variableGroups:
       - optimizer_version
     visible: true
 
+  - title: "Authentication"
+    variables:
+      - optimizer_authentication
+      - external_oidc_issuer
+      - external_oidc_discovery_url
+      - external_oidc_audience
+      - external_oidc_required_scopes
+      - external_oidc_admin_subject
+      - external_oidc_client_id
+      - external_oidc_client_secret
+    visible: true
+
   #########################################################################
   # Infrastructure - Kubernetes
   #########################################################################
@@ -176,6 +188,89 @@ variables:
     enum:
       - "Stable"
       - "Experimental"
+
+  optimizer_authentication:
+    type: enum
+    title: "Authentication"
+    description: "OCI IAM is configured automatically. External OIDC consumes an existing provider registration. Local Database uses Oracle database accounts."
+    required: true
+    default: "oci_oidc"
+    enum:
+      - "oci_oidc"
+      - "external_oidc"
+      - "local_database"
+
+  external_oidc_issuer:
+    type: string
+    title: "External OIDC Issuer"
+    description: "Exact HTTPS issuer in the provider's access tokens."
+    required: true
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_discovery_url:
+    type: string
+    title: "External OIDC Discovery URL"
+    description: "Optional OpenID Provider configuration endpoint. Leave empty to derive it from the issuer."
+    required: false
+    default: ""
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_audience:
+    type: string
+    title: "External OIDC Audience"
+    description: "Audience required in access tokens issued for AI Optimizer Server."
+    required: true
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_required_scopes:
+    type: array
+    title: "External OIDC Required Scopes"
+    description: "Scopes required in access tokens, for example invoke:optimizer."
+    required: true
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_admin_subject:
+    type: string
+    title: "External OIDC Admin Subject"
+    description: "Exact immutable subject claim for the reserved AI Optimizer Admin."
+    required: true
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_client_id:
+    type: string
+    title: "External OIDC Client ID"
+    description: "Confidential web client registered for the AI Optimizer callback URL."
+    required: true
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
+
+  external_oidc_client_secret:
+    type: password
+    title: "External OIDC Client Secret"
+    description: "Secret for the confidential web client."
+    required: true
+    confirmation: false
+    visible:
+      eq:
+        - optimizer_authentication
+        - "external_oidc"
 
   #########################################################################
   k8s_api_endpoint_allowed_cidrs:
@@ -704,6 +799,10 @@ outputGroups:
       - optimizer_server_url
       - ssl_ca_certificate
 
+  - title: "Local Database Login"
+    outputs:
+      - optimizer_database_login
+
   - title: "Kubernetes KUBECONFIG command"
     outputs:
       - kubeconfig_cmd
@@ -717,6 +816,12 @@ outputs:
   optimizer_server_url:
     title: "Server API"
     type: link
+
+  optimizer_database_login:
+    title: "AI Optimizer Database Credentials"
+    description: "Database username and password when local database authentication is selected."
+    type: map
+    sensitive: true
 
   kubeconfig_cmd:
     title: "KUBECONFIG command"

@@ -5,6 +5,7 @@
 global:
   env: "iac"
   cleanupPVCs: true
+%{ if oidc_enabled ~}
   authentication:
     oidc:
       issuer: "${oidc_issuer}"
@@ -13,6 +14,7 @@ global:
       requiredScopes: ${oidc_required_scopes}
       adminSubject: "${oidc_admin_subject}"
       publicServerUrl: "${oidc_public_server_url}"
+%{ endif ~}
 %{ if ocir_url != "" ~}
   imageRegistry: "${ocir_url}"
 %{ endif ~}
@@ -75,10 +77,12 @@ client:
   ssl:
     enabled: false
   cookieSecret: "${client_cookie_secret}"
+%{ if oidc_enabled ~}
   oidc:
     clientId: "${oidc_client_id}"
     clientSecretName: "ai-optimizer-oidc-${label}"
     redirectUri: "${oidc_redirect_uri}"
+%{ endif ~}
   image:
     repository: ${repository_base}/ai-optimizer-client
     tag: "${app_version}"

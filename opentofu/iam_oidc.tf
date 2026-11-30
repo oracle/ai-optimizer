@@ -3,30 +3,103 @@
 # spell-checker: disable
 
 locals {
-  optimizer_oci_username = var.deploy_optimizer ? data.oci_identity_user.optimizer_admin[0].name : ""
-  optimizer_identity_domain_name = var.deploy_optimizer && strcontains(local.optimizer_oci_username, "/") ? (
+  uses_oci_oidc      = var.deploy_optimizer && var.optimizer_authentication == "oci_oidc"
+  uses_external_oidc = var.deploy_optimizer && var.optimizer_authentication == "external_oidc"
+  uses_oidc          = local.uses_oci_oidc || local.uses_external_oidc
+
+  optimizer_oci_username = local.uses_oci_oidc ? data.oci_identity_user.optimizer_admin[0].name : ""
+  optimizer_identity_domain_name = local.uses_oci_oidc && strcontains(local.optimizer_oci_username, "/") ? (
     split("/", local.optimizer_oci_username)[0]
   ) : null
-  optimizer_identity_domain_username = var.deploy_optimizer ? element(
+  optimizer_identity_domain_username = local.uses_oci_oidc ? element(
     reverse(split("/", local.optimizer_oci_username)),
     0,
   ) : ""
-  optimizer_identity_domain = var.deploy_optimizer ? one(data.oci_identity_domains.optimizer[0].domains) : null
-  optimizer_admin_user      = var.deploy_optimizer ? one(data.oci_identity_domains_users.optimizer_admin[0].users) : null
-  oidc_issuer               = var.deploy_optimizer ? "https://identity.oraclecloud.com/" : ""
-  oidc_discovery_url        = var.deploy_optimizer ? "${trimsuffix(local.optimizer_identity_domain.url, "/")}/.well-known/openid-configuration" : ""
-  oidc_audience             = var.deploy_optimizer ? "${local.optimizer_server_base_url}/" : ""
-  oidc_scope                = var.deploy_optimizer ? "${local.oidc_audience}invoke" : ""
-  oidc_required_scopes      = var.deploy_optimizer ? toset([local.oidc_scope]) : toset([])
-  oidc_redirect_uri         = var.deploy_optimizer ? "${local.optimizer_client_url}/oauth2callback" : ""
-  oidc_admin_subject        = var.deploy_optimizer ? local.optimizer_admin_user.user_name : ""
-  oidc_public_server_url    = var.deploy_optimizer ? local.optimizer_server_base_url : ""
-  oidc_client_id            = var.deploy_optimizer ? oci_identity_domains_app.optimizer[0].name : ""
-  oidc_client_secret        = var.deploy_optimizer ? sensitive(oci_identity_domains_app.optimizer[0].client_secret) : sensitive("")
+  optimizer_identity_domain = local.uses_oci_oidc ? one(data.oci_identity_domains.optimizer[0].domains) : null
+  optimizer_admin_user      = local.uses_oci_oidc ? one(data.oci_identity_domains_users.optimizer_admin[0].users) : null
+  oidc_issuer = (
+    local.uses_oci_oidc ? "https://identity.oraclecloud.com/" :
+    local.uses_external_oidc ? trimspace(var.external_oidc_issuer) : ""
+  )
+  oidc_discovery_url = (
+    local.uses_oci_oidc ? "${trimsuffix(local.optimizer_identity_domain.url, "/")}/.well-known/openid-configuration" :
+    local.uses_external_oidc && trimspace(var.external_oidc_discovery_url) != "" ? trimspace(var.external_oidc_discovery_url) :
+    local.uses_external_oidc ? "${trimsuffix(local.oidc_issuer, "/")}/.well-known/openid-configuration" : ""
+  )
+  oidc_audience = (
+    local.uses_oci_oidc ? "${local.optimizer_server_base_url}/" :
+    local.uses_external_oidc ? trimspace(var.external_oidc_audience) : ""
+  )
+  oidc_scope = local.uses_oci_oidc ? "${local.oidc_audience}invoke" : ""
+  oidc_required_scopes = (
+    local.uses_oci_oidc ? toset([local.oidc_scope]) :
+    local.uses_external_oidc ? toset([for scope in var.external_oidc_required_scopes : trimspace(scope)]) : toset([])
+  )
+  oidc_redirect_uri      = local.uses_oidc ? "${local.optimizer_client_url}/oauth2callback" : ""
+  oidc_admin_subject     = local.uses_oci_oidc ? local.optimizer_admin_user.user_name : local.uses_external_oidc ? trimspace(var.external_oidc_admin_subject) : ""
+  oidc_public_server_url = local.uses_oidc ? local.optimizer_server_base_url : ""
+  oidc_client_id         = local.uses_oci_oidc ? oci_identity_domains_app.optimizer[0].name : local.uses_external_oidc ? trimspace(var.external_oidc_client_id) : ""
+  oidc_client_secret = (
+    local.uses_oci_oidc ? sensitive(oci_identity_domains_app.optimizer[0].client_secret) :
+    local.uses_external_oidc ? var.external_oidc_client_secret : sensitive("")
+  )
+
+  external_oidc_values_configured = anytrue([
+    trimspace(var.external_oidc_issuer) != "",
+    trimspace(var.external_oidc_discovery_url) != "",
+    trimspace(var.external_oidc_audience) != "",
+    length(var.external_oidc_required_scopes) > 0,
+    trimspace(var.external_oidc_admin_subject) != "",
+    trimspace(var.external_oidc_client_id) != "",
+    trimspace(nonsensitive(var.external_oidc_client_secret)) != "",
+  ])
+}
+
+resource "terraform_data" "authentication_validation" {
+  count = var.deploy_optimizer ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = local.uses_external_oidc || !local.external_oidc_values_configured
+      error_message = "external_oidc_* values may only be set when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(var.external_oidc_issuer) != ""
+      error_message = "external_oidc_issuer is required when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || startswith(trimspace(var.external_oidc_issuer), "https://")
+      error_message = "external_oidc_issuer must use HTTPS."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(var.external_oidc_discovery_url) == "" || startswith(trimspace(var.external_oidc_discovery_url), "https://")
+      error_message = "external_oidc_discovery_url must use HTTPS when set."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(var.external_oidc_audience) != ""
+      error_message = "external_oidc_audience is required when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || length(var.external_oidc_required_scopes) > 0 && alltrue([for scope in var.external_oidc_required_scopes : trimspace(scope) != ""])
+      error_message = "external_oidc_required_scopes must contain at least one non-empty scope when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(var.external_oidc_admin_subject) != ""
+      error_message = "external_oidc_admin_subject is required when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(var.external_oidc_client_id) != ""
+      error_message = "external_oidc_client_id is required when optimizer_authentication is 'external_oidc'."
+    }
+    precondition {
+      condition     = !local.uses_external_oidc || trimspace(nonsensitive(var.external_oidc_client_secret)) != ""
+      error_message = "external_oidc_client_secret is required when optimizer_authentication is 'external_oidc'."
+    }
+  }
 }
 
 data "oci_identity_domains_users" "optimizer_admin" {
-  count         = var.deploy_optimizer ? 1 : 0
+  count         = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint = local.optimizer_identity_domain.url
   user_filter = format(
     "userName eq \"%s\"",
@@ -36,7 +109,7 @@ data "oci_identity_domains_users" "optimizer_admin" {
 }
 
 data "oci_identity_domains_setting" "optimizer" {
-  count          = var.deploy_optimizer ? 1 : 0
+  count          = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint  = local.optimizer_identity_domain.url
   setting_id     = "Settings"
   attribute_sets = ["all"]
@@ -44,7 +117,7 @@ data "oci_identity_domains_setting" "optimizer" {
 }
 
 resource "oci_identity_domains_setting" "optimizer" {
-  count         = var.deploy_optimizer ? 1 : 0
+  count         = local.uses_oci_oidc ? 1 : 0
   csr_access    = data.oci_identity_domains_setting.optimizer[0].csr_access
   idcs_endpoint = local.optimizer_identity_domain.url
   schemas       = ["urn:ietf:params:scim:schemas:oracle:idcs:Settings"]
@@ -171,7 +244,7 @@ resource "oci_identity_domains_setting" "optimizer" {
 }
 
 resource "oci_identity_domains_app" "optimizer" {
-  count         = var.deploy_optimizer ? 1 : 0
+  count         = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint = local.optimizer_identity_domain.url
   schemas       = ["urn:ietf:params:scim:schemas:oracle:idcs:App"]
   display_name  = format("%s AI Optimizer", local.label_prefix)
@@ -212,7 +285,7 @@ resource "oci_identity_domains_app" "optimizer" {
 }
 
 resource "oci_identity_domains_grant" "optimizer_admin" {
-  count           = var.deploy_optimizer ? 1 : 0
+  count           = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint   = local.optimizer_identity_domain.url
   grant_mechanism = "ADMINISTRATOR_TO_USER"
   schemas         = ["urn:ietf:params:scim:schemas:oracle:idcs:Grant"]

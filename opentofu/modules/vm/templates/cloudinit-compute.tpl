@@ -134,6 +134,7 @@ write_files:
       AIO_DB_USERNAME=AI_OPTIMIZER
       AIO_DB_PASSWORD=${db_password}
       AIO_DB_DSN=${db_service}
+      %{~ if oidc_issuer != "" }
       AIO_OIDC_ISSUER=${oidc_issuer}
       AIO_OIDC_DISCOVERY_URL=${oidc_discovery_url}
       AIO_OIDC_AUDIENCE=${oidc_audience}
@@ -143,6 +144,7 @@ write_files:
       AIO_OIDC_REDIRECT_URI=${oidc_redirect_uri}
       AIO_OIDC_ADMIN_SUBJECT=${oidc_admin_subject}
       AIO_OIDC_PUBLIC_SERVER_URL=${oidc_public_server_url}
+      %{~ endif }
       AIO_OCI_CLI_AUTH=instance_principal
       AIO_CLIENT_ADDRESS=0.0.0.0
       AIO_CLIENT_COOKIE_SECRET=${client_cookie_secret}

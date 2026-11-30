@@ -140,6 +140,58 @@ async def test_authentication_package_and_authority_setup_are_repeatable(async_o
     assert first.initialized == second.initialized
 
 
+async def test_pristine_oidc_authority_migrates_to_database_authentication(async_oracle_connection, monkeypatch):
+    conn = async_oracle_connection
+    conn.autocommit = True
+    for ddl in SCHEMA_DDL:
+        await execute_sql(conn, ddl)
+    await execute_sql(conn, "DELETE FROM aio_auth_audit")
+    await execute_sql(conn, "DELETE FROM aio_auth_sessions")
+    await execute_sql(conn, "DELETE FROM aio_users")
+    await execute_sql(conn, "DELETE FROM aio_auth_authority")
+
+    @asynccontextmanager
+    async def _acquire():
+        yield conn
+
+    class Pool:
+        acquire = staticmethod(_acquire)
+
+    monkeypatch.setattr(repository, "require_core_pool", Pool)
+    oidc_settings = Settings.model_validate(
+        {
+            "db_username": "AIO_M1_ADMIN",
+            "oidc_issuer": "https://identity.example.test",
+            "oidc_admin_subject": "oidc-admin",
+        }
+    )
+    local_settings = Settings.model_validate({"db_username": "AIO_M1_ADMIN"})
+    try:
+        await repository.bind_authority(oidc_settings)
+        authority = await repository.bind_authority(local_settings)
+
+        authority_rows = await execute_sql(
+            conn,
+            "SELECT auth_mode, oidc_issuer, oidc_admin_subject FROM aio_auth_authority",
+            max_rows=1,
+        )
+        admin_rows = await execute_sql(
+            conn,
+            "SELECT auth_source, database_username, issuer, subject FROM aio_users WHERE user_id = :user_id",
+            {"user_id": repository.ADMIN_USER_ID.bytes},
+            max_rows=1,
+        )
+        assert authority.auth_mode == "local_users"
+        assert authority_rows == [("LOCAL_USERS", None, None)]
+        assert admin_rows == [("DATABASE_END_USER", "AIO_M1_ADMIN", None, None)]
+    finally:
+        conn.autocommit = True
+        await execute_sql(conn, "DELETE FROM aio_auth_audit")
+        await execute_sql(conn, "DELETE FROM aio_auth_sessions")
+        await execute_sql(conn, "DELETE FROM aio_users")
+        await execute_sql(conn, "DELETE FROM aio_auth_authority")
+
+
 async def test_database_members_sessions_password_change_and_revocation(async_oracle_connection, monkeypatch):
     conn = async_oracle_connection
     conn.autocommit = True

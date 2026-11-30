@@ -17,6 +17,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "templates" / "ai-optimizer-values.yaml"
@@ -25,8 +26,12 @@ ROOT_MAIN_PATH = REPO_ROOT / "opentofu" / "main.tf"
 ROOT_PROVIDER_PATH = REPO_ROOT / "opentofu" / "provider.tf"
 ROOT_VARIABLES_PATH = REPO_ROOT / "opentofu" / "variables.tf"
 ROOT_OIDC_PATH = REPO_ROOT / "opentofu" / "iam_oidc.tf"
+ROOT_OUTPUT_PATH = REPO_ROOT / "opentofu" / "output.tf"
+ROOT_SCHEMA_PATH = REPO_ROOT / "opentofu" / "schema.yaml"
 K8S_VARIABLES_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "variables.tf"
+K8S_MANIFEST_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "templates" / "k8s-manifest.yaml"
 VM_VARIABLES_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "variables.tf"
+VM_COMPUTE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-compute.tpl"
 VM_DATABASE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-database.tpl"
 BYO_URL = "iad.ocir.io/byo-namespace"
 COOKIE_SECRET = "cccccccccccccccccccccccccccccccc"
@@ -55,11 +60,13 @@ def _render(
     is_obs: bool,
     byo_url: str,
     ssl_hostname: str = "optimizer.example.test",
+    oidc_enabled: bool = True,
 ) -> str:
     """Render ai-optimizer-values.yaml the way cfgmgt_optimizer.tf does:
     is_observability_enabled forwards directly; byo_ocir_url is
     forwarded as ocir_url."""
     is_obs_hcl = "true" if is_obs else "false"
+    oidc_enabled_hcl = "true" if oidc_enabled else "false"
     main_tf = tmp_path / "main.tf"
     main_tf.write_text(
         textwrap.dedent(
@@ -80,6 +87,7 @@ def _render(
                 install_ollama           = false
                 app_version              = "0.0.0"
                 client_cookie_secret     = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                oidc_enabled             = {oidc_enabled_hcl}
                 oidc_issuer              = "https://identity.example.test"
                 oidc_discovery_url       = "https://domain.example.test/.well-known/openid-configuration"
                 oidc_audience            = "optimizer-api"
@@ -89,6 +97,7 @@ def _render(
                 oidc_admin_subject       = "admin-subject"
                 oidc_public_server_url   = "https://optimizer.example.test"
                 ssl_hostname             = "{ssl_hostname}"
+                lb_certificate_ocid      = "ocid1.certificate.oc1..test"
                 is_observability_enabled = local.is_observability_enabled
                 ocir_url                 = local.byo_ocir_url
                 object_storage_bucket    = ""
@@ -179,10 +188,12 @@ def test_root_iac_provisions_and_forwards_oci_iam_oidc():
     assert 'type           = local.optimizer_identity_domain_name == null ? "DEFAULT" : null' in data
     assert 'reverse(split("/", local.optimizer_oci_username))' in oidc
     assert 'grant_mechanism = "ADMINISTRATOR_TO_USER"' in oidc
-    assert "allow_access_control = true" in oidc
-    assert "is_oauth_client      = true" in oidc
-    assert "is_oauth_resource    = true" in oidc
+    assert "allow_access_control      = true" in oidc
+    assert "is_oauth_client           = true" in oidc
+    assert "is_oauth_resource         = true" in oidc
     assert "sensitive(oci_identity_domains_app.optimizer[0].client_secret)" in oidc
+    assert 'default     = "oci_oidc"' in variables
+    assert "local.uses_oci_oidc ? 1 : 0" in oidc
 
     for name in (
         "oidc_issuer",
@@ -195,11 +206,88 @@ def test_root_iac_provisions_and_forwards_oci_iam_oidc():
         "oidc_admin_subject",
         "oidc_public_server_url",
     ):
-        assert f'variable "{name}"' not in variables
         assert f"{name}" in kubernetes
         assert f"local.{name}" in kubernetes
         assert f"{name}" in vm
         assert f"local.{name}" in vm
+
+
+def test_root_iac_supports_external_oidc_and_local_database_authentication():
+    oidc = ROOT_OIDC_PATH.read_text()
+    variables = ROOT_VARIABLES_PATH.read_text()
+    data = (REPO_ROOT / "opentofu" / "data.tf").read_text()
+
+    assert 'contains(["oci_oidc", "external_oidc", "local_database"]' in variables
+    for name in (
+        "external_oidc_issuer",
+        "external_oidc_discovery_url",
+        "external_oidc_audience",
+        "external_oidc_required_scopes",
+        "external_oidc_admin_subject",
+        "external_oidc_client_id",
+        "external_oidc_client_secret",
+    ):
+        assert f'variable "{name}"' in variables
+    assert "sensitive   = true" in variables
+    assert "local.uses_external_oidc ? trimspace(var.external_oidc_issuer)" in oidc
+    assert "local.uses_external_oidc ? toset([for scope in var.external_oidc_required_scopes" in oidc
+    assert "local.uses_external_oidc ? var.external_oidc_client_secret" in oidc
+    assert "count    = local.uses_oci_oidc ? 1 : 0" in data
+    assert "external_oidc_issuer is required" in oidc
+
+
+def test_resource_manager_defaults_to_oci_oidc_and_reveals_external_fields():
+    schema = yaml.safe_load(ROOT_SCHEMA_PATH.read_text())
+    variables = schema["variables"]
+
+    assert variables["optimizer_authentication"]["default"] == "oci_oidc"
+    assert variables["optimizer_authentication"]["enum"] == ["oci_oidc", "external_oidc", "local_database"]
+    for name in (
+        "external_oidc_issuer",
+        "external_oidc_discovery_url",
+        "external_oidc_audience",
+        "external_oidc_required_scopes",
+        "external_oidc_admin_subject",
+        "external_oidc_client_id",
+        "external_oidc_client_secret",
+    ):
+        assert variables[name]["visible"] == {"eq": ["optimizer_authentication", "external_oidc"]}
+
+
+def test_local_database_login_output_is_sensitive():
+    outputs = ROOT_OUTPUT_PATH.read_text()
+    schema = yaml.safe_load(ROOT_SCHEMA_PATH.read_text())
+
+    start = outputs.index('output "optimizer_database_login"')
+    end = outputs.index("\n}\n", start)
+    output = outputs[start:end]
+    assert 'var.optimizer_authentication == "local_database"' in output
+    assert 'username = "AI_OPTIMIZER"' in output
+    assert "password = local.db_conn.password" in output
+    assert "url" not in output
+    assert "sensitive = true" in output
+    assert schema["outputs"]["optimizer_database_login"]["type"] == "map"
+    assert schema["outputs"]["optimizer_database_login"]["sensitive"] is True
+
+
+def test_database_authentication_omits_packaged_oidc_settings():
+    manifest = K8S_MANIFEST_PATH.read_text()
+    vm_cloud_init = VM_COMPUTE_TEMPLATE_PATH.read_text()
+
+    assert "%{ if deploy_optimizer && oidc_enabled ~}" in manifest
+    assert '%{~ if oidc_issuer != "" }' in vm_cloud_init
+    assert manifest.index("%{ if deploy_optimizer && oidc_enabled ~}") < manifest.index(
+        "name: ai-optimizer-oidc-${label}"
+    )
+    assert vm_cloud_init.index('%{~ if oidc_issuer != "" }') < vm_cloud_init.index("AIO_OIDC_ISSUER=")
+
+
+def test_local_database_values_omit_oidc_configuration(tmp_path):
+    rendered = _render(tmp_path, is_obs=False, byo_url="", oidc_enabled=False)
+
+    assert "authentication:" not in rendered
+    assert "ai-optimizer-oidc" not in rendered
+    assert "clientId:" not in rendered
 
 
 @pytest.mark.parametrize("path", [K8S_VARIABLES_PATH, VM_VARIABLES_PATH])
@@ -304,15 +392,14 @@ def test_render_uses_current_chart_value_names_and_pinned_tags(tmp_path):
     assert rendered.count("oci-native-ingress.oraclecloud.com/healthcheck-protocol: HTTP") == 2
 
 
-def test_self_signed_render_uses_tls_secret_without_hostname(tmp_path):
+def test_self_signed_render_uses_managed_certificate_without_hostname(tmp_path):
     rendered = _render(
         tmp_path,
         is_obs=False,
         byo_url="",
         ssl_hostname="",
     )
-    assert rendered.count("secretName: ai-optimizer-tls") == 2
-    assert "oci-native-ingress.oraclecloud.com/certificate-ocid:" not in rendered
+    assert rendered.count("oci-native-ingress.oraclecloud.com/certificate-ocid:") == 2
     assert 'host: ""' not in rendered
     assert '- ""' not in rendered
 

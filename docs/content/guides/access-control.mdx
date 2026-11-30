@@ -25,6 +25,42 @@ REST and MCP clients use their own OAuth registrations. The optional Streamlit c
 
 OCI OpenTofu deployments create the Streamlit client/resource-server registration in the deploying OCI user's identity domain, grant it to that user, and configure the user as Admin. Grant the generated IAM application to additional users or groups to admit members.
 
+### Provider requirements
+
+An externally managed provider must supply:
+
+- OpenID Provider discovery metadata and a public JWKS endpoint;
+- authorization-code login for a confidential web client;
+- signed JWT access tokens whose `iss` and `aud` claims match the configured issuer and audience;
+- an immutable `sub` claim and every configured required scope;
+- the `openid`, `profile`, and `email` scopes used by the Streamlit client;
+- a registered callback URL ending in `/oauth2callback` and a registered post-logout return URL.
+
+AI Optimizer consumes this registration. It does not install, configure, or operate an external identity provider.
+
+### Keycloak example
+
+Keycloak is one tested external OIDC provider. In an externally operated Keycloak realm:
+
+1. Create an API client with a stable client ID such as `ai-optimizer-api`. This value is the AI Optimizer audience.
+2. Create a client scope such as `invoke:optimizer`. Add an **Audience** mapper that includes `ai-optimizer-api` in the access-token audience.
+3. Create a confidential OIDC web client with **Standard flow** enabled. Assign `invoke:optimizer` as an optional client scope.
+4. Register `https://<client-host>/oauth2callback` as both a valid redirect URI and a valid post-logout redirect URI.
+5. Obtain the Admin user's immutable `sub` claim from a token issued by the realm.
+
+Configure AI Optimizer with values equivalent to:
+
+```text
+issuer: https://<keycloak-host>/realms/<realm>
+audience: ai-optimizer-api
+required scopes: invoke:optimizer
+client ID: <confidential-web-client-id>
+client secret: <confidential-web-client-secret>
+Admin subject: <exact-sub-claim>
+```
+
+The discovery URL is derived as `<issuer>/.well-known/openid-configuration` unless an explicit override is provided. The Keycloak audience mapper is required because AI Optimizer validates that the access token was issued for its API, rather than accepting a token intended only for another resource.
+
 ## User settings
 
 Each account has its own model, tool, database, and OCI selections, chat history, embedding jobs, evaluations, and Deep Data Security sessions.

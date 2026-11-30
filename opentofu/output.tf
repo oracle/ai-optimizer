@@ -22,6 +22,15 @@ output "optimizer_server_url" {
   value       = var.deploy_optimizer ? "${local.optimizer_server_base_url}/v1/docs" : "N/A"
 }
 
+output "optimizer_database_login" {
+  description = "AI Optimizer credentials for local database authentication"
+  value = var.deploy_optimizer && var.optimizer_authentication == "local_database" ? {
+    username = "AI_OPTIMIZER"
+    password = local.db_conn.password
+  } : null
+  sensitive = true
+}
+
 output "ssl_ca_certificate" {
   description = "CA certificate PEM (self-signed mode only — add to trust store to avoid browser warnings)"
   value       = var.ssl_mode == "self-signed" ? local.ssl_ca_cert_pem : "N/A"

@@ -19,6 +19,7 @@ locals {
     install_ollama           = var.node_pool_gpu_deploy
     app_version              = var.app_version
     client_cookie_secret     = var.client_cookie_secret
+    oidc_enabled             = var.oidc_issuer != ""
     oidc_issuer              = var.oidc_issuer
     oidc_discovery_url       = var.oidc_discovery_url
     oidc_audience            = var.oidc_audience
