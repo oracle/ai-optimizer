@@ -290,7 +290,7 @@ def test_local_database_values_omit_oidc_configuration(tmp_path):
     assert "clientId:" not in rendered
 
 
-def test_oke_server_uses_service_account_scoped_workload_identity(tmp_path):
+def test_oke_workloads_use_service_account_scoped_identity(tmp_path):
     rendered = yaml.safe_load(_render(tmp_path, is_obs=False, byo_url=""))
     assert rendered["server"]["serviceAccount"] == {
         "create": True,
@@ -300,10 +300,16 @@ def test_oke_server_uses_service_account_scoped_workload_identity(tmp_path):
 
     policy = (REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "iam.tf").read_text()
     assert "request.principal.service_account = '%s-server'" in policy
+    assert "request.principal.service_account = '%s-buildkit'" in policy
+    assert 'var.deploy_optimizer && var.byo_ocir_url == ""' in policy
     assert "request.principal.cluster_id = '%s'" in policy
     assert "target.bucket.name = '%s'" in policy
     assert "use generative-ai-family in tenancy" not in policy
     assert "manage objects in compartment" not in policy
+
+    manifest = K8S_MANIFEST_PATH.read_text()
+    assert "name: ${label}-buildkit" in manifest
+    assert "serviceAccountName: ${label}-buildkit" in manifest
 
     vm_policy = (REPO_ROOT / "opentofu" / "modules" / "vm" / "iam.tf").read_text()
     assert "use autonomous-database-family" in vm_policy

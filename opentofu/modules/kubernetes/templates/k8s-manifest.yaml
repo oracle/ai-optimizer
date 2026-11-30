@@ -105,8 +105,15 @@ spec:
     name: native-ic-params
 %{ if deploy_buildkit && deploy_optimizer ~}
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${label}-buildkit
+  namespace: ${label}
+automountServiceAccountToken: true
+---
 # Builds and pushes application images to container registry.
-# Uses instance principles.
+# Uses OKE workload identity.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -116,6 +123,7 @@ spec:
   ttlSecondsAfterFinished: 300
   template:
     spec:
+      serviceAccountName: ${label}-buildkit
       restartPolicy: Never
       initContainers:
         - name: prepare-source-code
