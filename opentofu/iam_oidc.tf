@@ -181,16 +181,17 @@ resource "oci_identity_domains_app" "optimizer" {
     value = "CustomWebAppTemplateId"
   }
 
-  active               = true
-  allow_access_control = true
-  allowed_grants       = ["authorization_code"]
-  audience             = local.oidc_audience
-  client_type          = "trusted"
-  force_delete         = true
-  is_oauth_client      = true
-  is_oauth_resource    = true
-  redirect_uris        = [local.oidc_redirect_uri]
-  trust_scope          = "Explicit"
+  active                    = true
+  allow_access_control      = true
+  allowed_grants            = ["authorization_code"]
+  audience                  = local.oidc_audience
+  client_type               = "trusted"
+  force_delete              = true
+  is_oauth_client           = true
+  is_oauth_resource         = true
+  post_logout_redirect_uris = [local.oidc_redirect_uri]
+  redirect_uris             = [local.oidc_redirect_uri]
+  trust_scope               = "Explicit"
 
   allowed_scopes {
     fqs = local.oidc_scope
