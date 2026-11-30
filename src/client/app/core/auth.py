@@ -135,6 +135,7 @@ def require_sign_in(auth_config: dict) -> None:
         st.stop()
     if auth_config.get("mode") == "oidc":
         _oidc_sign_in()
+        return
     _sync_local_cookie()
     _local_sign_in()
 

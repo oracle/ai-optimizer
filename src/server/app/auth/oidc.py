@@ -91,10 +91,7 @@ class OIDCAuthenticator:
             if not _scope_is_granted(required_scope, scopes)
         }
         if missing_scopes:
-            LOGGER.info(
-                "OIDC access token rejected: required scope missing; token scopes=%s",
-                " ".join(sorted(scopes)),
-            )
+            LOGGER.info("OIDC access token rejected: required scope missing")
             raise AuthenticationError("Invalid bearer credential")
         email = _optional_string(claims, "email")
         username = _optional_string(claims, "preferred_username") or email or subject
