@@ -80,6 +80,7 @@ dev = [
     "pyright[nodejs]",
     "pytest-asyncio",
     "pytest-cov",
+    "pyyaml",
     "types-jsonschema",
     "yamllint"
 ]

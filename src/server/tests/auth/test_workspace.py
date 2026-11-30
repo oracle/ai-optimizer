@@ -38,6 +38,7 @@ def test_every_authenticated_route_has_a_policy():
         "readiness_probe",
         "get_status",
         "swagger_ui",
+        "openapi_docs",
         "auth_config",
         "login",
     }
