@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -186,7 +187,7 @@ async def test_pristine_authority_migration_refuses_authentication_history(monke
     execute = AsyncMock(side_effect=side_effect)
     monkeypatch.setattr(repository, "execute_sql", execute)
 
-    migrated = await repository._migrate_pristine_authority(object(), existing, expected, app_settings)
+    migrated = await repository._migrate_pristine_authority(cast(Any, object()), existing, expected, app_settings)
 
     assert migrated is False
     assert not any("UPDATE aio_auth" in call.args[1] for call in execute.await_args_list)
@@ -199,7 +200,7 @@ async def test_pristine_authority_migration_refuses_different_core(monkeypatch):
     execute = AsyncMock()
     monkeypatch.setattr(repository, "execute_sql", execute)
 
-    migrated = await repository._migrate_pristine_authority(object(), existing, expected, app_settings)
+    migrated = await repository._migrate_pristine_authority(cast(Any, object()), existing, expected, app_settings)
 
     assert migrated is False
     execute.assert_not_awaited()

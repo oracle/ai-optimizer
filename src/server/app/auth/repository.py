@@ -1,5 +1,6 @@
 """Oracle repositories for authentication users, sessions, and authority."""
 
+import logging
 from datetime import datetime
 from uuid import UUID, uuid4, uuid5
 
@@ -15,6 +16,7 @@ SCHEMA_VERSION = 1
 ADMIN_USER_ID = UUID("f4304c28-4bf6-5e7d-a284-33cc0a5a6c01")
 OIDC_USER_NAMESPACE = UUID("ab2c6cd7-a206-4e14-8d86-660efcf08b13")
 SESSION_CLEANUP_BATCH_SIZE = 500
+LOGGER = logging.getLogger(__name__)
 
 
 class AuthAuthorityNotInitialized(RuntimeError):
@@ -516,6 +518,7 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
     async with pool.acquire() as conn:
         previous_autocommit = conn.autocommit
         conn.autocommit = False
+        migrated_from = None
         try:
             rows = await execute_sql(
                 conn,
@@ -525,11 +528,16 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
                 max_rows=2,
             )
             if rows:
-                existing = tuple(rows[0][:6]) if len(rows) == 1 else ()
-                if existing != expected and not await _migrate_pristine_authority(
-                    conn, existing, expected, app_settings
-                ):
+                if len(rows) != 1:
                     raise ValueError("Authentication authority does not match the configured deployment")
+                existing = tuple(rows[0][:6])
+                if existing != expected:
+                    if not await _migrate_pristine_authority(conn, existing, expected, app_settings):
+                        raise ValueError(
+                            "Authentication authority does not match the configured deployment; "
+                            "established authentication state requires an explicit migration"
+                        )
+                    migrated_from = str(existing[0])
             else:
                 await execute_sql(
                     conn,
@@ -569,6 +577,8 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
                 },
             )
             await conn.commit()
+            if migrated_from:
+                LOGGER.info("Migrated pristine authentication authority from %s to %s", migrated_from, expected[0])
         except Exception:
             await conn.rollback()
             raise

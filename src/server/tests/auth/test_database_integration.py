@@ -140,7 +140,9 @@ async def test_authentication_package_and_authority_setup_are_repeatable(async_o
     assert first.initialized == second.initialized
 
 
-async def test_pristine_oidc_authority_migrates_to_database_authentication(async_oracle_connection, monkeypatch):
+async def test_pristine_authority_migrates_between_oidc_and_database_authentication(
+    async_oracle_connection, monkeypatch
+):
     conn = async_oracle_connection
     conn.autocommit = True
     for ddl in SCHEMA_DDL:
@@ -184,6 +186,22 @@ async def test_pristine_oidc_authority_migrates_to_database_authentication(async
         assert authority.auth_mode == "local_users"
         assert authority_rows == [("LOCAL_USERS", None, None)]
         assert admin_rows == [("DATABASE_END_USER", "AIO_M1_ADMIN", None, None)]
+
+        authority = await repository.bind_authority(oidc_settings)
+        authority_rows = await execute_sql(
+            conn,
+            "SELECT auth_mode, oidc_issuer, oidc_admin_subject FROM aio_auth_authority",
+            max_rows=1,
+        )
+        admin_rows = await execute_sql(
+            conn,
+            "SELECT auth_source, database_username, issuer, subject FROM aio_users WHERE user_id = :user_id",
+            {"user_id": repository.ADMIN_USER_ID.bytes},
+            max_rows=1,
+        )
+        assert authority.auth_mode == "oidc"
+        assert authority_rows == [("OIDC", "https://identity.example.test", "oidc-admin")]
+        assert admin_rows == [("OIDC", None, "https://identity.example.test", "oidc-admin")]
     finally:
         conn.autocommit = True
         await execute_sql(conn, "DELETE FROM aio_auth_audit")

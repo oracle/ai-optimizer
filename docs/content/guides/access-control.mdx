@@ -9,6 +9,8 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 
 AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
 
+The authentication setup job can change authority automatically while the reserved Admin is the only user and no session or audit record exists. Established authentication state requires an explicit identity migration.
+
 ## Database authentication
 
 The Oracle account configured by `AIO_DB_USERNAME` is Admin. Database members require the `AIO_LOGIN_ROLE` data role.
