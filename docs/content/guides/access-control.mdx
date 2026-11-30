@@ -67,11 +67,11 @@ The discovery URL is derived as `<issuer>/.well-known/openid-configuration` unle
 
 ## User settings
 
-Each account has its own model, tool, database, and OCI selections, chat history, embedding jobs, evaluations, and Deep Data Security sessions.
+Each account has its own model, tool, database, and OCI selections, chat history, embedding jobs, and Deep Data Security sessions. Test sets and evaluations are shared across the deployment.
 
 ## Authorization
 
-Members can use their own settings, chat, history, evaluations, and built-in tools. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are restricted to Admin.
+Members can use their own settings, chat, history, and built-in tools, together with shared test sets and evaluations. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are restricted to Admin.
 
 MCP uses the same bearer identity. Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one `SELECT` or `WITH` statement and rejects database-changing SQL. Other SQLcl tools require Admin.
 

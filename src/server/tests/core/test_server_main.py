@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from server.app.auth.repository import AuthAuthorityNotInitialized
 from server.app.core.settings import CoreDatabaseConfigurationError, SettingsBase, settings
 from server.app.database.schemas import DatabaseConfig
 from server.app.database.settings import SettingsPersistenceError
@@ -167,6 +168,29 @@ class TestApplyConfiguredOverlay:
 
 class TestLifespan:
     """Tests for the FastAPI lifespan context manager."""
+
+    async def test_authority_retry_recovers_after_setup_reconciles_mismatch(self):
+        initialize = AsyncMock(
+            side_effect=[
+                AuthAuthorityNotInitialized("Authentication authority does not match the configured deployment"),
+                None,
+            ]
+        )
+
+        with (
+            patch(f"{MODULE}._initialize_auth_authority", initialize),
+            patch(f"{MODULE}.asyncio.sleep", new_callable=AsyncMock),
+            patch(f"{MODULE}.set_authority_state") as set_state,
+        ):
+            from server.app.main import _retry_auth_authority_initialization
+
+            await _retry_auth_authority_initialization()
+
+        assert initialize.await_count == 2
+        assert [call.args for call in set_state.call_args_list] == [
+            (False, "Authentication authority does not match the configured deployment"),
+            (True,),
+        ]
 
     async def test_core_db_failure_stops_startup(self):
         """CORE database initialization failure aborts lifespan startup."""

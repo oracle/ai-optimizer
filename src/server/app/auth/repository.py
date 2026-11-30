@@ -590,7 +590,7 @@ async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
         if not rows:
             raise AuthAuthorityNotInitialized("Authentication authority is not initialized")
         if len(rows) != 1 or tuple(rows[0][:6]) != expected:
-            raise ValueError("Authentication authority does not match the configured deployment")
+            raise AuthAuthorityNotInitialized("Authentication authority does not match the configured deployment")
         authority_row = rows[0]
         admin_rows = await execute_sql(
             conn,
@@ -601,7 +601,7 @@ async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
         )
         expected_admin = _configured_admin(app_settings)
         if not admin_rows or tuple(admin_rows[0]) != expected_admin:
-            raise ValueError("Reserved Admin identity does not match authentication authority")
+            raise AuthAuthorityNotInitialized("Reserved Admin identity does not match authentication authority")
         await execute_sql(
             conn,
             "UPDATE aio_auth_authority SET last_validated = SYSTIMESTAMP WHERE authority_id = 1",

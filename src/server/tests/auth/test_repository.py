@@ -46,7 +46,7 @@ async def test_authority_refuses_binding_to_different_core(monkeypatch):
     monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(object()))
     monkeypatch.setattr(repository, "execute_sql", AsyncMock(return_value=[existing]))
 
-    with pytest.raises(ValueError, match="Authentication authority does not match"):
+    with pytest.raises(repository.AuthAuthorityNotInitialized, match="Authentication authority does not match"):
         await repository.verify_authority(app_settings)
 
 
@@ -105,7 +105,7 @@ async def test_oidc_authority_refuses_wrong_admin_subject(monkeypatch):
     monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(object()))
     monkeypatch.setattr(repository, "execute_sql", execute)
 
-    with pytest.raises(ValueError, match="Reserved Admin identity"):
+    with pytest.raises(repository.AuthAuthorityNotInitialized, match="Reserved Admin identity"):
         await repository.verify_authority(app_settings)
 
 
