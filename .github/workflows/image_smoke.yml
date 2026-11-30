@@ -177,13 +177,13 @@ jobs:
               -p "127.0.0.1::$PORT" \
               "${DATABASE_ENV[@]}" \
               "$IMAGE" "$COMPONENT"
-            URL="http://$(docker port "$NAME" "$PORT/tcp")$PROBE"
+            URL="https://$(docker port "$NAME" "$PORT/tcp")$PROBE"
 
             READY=false
             DEADLINE=$((SECONDS + 180))
             while (( SECONDS < DEADLINE )); do
               is_running || fail "container exited during startup"
-              if curl --fail --silent --max-time 2 "$URL" >/dev/null; then
+              if curl --insecure --fail --silent --max-time 2 "$URL" >/dev/null; then
                 READY=true
                 break
               fi
@@ -197,7 +197,7 @@ jobs:
             for _ in $(seq 1 10); do
               sleep 1
               is_running || fail "container exited after becoming ready"
-              curl --fail --silent --max-time 2 "$URL" >/dev/null || fail "$URL became unhealthy"
+              curl --insecure --fail --silent --max-time 2 "$URL" >/dev/null || fail "$URL became unhealthy"
             done
             echo "✅ $NAME completed startup and remained healthy"
             docker stop "$NAME"

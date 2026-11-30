@@ -337,6 +337,7 @@ jobs:
           curl --fail --location --silent --show-error https://astral.sh/uv/install.sh |
             env UV_UNMANAGED_INSTALL="$RUNNER_TEMP/uv-bin" sh
           echo "$RUNNER_TEMP/uv-bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/uv-bin:$PATH"
           uv python install 3.12
           uv venv "$RUNNER_TEMP/opentofu-test-venv" --python 3.12
           uv pip install --python "$RUNNER_TEMP/opentofu-test-venv/bin/python" ruff pytest pyyaml
