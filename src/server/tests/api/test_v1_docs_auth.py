@@ -2,7 +2,7 @@
 Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl.
 
-Tests for the /v1/docs Swagger UI gate page and the authenticated
+Tests for the /v1/docs OpenAPI gate page and the authenticated
 /v1/openapi.json endpoint. Also verifies the default unauthenticated doc
 surfaces (/redoc, /docs/oauth2-redirect) are no longer exposed.
 """
@@ -74,24 +74,28 @@ async def test_openapi_json_no_root_path_no_server_injection(app_client, auth_he
 
 @pytest.mark.unit
 @pytest.mark.anyio
-async def test_swagger_docs_shell_is_public(app_client):
+async def test_openapi_docs_shell_is_public_and_local(app_client):
     """GET /v1/docs is a public gate page with a bearer-token input."""
     resp = await app_client.get("/v1/docs")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
     body = resp.text
-    # Page includes the Swagger UI bundle and a token input form.
-    assert "SwaggerUIBundle" in body
-    assert "swagger-ui" in body
+    assert "jsdelivr" not in body
+    assert "https://" not in body
     assert 'id="api-key"' in body
     # Gate page fetches the spec relative to the doc URL so prefixed deployments
     # resolve correctly without server-side templating.
     assert "./openapi.json" in body
+    assert resp.headers["cache-control"] == "no-store"
+    assert "default-src 'none'" in resp.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in resp.headers["content-security-policy"]
+    assert resp.headers["referrer-policy"] == "no-referrer"
+    assert resp.headers["x-content-type-options"] == "nosniff"
 
 
 @pytest.mark.unit
 @pytest.mark.anyio
-async def test_swagger_docs_shell_uses_deferred_spec(app_client):
+async def test_openapi_docs_shell_uses_deferred_spec(app_client):
     """The shell uses deferred OpenAPI spec loading."""
     resp = await app_client.get("/v1/docs")
     assert resp.status_code == 200

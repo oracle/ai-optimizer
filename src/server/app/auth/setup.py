@@ -120,6 +120,29 @@ async def _install_local_user_management(
     return True
 
 
+async def _lock_retired_local_members(conn: oracledb.AsyncConnection) -> None:
+    if settings.auth_mode != "oidc":
+        return
+    authority = await execute_sql(
+        conn,
+        "SELECT auth_mode FROM aio_auth_authority WHERE authority_id = 1",
+        max_rows=1,
+    )
+    if not authority or authority[0][0] != "LOCAL_USERS":
+        return
+    members = await execute_sql(
+        conn,
+        "SELECT database_username FROM aio_users "
+        "WHERE auth_source = 'DATABASE_END_USER' AND role = 'MEMBER' ORDER BY database_username",
+        max_rows=10_000,
+    )
+    async with conn.cursor() as cursor:
+        for (username,) in members or []:
+            await cursor.callproc("AIO_AUTH_ADMIN.ALTER_USER", [username, "LOCK", None])
+    if members:
+        LOGGER.info("Locked %d retired local member account(s)", len(members))
+
+
 async def setup_authentication(wait_seconds: float = 0) -> None:
     """Bind the deployment identity and install available member administration."""
     validate_auth_authority_configuration(settings)
@@ -130,8 +153,11 @@ async def setup_authentication(wait_seconds: float = 0) -> None:
         raise CoreDatabaseConfigurationError("CORE connection pool is unavailable after initialization")
     privileged_conn = await _privileged_setup_connection(core_config)
     try:
+        if settings.auth_mode == "oidc":
+            await discover_oidc_jwks_uri()
         async with pool.acquire() as conn:
             conn.autocommit = True
+            await _lock_retired_local_members(conn)
             if settings.auth_mode == "local_users":
                 await _install_local_user_management(
                     conn,
@@ -139,8 +165,6 @@ async def setup_authentication(wait_seconds: float = 0) -> None:
                     core_config,
                     LOGIN_DATA_ROLE,
                 )
-        if settings.auth_mode == "oidc":
-            await discover_oidc_jwks_uri()
         await bind_authority()
     finally:
         if privileged_conn is not None:

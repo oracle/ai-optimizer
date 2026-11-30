@@ -9,7 +9,9 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 
 AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
 
-The authentication setup job can change authority automatically while the reserved Admin is the only user and no session or audit record exists. Established authentication state requires an explicit identity migration.
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
+
+During a rollout, a server replica whose configured authority differs from the persisted authority fails readiness and rejects authentication. Complete the rollout before admitting traffic.
 
 ## Database authentication
 
@@ -69,9 +71,13 @@ Each account has its own model, tool, database, and OCI selections, chat history
 
 ## Authorization
 
-Members can use their own settings, chat, history, evaluations, and read-only tools. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings.
+Members can use their own settings, chat, history, evaluations, and built-in tools. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are restricted to Admin.
 
-MCP uses the same bearer identity. Read-only MCP capabilities are available to members; database-changing SQLcl capabilities require Admin.
+MCP uses the same bearer identity. Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one `SELECT` or `WITH` statement and rejects database-changing SQL. Other SQLcl tools require Admin.
+
+SQLcl includes CORE and runtime Deep Data Security connections. Admin can connect directly to CORE. A member can connect only to the effective database alias selected by that member's workspace. When CORE is selected, the member must enable Deep Data Security connect-as so SQLcl uses the governed end-user alias instead of the CORE schema owner.
+
+Database privileges remain the final boundary for objects and functions invoked by a query. Give member-accessible NL2SQL connections `SELECT` on the intended objects and no execution privileges for mutating functions or packages.
 
 ## Obtain a bearer token
 

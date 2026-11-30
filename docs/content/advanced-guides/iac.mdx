@@ -23,7 +23,7 @@ Set `optimizer_authentication` to select one authentication authority for a new 
 | `external_oidc` | Uses an existing standards-compatible OIDC registration, such as Keycloak. |
 | `local_database` | Uses Oracle database accounts and creates no OIDC resources or secrets. |
 
-The selected authority is stored in the CORE database. The setup job can correct the selection while authentication state is pristine: the reserved Admin is the only user and no session or audit record exists. Once authentication has been used, changing authority requires an explicit identity migration or a fresh CORE database.
+The selected authority is stored in the CORE database. Changing it starts a fresh authentication realm while preserving the infrastructure and shared application data. The setup job removes the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. When leaving database authentication, it locks managed member database accounts first.
 
 ## OCI IAM authentication
 
@@ -32,6 +32,8 @@ The stack selects the active identity domain containing the OCI user applying th
 The OCI user applying the stack receives access to the IAM application and becomes the reserved AI Optimizer Admin. Grant the IAM application to additional users or groups from **Identity & Security → Domains → _the selected domain_ → Integrated applications**. They join AI Optimizer as members on first sign-in.
 
 The deployment principal needs permission to read users and manage applications, grants, and settings in the selected identity domain. Assign the appropriate identity-domain administrator role before applying the stack.
+
+OKE deployments assign OCI permissions to the Server service account through a workload identity policy constrained by cluster, namespace, and service-account name. The Client and setup job do not mount Kubernetes service-account tokens. Object reads are constrained to the configured bucket. VM deployments use an instance principal scoped to the deployment compartment and configured bucket; code running as the VM identity shares that trust boundary.
 
 :::warning[Protect deployment state]
 The generated OAuth client secret is stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.

@@ -59,6 +59,7 @@
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 0 },
         "maxClients": { "type": "integer", "minimum": 1 },
+        "serviceAccount": { "$ref": "#/definitions/serviceAccount" },
         "autoscaling": { "$ref": "#/definitions/autoscaling" },
         "imagePullSecrets": { "type": "array" },
         "image": {
@@ -359,6 +360,15 @@
     }
   },
   "definitions": {
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "automountServiceAccountToken": { "type": "boolean" }
+      }
+    },
     "imageWithOptionalTag": {
       "type": "object",
       "properties": {

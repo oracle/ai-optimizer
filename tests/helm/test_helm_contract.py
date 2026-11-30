@@ -84,6 +84,63 @@ def _render_with_notes(*extra_sets: str, env: dict | None = None) -> subprocess.
     return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
 
 
+def test_server_uses_dedicated_service_account_and_other_pods_do_not_mount_tokens():
+    result = _render()
+    assert result.returncode == 0, result.stderr
+    documents = [document for document in yaml.safe_load_all(result.stdout) if document]
+    server = next(
+        document
+        for document in documents
+        if document["kind"] == "Deployment" and document["metadata"]["name"].endswith("-server")
+    )
+    client = next(
+        document
+        for document in documents
+        if document["kind"] == "Deployment" and document["metadata"]["name"].endswith("-client")
+    )
+    service_account = next(
+        document
+        for document in documents
+        if document["kind"] == "ServiceAccount" and document["metadata"]["name"].endswith("-server")
+    )
+    auth_setup = next(
+        document for document in documents if document["kind"] == "Job" and "auth-setup" in document["metadata"]["name"]
+    )
+
+    assert server["spec"]["template"]["spec"]["serviceAccountName"] == service_account["metadata"]["name"]
+    assert server["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+    assert service_account["automountServiceAccountToken"] is False
+    assert client["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+    assert auth_setup["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+
+
+def test_server_service_account_supports_oke_workload_identity():
+    result = _render(
+        "server.serviceAccount.name=optimizer-server",
+        "server.serviceAccount.automountServiceAccountToken=true",
+    )
+    assert result.returncode == 0, result.stderr
+    documents = [document for document in yaml.safe_load_all(result.stdout) if document]
+    server = next(
+        document
+        for document in documents
+        if document["kind"] == "Deployment" and document["metadata"]["name"].endswith("-server")
+    )
+    service_account = next(document for document in documents if document["kind"] == "ServiceAccount")
+
+    assert service_account["metadata"]["name"] == "optimizer-server"
+    assert service_account["automountServiceAccountToken"] is True
+    assert server["spec"]["template"]["spec"]["serviceAccountName"] == "optimizer-server"
+    assert server["spec"]["template"]["spec"]["automountServiceAccountToken"] is True
+
+
+def test_external_server_service_account_requires_a_name():
+    result = _render("server.serviceAccount.create=false")
+
+    assert result.returncode != 0
+    assert "server.serviceAccount.name is required" in result.stderr
+
+
 def test_authentication_does_not_require_oidc_discovery_url():
     result = _render(
         "global.authentication.oidc.issuer=https://identity.example.test",

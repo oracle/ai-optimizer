@@ -33,6 +33,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         fsGroup: 10001
       {{- include "ai-optimizer.imagePullSecrets" (dict "local" .Values.client.imagePullSecrets "global" .Values.global.imagePullSecrets) | nindent 6 }}

@@ -60,11 +60,13 @@ Start or restart the **AI Optimizer** from an environment that inherits this `PA
 At startup, the **AI Optimizer**:
 
 1. Discovers the `sql` binary on the system path
-2. Creates connection store entries for each configured database
+2. Creates connection store entries for configured application databases with complete credentials
 3. Launches SQLcl as a child process on the [AI Optimizer Server](../server/intro.mdx) using stdio transport
 4. Mounts the SQLcl MCP server as a proxy, making NL2SQL tools available alongside the built-in tools
 
-SQLcl commands run on the AI Optimizer Server. External MCP clients send requests to that server.
+SQLcl commands run on the AI Optimizer Server. External MCP clients send requests to that server. Members can use the connection, schema, read-only query, and request-status tools required by NL2SQL. Other SQLcl tools require Admin.
+
+The connection store includes CORE and runtime Deep Data Security aliases. Admin can connect directly to CORE. A member can connect only to the effective alias selected by that member's workspace; CORE resolves through a Deep Data Security connect-as alias for members.
 
 ## SQLcl Home Directory
 
@@ -86,4 +88,4 @@ Set `AIO_SQLCL_MCP_LEVEL` to an integer from `0` to `4` before starting the Serv
 export AIO_SQLCL_MCP_LEVEL=4
 ```
 
-The Server validates this range at startup. Oracle Database privileges continue to control the SQL statements available to the connection. Configure NL2SQL connections with database accounts that have the required permissions.
+The Server validates this range at startup. Oracle Database privileges remain the enforcement boundary for objects and callable functions. Configure member-accessible NL2SQL connections with `SELECT` on the intended objects and no execution privileges for mutating functions or packages.

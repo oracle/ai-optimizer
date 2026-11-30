@@ -16,7 +16,7 @@ Connect to `/mcp` from a native or server-side MCP client. Requests carrying an 
 
 Cacheable MCP responses include a private five-second cache hint by default. Set [`AIO_MCP_CACHE_TTL_SECONDS`](./env-vars#server) to `0` for immediate refresh or to another non-negative value to change the maximum retention time.
 
-External clients use the resources configured on the AI Optimizer Server. To use Vector Search, split and embed content first. To use NL2SQL, configure a database and make [SQLcl MCP Server](./sqlcl-mcp-server) available. The Server creates a saved SQLcl connection for each configured database alias.
+External clients use the resources configured on the AI Optimizer Server. To use Vector Search, split and embed content first. To use NL2SQL, configure a database and make [SQLcl MCP Server](./sqlcl-mcp-server) available. The SQLcl store includes CORE and runtime Deep Data Security aliases; connection authorization is resolved from the authenticated caller's workspace.
 
 ## Select a Vector Store
 
@@ -42,7 +42,7 @@ MCP requests use the same Oracle database or OIDC bearer credentials as REST req
 
 When SQLcl is configured, the AI Optimizer Server launches the `sql` process and executes SQLcl commands locally. External MCP clients connect over HTTPS. SQLcl uses restrict level `4` by default. Operators can set `AIO_SQLCL_MCP_LEVEL` to a lower level when additional SQLcl capabilities are required; see [SQLcl MCP Server](./sqlcl-mcp-server).
 
-External MCP clients can use all tools registered on the server that are available at the configured SQLcl restrict level. The built-in NL2SQL agent uses only its connection, schema, query, and request-status tools.
+Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one `SELECT` or `WITH` statement. Other SQLcl tools require Admin, and every tool remains limited by the configured SQLcl restrict level.
 
 ## Get Client Configuration
 

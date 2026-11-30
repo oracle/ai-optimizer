@@ -82,6 +82,10 @@ variable "db_name" {
   type = string
 }
 
+variable "db_ocid" {
+  type = string
+}
+
 variable "db_conn" {
   type = object({
     db_type  = string

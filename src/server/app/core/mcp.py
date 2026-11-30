@@ -14,7 +14,7 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from server.app.auth.dependencies import AUTHORITY_STATE
-from server.app.auth.models import RequestCredential
+from server.app.auth.models import RequestCredential, workspace_key
 from server.app.auth.service import AuthAuthorityUnavailable, AuthenticationError, authenticate_credential
 from server.app.core.settings import settings
 from server.app.mcp.transforms import DeterministicCatalogTransform
@@ -38,7 +38,11 @@ class _ProjectTokenVerifier(TokenVerifier):
             scopes=sorted(principal.scopes),
             subject=principal.subject,
             resource=settings.oidc_public_server_url,
-            claims={"roles": sorted(principal.roles), "username": principal.username},
+            claims={
+                "roles": sorted(principal.roles),
+                "username": principal.username,
+                "workspace": workspace_key(principal.user_id),
+            },
         )
 
 

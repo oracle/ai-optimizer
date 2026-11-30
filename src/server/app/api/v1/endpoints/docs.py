@@ -2,15 +2,16 @@
 Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl.
 
-Swagger UI gate page and authenticated OpenAPI schema endpoint.
+Authenticated OpenAPI schema viewer and schema endpoint.
 
 These replace FastAPI's built-in `docs_url` / `openapi_url` routes so the
-OpenAPI schema can only be fetched with a valid bearer token, while the Swagger
-UI HTML shell remains reachable from a normal browser address bar.
+OpenAPI schema can only be fetched with a valid bearer token, while the local
+HTML gate remains reachable from a normal browser address bar.
 """
-# spell-checker:ignore jsdelivr noauth preauthorize
+# spell-checker:ignore noauth
 
 import html
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -18,9 +19,6 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 noauth = APIRouter()
 auth = APIRouter()
-
-_SWAGGER_CSS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"
-_SWAGGER_JS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"
 
 
 @auth.get("/openapi.json", include_in_schema=False)
@@ -41,45 +39,45 @@ async def openapi_schema(request: Request) -> JSONResponse:
 
 
 @noauth.get("/docs", include_in_schema=False, response_class=HTMLResponse)
-async def swagger_ui(request: Request) -> HTMLResponse:
-    """Serve a Swagger UI gate page.
-
-    The HTML shell is public and contains no schema data. The user enters an
-    bearer token; the page then fetches `./openapi.json` with the token and
-    initializes Swagger UI with the returned spec.
-    """
+async def openapi_docs(request: Request) -> HTMLResponse:
+    """Serve a local authenticated OpenAPI schema viewer."""
     title = html.escape(f"{request.app.title}")
+    nonce = secrets.token_urlsafe(18)
     page = f"""<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title}</title>
-  <link rel="stylesheet" type="text/css" href="{_SWAGGER_CSS}">
-  <style>
-    body {{ margin: 0; font-family: sans-serif; }}
-    #gate {{ padding: 2em; max-width: 480px; }}
-    #gate input {{ width: 100%; padding: 0.5em; font-size: 1em; box-sizing: border-box; }}
-    #gate button {{ margin-top: 0.5em; padding: 0.5em 1em; font-size: 1em; cursor: pointer; }}
-    #gate-error {{ color: #c00; margin-top: 0.5em; min-height: 1em; }}
+  <style nonce="{nonce}">
+    body {{ margin: 2rem; color: #202020; font: 16px/1.5 system-ui, sans-serif; }}
+    main {{ max-width: 72rem; margin: auto; }}
+    .gate {{ max-width: 36rem; }}
+    input {{ width: 100%; padding: .6rem; box-sizing: border-box; }}
+    button {{ margin-top: .75rem; padding: .55rem 1rem; cursor: pointer; }}
+    #error {{ color: #a00; min-height: 1.5rem; }}
+    pre {{ display: none; padding: 1rem; overflow: auto; background: #f4f4f4; white-space: pre-wrap; }}
   </style>
 </head>
 <body>
-  <div id="gate">
-    <h2>{title}</h2>
-    <p>Enter your access token to load the documentation.</p>
-    <label for="api-key">Bearer token</label>
-    <input id="api-key" type="password" autocomplete="off" autofocus>
-    <button id="api-key-submit" type="button">Load</button>
-    <div id="gate-error" role="alert"></div>
-  </div>
-  <div id="swagger-ui"></div>
-  <script src="{_SWAGGER_JS}"></script>
-  <script>
+  <main>
+    <section class="gate" id="gate">
+      <h1>{title} API</h1>
+      <p>Enter an access token to load the OpenAPI schema.</p>
+      <label for="api-key">Bearer token</label>
+      <input id="api-key" type="password" autocomplete="off" autofocus>
+      <button id="load" type="button">Load schema</button>
+      <div id="error" role="alert"></div>
+    </section>
+    <pre id="schema"></pre>
+  </main>
+  <script nonce="{nonce}">
     (function () {{
       const keyInput = document.getElementById('api-key');
-      const button = document.getElementById('api-key-submit');
-      const errorBox = document.getElementById('gate-error');
+      const button = document.getElementById('load');
+      const errorBox = document.getElementById('error');
       const gate = document.getElementById('gate');
+      const schemaBox = document.getElementById('schema');
 
       async function loadDocs() {{
         errorBox.textContent = '';
@@ -100,46 +98,9 @@ async def swagger_ui(request: Request) -> HTMLResponse:
           }}
           const spec = await resp.json();
           gate.style.display = 'none';
-          // Swagger UI 5's FileItem widget doesn't trigger on OpenAPI 3.1's
-          // `contentMediaType: application/octet-stream`, so list[UploadFile]
-          // params render as text inputs filled with binary sample bytes.
-          // Substitute a real multi-file picker when items match that shape.
-          const FileArrayPlugin = function () {{
-            return {{
-              wrapComponents: {{
-                JsonSchema_array: (Original, system) => function ArrayOfFiles(props) {{
-                  const items = props.schema && props.schema.get && props.schema.get('items');
-                  const isFileArray = items && items.get
-                    && items.get('type') === 'string'
-                    && items.get('contentMediaType') === 'application/octet-stream';
-                  if (!isFileArray) {{
-                    return system.React.createElement(Original, props);
-                  }}
-                  return system.React.createElement('input', {{
-                    type: 'file',
-                    multiple: true,
-                    className: 'form-control',
-                    onChange: (e) => {{
-                      const files = Array.from(e.target.files || []);
-                      props.onChange(system.Im.List(files));
-                    }},
-                  }});
-                }},
-              }},
-            }};
-          }};
-          window.ui = SwaggerUIBundle({{
-            spec: spec,
-            dom_id: '#swagger-ui',
-            deepLinking: true,
-            presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
-            plugins: [FileArrayPlugin],
-            layout: 'BaseLayout',
-            requestInterceptor: (request) => {{
-              request.headers.Authorization = 'Bearer ' + key;
-              return request;
-            }}
-          }});
+          keyInput.value = '';
+          schemaBox.textContent = JSON.stringify(spec, null, 2);
+          schemaBox.style.display = 'block';
         }} catch (err) {{
           errorBox.textContent = 'Failed to load spec: ' + err;
         }}
@@ -153,4 +114,16 @@ async def swagger_ui(request: Request) -> HTMLResponse:
   </script>
 </body>
 </html>"""
-    return HTMLResponse(content=page)
+    return HTMLResponse(
+        content=page,
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": (
+                "default-src 'none'; "
+                f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

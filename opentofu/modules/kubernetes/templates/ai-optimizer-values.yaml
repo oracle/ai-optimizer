@@ -21,6 +21,10 @@ global:
 
 # -- API Server configuration
 server:
+  serviceAccount:
+    create: true
+    name: "${label}-server"
+    automountServiceAccountToken: true
   ssl:
     enabled: false
   image:

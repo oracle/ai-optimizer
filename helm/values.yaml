@@ -103,6 +103,13 @@ server:
   # -- Max number of distinct client sessions cached in memory (LRU eviction beyond this)
   maxClients: 64
 
+  # -- Dedicated identity for the Server pod. Enable token mounting only when
+  # the deployment uses a workload identity provider such as OKE.
+  serviceAccount:
+    create: true
+    name: ""
+    automountServiceAccountToken: false
+
   # autoscaling: HPA when enabled, requires metrics-server to be installed
   autoscaling:
     enabled: false

@@ -91,6 +91,8 @@ EOF
 - `external_oidc` consumes an existing OIDC registration;
 - `local_database` uses Oracle database accounts.
 
+Changing this value starts a fresh authentication realm. The apply preserves infrastructure and shared application data while removing the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Switching away from database authentication locks managed member database accounts.
+
 For external OIDC, provide the issuer, audience, required scopes, Admin subject, confidential client ID, and client secret through the `external_oidc_*` variables. The provider must issue signed JWT access tokens for the configured audience. AI Optimizer does not deploy or manage the provider.
 
 Register `https://<client-host>/oauth2callback` as both the callback and post-logout redirect with the provider. The generated OCI secret or supplied external secret is stored in OpenTofu state, so protect state and plan artifacts.

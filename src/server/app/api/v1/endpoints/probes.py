@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from _version import __version__
 from server.app.api.v1.schemas.probes import ProbeResponse, StatusResponse
 from server.app.auth.dependencies import AUTHORITY_STATE
+from server.app.auth.repository import assert_runtime_authority
 from server.app.database.config import get_core_pool
 from server.app.database.sql import execute_sql
 
@@ -42,6 +43,7 @@ async def readiness_probe():
             rows = await execute_sql(conn, "SELECT 1 FROM DUAL", max_rows=1)
         if rows != [(1,)]:
             raise RuntimeError(_CORE_UNAVAILABLE)
+        await assert_runtime_authority()
 
     try:
         await asyncio.wait_for(_check_core(), timeout=_READINESS_TIMEOUT_SECONDS)

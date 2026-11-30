@@ -79,46 +79,21 @@ def _configured_admin(app_settings: Settings) -> tuple[str | None, str, str | No
     )
 
 
-def _is_existing_admin(user: tuple, authority: tuple) -> bool:
-    user_id, auth_source, database_username, issuer, subject, role, status = user
-    if bytes(user_id) != ADMIN_USER_ID.bytes or role != "ADMIN" or status != "ACTIVE":
-        return False
-    if authority[0] == "OIDC":
-        return (auth_source, database_username, issuer, subject) == (
-            "OIDC",
-            None,
-            authority[4],
-            authority[5],
-        )
-    return auth_source == "DATABASE_END_USER" and database_username is not None and issuer is None and subject is None
-
-
-async def _migrate_pristine_authority(
+async def _reset_authentication_realm(
     conn: oracledb.AsyncConnection,
     existing: tuple,
     expected: tuple,
-    app_settings: Settings,
-) -> bool:
+) -> None:
+    """Replace identity-owned state while preserving the installation."""
     if existing[1:4] != expected[1:4]:
-        return False
-    for table in ("aio_users", "aio_auth_sessions", "aio_auth_audit"):
+        raise ValueError("Authentication authority does not match the configured deployment")
+    for table in ("aio_auth_sessions", "aio_auth_audit", "aio_users", "aio_settings", "aio_embed_jobs"):
         await execute_sql(conn, f"LOCK TABLE {table} IN EXCLUSIVE MODE")
-    users = await execute_sql(
-        conn,
-        "SELECT user_id, auth_source, database_username, issuer, subject, role, status "
-        "FROM aio_users ORDER BY user_id FETCH FIRST 2 ROWS ONLY",
-        max_rows=2,
-    )
-    if not users or len(users) != 1 or not _is_existing_admin(users[0], existing):
-        return False
-    activity = await execute_sql(
-        conn,
-        "SELECT (SELECT COUNT(*) FROM aio_auth_sessions), (SELECT COUNT(*) FROM aio_auth_audit) FROM dual",
-        max_rows=1,
-    )
-    if activity != [(0, 0)]:
-        return False
-
+    await execute_sql(conn, "DELETE FROM aio_auth_sessions")
+    await execute_sql(conn, "DELETE FROM aio_auth_audit")
+    await execute_sql(conn, "DELETE FROM aio_embed_jobs WHERE client LIKE 'user:%'")
+    await execute_sql(conn, "DELETE FROM aio_settings WHERE client LIKE 'user:%'")
+    await execute_sql(conn, "DELETE FROM aio_users")
     await execute_sql(
         conn,
         "UPDATE aio_auth_authority SET auth_mode = :auth_mode, schema_version = :schema_version, "
@@ -140,21 +115,36 @@ async def _migrate_pristine_authority(
             )
         ),
     )
-    database_username, auth_source, issuer, subject = _configured_admin(app_settings)
-    await execute_sql(
+
+
+async def _assert_runtime_authority(
+    conn: oracledb.AsyncConnection,
+    app_settings: Settings = settings,
+    *,
+    lock: bool = False,
+) -> None:
+    suffix = " FOR UPDATE" if lock else ""
+    rows = await execute_sql(
         conn,
-        "UPDATE aio_users SET auth_source = :auth_source, database_username = :database_username, "
-        "issuer = :issuer, subject = :subject, last_login = NULL, updated = SYSTIMESTAMP "
-        "WHERE user_id = :user_id",
-        {
-            "user_id": ADMIN_USER_ID.bytes,
-            "auth_source": auth_source,
-            "database_username": database_username,
-            "issuer": issuer,
-            "subject": subject,
-        },
+        "SELECT auth_mode, schema_version, oidc_issuer, oidc_admin_subject "
+        f"FROM aio_auth_authority WHERE authority_id = 1{suffix}",
+        max_rows=1,
     )
-    return True
+    expected = (
+        app_settings.auth_mode.upper(),
+        SCHEMA_VERSION,
+        app_settings.oidc_issuer if app_settings.auth_mode == "oidc" else None,
+        app_settings.oidc_admin_subject if app_settings.auth_mode == "oidc" else None,
+    )
+    if not rows or tuple(rows[0]) != expected:
+        raise AuthAuthorityNotInitialized("Authentication authority does not match the configured deployment")
+
+
+async def assert_runtime_authority(app_settings: Settings = settings) -> None:
+    """Fail when this process no longer matches the persisted authority."""
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        await _assert_runtime_authority(conn, app_settings)
 
 
 def _auth_user_from_row(row: tuple) -> AuthUser:
@@ -229,6 +219,7 @@ async def resolve_oidc_user(
     )
     pool = require_core_pool()
     async with pool.acquire() as conn:
+        await _assert_runtime_authority(conn, settings, lock=True)
         await execute_sql(
             conn,
             "MERGE INTO aio_users target USING (SELECT :issuer issuer, :subject subject FROM dual) source "
@@ -518,7 +509,7 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
     async with pool.acquire() as conn:
         previous_autocommit = conn.autocommit
         conn.autocommit = False
-        migrated_from = None
+        reset_from = None
         try:
             rows = await execute_sql(
                 conn,
@@ -532,12 +523,8 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
                     raise ValueError("Authentication authority does not match the configured deployment")
                 existing = tuple(rows[0][:6])
                 if existing != expected:
-                    if not await _migrate_pristine_authority(conn, existing, expected, app_settings):
-                        raise ValueError(
-                            "Authentication authority does not match the configured deployment; "
-                            "established authentication state requires an explicit migration"
-                        )
-                    migrated_from = str(existing[0])
+                    await _reset_authentication_realm(conn, existing, expected)
+                    reset_from = str(existing[0])
             else:
                 await execute_sql(
                     conn,
@@ -577,8 +564,8 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
                 },
             )
             await conn.commit()
-            if migrated_from:
-                LOGGER.info("Migrated pristine authentication authority from %s to %s", migrated_from, expected[0])
+            if reset_from:
+                LOGGER.info("Reset authentication realm from %s to %s", reset_from, expected[0])
         except Exception:
             await conn.rollback()
             raise

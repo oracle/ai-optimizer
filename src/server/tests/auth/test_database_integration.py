@@ -140,9 +140,7 @@ async def test_authentication_package_and_authority_setup_are_repeatable(async_o
     assert first.initialized == second.initialized
 
 
-async def test_pristine_authority_migrates_between_oidc_and_database_authentication(
-    async_oracle_connection, monkeypatch
-):
+async def test_authority_switch_resets_identity_realm_and_preserves_shared_state(async_oracle_connection, monkeypatch):
     conn = async_oracle_connection
     conn.autocommit = True
     for ddl in SCHEMA_DDL:
@@ -168,8 +166,37 @@ async def test_pristine_authority_migrates_between_oidc_and_database_authenticat
         }
     )
     local_settings = Settings.model_validate({"db_username": "AIO_M1_ADMIN"})
+    member_id = b"m" * 16
+    user_client = "user:realm-reset-member"
+    shared_client = "realm-reset-shared"
+    job_id = "realm-reset-job"
     try:
         await repository.bind_authority(oidc_settings)
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_users (user_id, username, auth_source, issuer, subject, role) "
+            "VALUES (:user_id, 'member', 'OIDC', :issuer, 'member', 'MEMBER')",
+            {"user_id": member_id, "issuer": oidc_settings.oidc_issuer},
+        )
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_auth_sessions (session_id, user_id, token_digest, expires) "
+            "VALUES (:session_id, :user_id, :digest, SYSTIMESTAMP + INTERVAL '1' HOUR)",
+            {"session_id": b"s" * 16, "user_id": member_id, "digest": b"d" * 32},
+        )
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_auth_audit (event_id, event_type, user_id) VALUES (:event_id, 'LOGIN', :user_id)",
+            {"event_id": b"a" * 16, "user_id": member_id},
+        )
+        await execute_sql(conn, "INSERT INTO aio_settings (client) VALUES (:client)", {"client": user_client})
+        await execute_sql(conn, "INSERT INTO aio_settings (client) VALUES (:client)", {"client": shared_client})
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_embed_jobs (job_id, client, owner_pod, status, target_db) "
+            "VALUES (:job_id, :client, 'test-pod', 'queued', 'TEST')",
+            {"job_id": job_id, "client": user_client},
+        )
         authority = await repository.bind_authority(local_settings)
 
         authority_rows = await execute_sql(
@@ -186,6 +213,16 @@ async def test_pristine_authority_migrates_between_oidc_and_database_authenticat
         assert authority.auth_mode == "local_users"
         assert authority_rows == [("LOCAL_USERS", None, None)]
         assert admin_rows == [("DATABASE_END_USER", "AIO_M1_ADMIN", None, None)]
+        reset_counts = await execute_sql(
+            conn,
+            "SELECT (SELECT COUNT(*) FROM aio_auth_sessions), (SELECT COUNT(*) FROM aio_auth_audit), "
+            "(SELECT COUNT(*) FROM aio_settings WHERE client = :user_client), "
+            "(SELECT COUNT(*) FROM aio_embed_jobs WHERE job_id = :job_id), "
+            "(SELECT COUNT(*) FROM aio_settings WHERE client = :shared_client) FROM dual",
+            {"user_client": user_client, "job_id": job_id, "shared_client": shared_client},
+            max_rows=1,
+        )
+        assert reset_counts == [(0, 0, 0, 0, 1)]
 
         authority = await repository.bind_authority(oidc_settings)
         authority_rows = await execute_sql(
@@ -208,6 +245,12 @@ async def test_pristine_authority_migrates_between_oidc_and_database_authenticat
         await execute_sql(conn, "DELETE FROM aio_auth_sessions")
         await execute_sql(conn, "DELETE FROM aio_users")
         await execute_sql(conn, "DELETE FROM aio_auth_authority")
+        await execute_sql(conn, "DELETE FROM aio_embed_jobs WHERE job_id = :job_id", {"job_id": job_id})
+        await execute_sql(
+            conn,
+            "DELETE FROM aio_settings WHERE client IN (:user_client, :shared_client)",
+            {"user_client": user_client, "shared_client": shared_client},
+        )
 
 
 async def test_database_members_sessions_password_change_and_revocation(async_oracle_connection, monkeypatch):

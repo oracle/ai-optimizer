@@ -9,7 +9,7 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 
 The **AI Optimizer** exposes an [MCP](https://modelcontextprotocol.io/) server built on [FastMCP](https://gofastmcp.com/). All registered tools are available over the MCP protocol at the `/mcp` endpoint and through the REST API at `/mcp/tools`.
 
-An authenticated external client can invoke the tools registered on the API server. When SQLcl is registered, its process and commands run on the API server. SQLcl restrict level `4` is the default; an operator can configure a lower level with `AIO_SQLCL_MCP_LEVEL` when additional SQLcl capabilities are required. See [SQLcl MCP Server](../guides/sqlcl-mcp-server).
+An authenticated external client can invoke the tools authorized for its role. Members can use SQLcl connection, schema, read-only query, and request-status tools; other SQLcl tools require Admin. When SQLcl is registered, its process and commands run on the API server. SQLcl restrict level `4` is the default; an operator can configure a lower level with `AIO_SQLCL_MCP_LEVEL` when additional SQLcl capabilities are required. See [SQLcl MCP Server](../guides/sqlcl-mcp-server).
 
 Developers can add custom tools by dropping a Python file into the tools package — no other files need to be edited.
 

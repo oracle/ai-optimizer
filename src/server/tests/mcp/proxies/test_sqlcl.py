@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
 from fastmcp.server.providers.proxy import ProxyProvider, ProxyTool
 from mcp.types import TextContent
@@ -381,10 +382,17 @@ async def test_register_sqlcl_proxy_success(reset_sqlcl_provider, monkeypatch):
     monkeypatch.setattr(sqlcl, "_create_connection_store", _fake_store)
 
     good = DatabaseConfig(
-        alias="CORE", username="scott", password=SecretStr("tiger"), dsn="db", config_dir="/tmp/custom"
+        alias="APP", username="scott", password=SecretStr("tiger"), dsn="db", config_dir="/tmp/custom"
     )
-    bad = DatabaseConfig(alias="BAD")
-    settings.database_configs = [good, bad]
+    core = DatabaseConfig(alias="CORE", username="owner", password=SecretStr("owner-password"), dsn="db")
+    managed = DatabaseConfig(
+        alias="MANAGED",
+        username="member",
+        password=SecretStr("member-password"),
+        dsn="db",
+        managed_by="dds:APP",
+    )
+    settings.database_configs = [good, core, managed]
 
     monkeypatch.setenv("TNS_ADMIN", "/env/tns")
 
@@ -393,10 +401,10 @@ async def test_register_sqlcl_proxy_success(reset_sqlcl_provider, monkeypatch):
     # Store cleared before anything else
     clear_mock.assert_called_once()
 
-    # Connection stores created (only valid database)
-    assert len(store_calls) == 1
-    call = store_calls[0]
-    assert call["alias"] == "CORE"
+    # Every complete connection is available; authorization is enforced when connecting.
+    assert {call["alias"] for call in store_calls} == {"APP", "CORE", "MANAGED"}
+    call = next(call for call in store_calls if call["alias"] == "APP")
+    assert call["alias"] == "APP"
     assert call["env"]["TNS_ADMIN"] == "/tmp/custom"
 
     # The verified and mounted processes must use the same canonical arguments.
@@ -435,7 +443,7 @@ async def test_register_sqlcl_proxy_store_error(reset_sqlcl_provider, monkeypatc
 
     monkeypatch.setattr(sqlcl, "_create_connection_store", _raise_store)
     settings.database_configs = [
-        DatabaseConfig(alias="CORE", username="scott", password=SecretStr("tiger"), dsn="db"),
+        DatabaseConfig(alias="APP", username="scott", password=SecretStr("tiger"), dsn="db"),
     ]
 
     caplog.set_level("ERROR")
@@ -456,7 +464,7 @@ async def test_ensure_sqlcl_saved_connection_recreates_alias(monkeypatch):
 
     settings.database_configs = [
         DatabaseConfig(
-            alias="CORE",
+            alias="APP",
             username="scott",
             password=SecretStr("tiger"),
             dsn="db",
@@ -465,7 +473,7 @@ async def test_ensure_sqlcl_saved_connection_recreates_alias(monkeypatch):
     ]
     monkeypatch.setenv("TNS_ADMIN", "/env/tns")
 
-    ok = await sqlcl.ensure_sqlcl_saved_connection("CORE")
+    ok = await sqlcl.ensure_sqlcl_saved_connection("APP")
 
     assert ok is True
     create_mock.assert_awaited_once()
@@ -473,7 +481,7 @@ async def test_ensure_sqlcl_saved_connection_recreates_alias(monkeypatch):
     assert await_args is not None
     call = await_args.kwargs
     assert call["sqlcl_binary"] == sqlcl_binary
-    assert call["alias"] == "CORE"
+    assert call["alias"] == "APP"
     assert call["username"] == "scott"
     assert call["password"] == "tiger"
     assert call["dsn"] == "db"
@@ -493,6 +501,29 @@ async def test_ensure_sqlcl_saved_connection_returns_false_when_alias_unknown(mo
 
     assert ok is False
     create_mock.assert_not_called()
+
+
+async def test_ensure_sqlcl_saved_connection_restores_core_and_managed_aliases(monkeypatch):
+    monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
+    create_mock = AsyncMock()
+    refresh_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(sqlcl, "_create_connection_store", create_mock)
+    monkeypatch.setattr(sqlcl, "_refresh_sqlcl_proxy_unlocked", refresh_mock)
+    settings.database_configs = [
+        DatabaseConfig(alias="CORE", username="owner", password=SecretStr("owner-password"), dsn="db"),
+        DatabaseConfig(
+            alias="MANAGED",
+            username="member",
+            password=SecretStr("member-password"),
+            dsn="db",
+            managed_by="dds:APP",
+        ),
+    ]
+
+    assert await sqlcl.ensure_sqlcl_saved_connection("CORE") is True
+    assert await sqlcl.ensure_sqlcl_saved_connection("MANAGED") is True
+    assert {call.kwargs["alias"] for call in create_mock.await_args_list} == {"CORE", "MANAGED"}
+    assert refresh_mock.await_count == 2
 
 
 async def test_register_sqlcl_proxy_creation_failure(reset_sqlcl_provider, monkeypatch, caplog):
@@ -882,7 +913,7 @@ async def test_discovered_proxy_tool_routes_through_refreshed_transport():
     provider.replace(cast(StdioTransport, old_backend), provider.create_delegate())
     frontend = FastMCP("frontend")
     frontend.add_provider(provider, namespace="sqlcl")
-    discovered = await frontend.get_tool("sqlcl_version")
+    discovered = await provider.get_tool("version")
     assert discovered is not None
 
     provider.replace(cast(StdioTransport, new_backend), provider.create_delegate())
@@ -893,20 +924,148 @@ async def test_discovered_proxy_tool_routes_through_refreshed_transport():
     assert content.text == "new"
 
 
-async def test_proxy_tools_declare_mutation_authorization():
+async def test_proxy_tools_limit_member_authorization_to_nl2sql():
     backend = FastMCP("sqlcl")
 
-    @backend.tool(name="query", annotations={"read_only_hint": True})
-    def query() -> str:
-        return "read"
+    @backend.tool(name="connect")
+    def connect() -> str:
+        return "connected"
+
+    @backend.tool(name="schema_information", annotations={"read_only_hint": True})
+    def schema_information() -> str:
+        return "schema"
+
+    @backend.tool(name="sql_run")
+    def sql_run(sql: str) -> str:
+        return sql
+
+    @backend.tool(name="request_status", annotations={"read_only_hint": True})
+    def request_status() -> str:
+        return "done"
 
     @backend.tool(name="execute")
     def execute() -> str:
         return "write"
 
     provider = sqlcl._SQLclProvider()
-    read_tool = provider._sanitize_tool(await backend.get_tool("query"))
-    write_tool = provider._sanitize_tool(await backend.get_tool("execute"))
+    for name in ("connect", "schema_information", "sql_run", "request_status"):
+        member_tool = provider._sanitize_tool(await backend.get_tool(name))
+        assert member_tool is not None and member_tool.auth is None
+    admin_tool = provider._sanitize_tool(await backend.get_tool("execute"))
 
-    assert read_tool is not None and read_tool.auth is None
-    assert write_tool is not None and write_tool.auth is not None
+    assert admin_tool is not None and admin_tool.auth is not None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT * FROM employees",
+        'SELECT "Employee Name" FROM "Employees"',
+        "SELECT 'update; delete' AS text FROM dual;",
+        "WITH current_rows AS (SELECT * FROM employees) SELECT * FROM current_rows",
+        "/* report */ SELECT COUNT(*) FROM employees -- current total",
+    ],
+)
+def test_member_sql_accepts_single_read_query(statement):
+    assert sqlcl._is_read_only_sql(statement) is True
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE employees SET salary = 0",
+        "DELETE FROM employees",
+        "SELECT * FROM employees FOR UPDATE",
+        "SELECT * FROM employees; DELETE FROM employees",
+        "BEGIN NULL; END;",
+        "WITH FUNCTION mutate RETURN NUMBER IS BEGIN RETURN 1; END; SELECT mutate() FROM dual",
+        "SELECT DBMS_LOCK.SLEEP(1) FROM dual",
+        'SELECT "DBMS_LOCK".SLEEP(1) FROM dual',
+        "SELECT UTL_HTTP.REQUEST('https://example.test') FROM dual",
+        "SELECT employee_sequence.NEXTVAL FROM dual",
+        "",
+    ],
+)
+def test_member_sql_rejects_non_read_queries(statement):
+    assert sqlcl._is_read_only_sql(statement) is False
+
+
+async def test_member_sql_tool_forwards_select_and_rejects_update(monkeypatch):
+    backend = FastMCP("sqlcl")
+
+    @backend.tool(name="sql_run")
+    def sql_run(sql: str) -> str:
+        return sql
+
+    provider = sqlcl._SQLclProvider()
+    provider.replace(cast(StdioTransport, backend), provider.create_delegate())
+    frontend = FastMCP("frontend")
+    tool = await provider.get_tool("sql_run")
+    monkeypatch.setattr(
+        sqlcl,
+        "get_access_token",
+        lambda: SimpleNamespace(claims={"roles": ["member"], "workspace": "user:member"}),
+    )
+    monkeypatch.setattr(sqlcl, "resolve_effective_tool_alias", lambda workspace: "APP")
+
+    assert isinstance(tool, sqlcl._ReadOnlySQLTool)
+    result = await tool.run({"sql": "SELECT 1 FROM dual"}, context=Context(frontend))
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "SELECT 1 FROM dual"
+
+    with pytest.raises(ToolError, match="read-only SELECT"):
+        await tool.run({"sql": "DROP TABLE important_data"}, context=Context(frontend))
+
+
+async def test_member_connect_is_scoped_to_workspace_and_dds_alias(monkeypatch):
+    backend = FastMCP("sqlcl")
+
+    @backend.tool(name="connect")
+    def connect(connection_name: str) -> str:
+        return connection_name
+
+    provider = sqlcl._SQLclProvider()
+    provider.replace(cast(StdioTransport, backend), provider.create_delegate())
+    tool = await provider.get_tool("connect")
+    assert isinstance(tool, sqlcl._AuthorizedConnectTool)
+    monkeypatch.setattr(
+        sqlcl,
+        "get_access_token",
+        lambda: SimpleNamespace(claims={"roles": ["member"], "workspace": "user:member"}),
+    )
+    selected = {"alias": "CORE::GOVERNED_USER"}
+    monkeypatch.setattr(sqlcl, "resolve_effective_tool_alias", lambda workspace: selected["alias"])
+    frontend = FastMCP("frontend")
+
+    result = await tool.run({"connection_name": "core::governed_user"}, context=Context(frontend))
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "core::governed_user"
+
+    with pytest.raises(ToolError, match="unavailable"):
+        await tool.run({"connection_name": "OTHER"}, context=Context(frontend))
+
+    selected["alias"] = "CORE"
+    with pytest.raises(ToolError, match="unavailable"):
+        await tool.run({"connection_name": "CORE"}, context=Context(frontend))
+
+
+async def test_admin_can_connect_directly_to_core(monkeypatch):
+    backend = FastMCP("sqlcl")
+
+    @backend.tool(name="connect")
+    def connect(connection_name: str) -> str:
+        return connection_name
+
+    provider = sqlcl._SQLclProvider()
+    provider.replace(cast(StdioTransport, backend), provider.create_delegate())
+    tool = await provider.get_tool("connect")
+    assert isinstance(tool, sqlcl._AuthorizedConnectTool)
+    monkeypatch.setattr(
+        sqlcl,
+        "get_access_token",
+        lambda: SimpleNamespace(claims={"roles": ["admin"], "workspace": "user:admin"}),
+    )
+
+    result = await tool.run({"connection_name": "CORE"}, context=Context(FastMCP("frontend")))
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "CORE"

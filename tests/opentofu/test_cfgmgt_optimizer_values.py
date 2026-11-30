@@ -290,6 +290,28 @@ def test_local_database_values_omit_oidc_configuration(tmp_path):
     assert "clientId:" not in rendered
 
 
+def test_oke_server_uses_service_account_scoped_workload_identity(tmp_path):
+    rendered = yaml.safe_load(_render(tmp_path, is_obs=False, byo_url=""))
+    assert rendered["server"]["serviceAccount"] == {
+        "create": True,
+        "name": "test-server",
+        "automountServiceAccountToken": True,
+    }
+
+    policy = (REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "iam.tf").read_text()
+    assert "request.principal.service_account = '%s-server'" in policy
+    assert "request.principal.cluster_id = '%s'" in policy
+    assert "target.bucket.name = '%s'" in policy
+    assert "use generative-ai-family in tenancy" not in policy
+    assert "manage objects in compartment" not in policy
+
+    vm_policy = (REPO_ROOT / "opentofu" / "modules" / "vm" / "iam.tf").read_text()
+    assert "use autonomous-database-family" in vm_policy
+    assert "where target.id = '%s'" in vm_policy
+    assert "use generative-ai-family in tenancy" not in vm_policy
+    assert "where target.bucket.name = '%s'" in vm_policy
+
+
 @pytest.mark.parametrize("path", [K8S_VARIABLES_PATH, VM_VARIABLES_PATH])
 def test_deployment_modules_reject_incomplete_db_conn(path: Path):
     """Both deployment modules validate the final generated connection."""

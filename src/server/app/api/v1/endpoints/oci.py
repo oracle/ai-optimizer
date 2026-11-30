@@ -8,12 +8,13 @@ Endpoints for retrieving OCI profile configurations.
 
 import logging
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from server.app.api.v1.endpoints._helpers import _build_updates, _log_sensitive_read
 from server.app.api.v1.persistence import persistence_succeeded
-from server.app.auth.dependencies import WorkspaceKey
+from server.app.auth.dependencies import WorkspaceKey, require_admin, require_authenticated
+from server.app.auth.models import AuthContext
 from server.app.core.client_locks import _client_lock
 from server.app.core.constants import PERSIST_FAIL_DETAIL as _PERSIST_FAIL
 from server.app.core.error_detail import response_error_detail
@@ -59,11 +60,13 @@ async def get_oci_profile(
     auth_profile: str,
     request: Request,
     include_sensitive: bool = Query(default=False),
+    context: AuthContext = Depends(require_authenticated),
 ):
     """Return a single OCI profile configuration by auth_profile (case-insensitive)."""
     for cfg in settings.oci_configs:
         if cfg.auth_profile.lower() == auth_profile.lower():
             if include_sensitive:
+                await require_admin(context)
                 _log_sensitive_read(LOGGER, "oci", cfg.auth_profile, request)
                 return JSONResponse(content=cfg.model_dump(mode="json", context={REVEAL_KEY: True}))
             return cfg.model_dump(exclude=SENSITIVE_FIELDS)

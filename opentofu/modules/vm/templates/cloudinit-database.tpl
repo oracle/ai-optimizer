@@ -108,11 +108,11 @@ write_files:
         attempt=1
         while [ $attempt -le $max_attempts ]; do
           echo "Waiting for Database... ${db_name}"
-          ID=$(oci db autonomous-database list --compartment-id ${compartment_id} --display-name ${db_name} \
-            --lifecycle-state AVAILABLE --query 'data[0].id' --raw-output)
-          if [ -n "$ID" ]; then
-            echo "Database Found; Downloading Wallet for $ID..."
-            oci db autonomous-database generate-wallet --autonomous-database-id $ID --password '${db_password}' --file /app/tns_admin/wallet.zip
+          STATE=$(oci db autonomous-database get --autonomous-database-id ${db_ocid} \
+            --query 'data."lifecycle-state"' --raw-output)
+          if [ "$STATE" == "AVAILABLE" ]; then
+            echo "Database Found; Downloading Wallet..."
+            oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid} --password '${db_password}' --file /app/tns_admin/wallet.zip
             break
           fi
           sleep 15

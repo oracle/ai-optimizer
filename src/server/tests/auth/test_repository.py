@@ -109,7 +109,7 @@ async def test_oidc_authority_refuses_wrong_admin_subject(monkeypatch):
         await repository.verify_authority(app_settings)
 
 
-async def test_bind_authority_migrates_pristine_oidc_admin_to_database(monkeypatch):
+async def test_bind_authority_resets_oidc_realm_to_database_authentication(monkeypatch):
     oidc_settings = _settings(
         oidc_issuer="https://identity.example.test",
         oidc_admin_subject="oidc-admin",
@@ -118,28 +118,7 @@ async def test_bind_authority_migrates_pristine_oidc_admin_to_database(monkeypat
     identity = ("LOGICAL_DB", "APP_SCHEMA")
     now = datetime.now(UTC)
     existing = (*repository._configured_authority(oidc_settings, identity), now, now)
-    admin = (
-        repository.ADMIN_USER_ID.bytes,
-        "OIDC",
-        None,
-        oidc_settings.oidc_issuer,
-        oidc_settings.oidc_admin_subject,
-        "ADMIN",
-        "ACTIVE",
-    )
-    execute = AsyncMock(
-        side_effect=[
-            [existing],
-            None,
-            None,
-            None,
-            [admin],
-            [(0, 0)],
-            None,
-            None,
-            None,
-        ]
-    )
+    execute = AsyncMock(side_effect=[[existing], *([None] * 12)])
     conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
     expected = SimpleNamespace(auth_mode="local_users")
     monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=identity))
@@ -155,55 +134,88 @@ async def test_bind_authority_migrates_pristine_oidc_admin_to_database(monkeypat
     conn.rollback.assert_not_awaited()
     statements = [call.args[1] for call in execute.await_args_list]
     assert statements[0].endswith("FOR UPDATE")
-    assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 3
+    assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 5
+    assert "DELETE FROM aio_auth_sessions" in statements
+    assert "DELETE FROM aio_auth_audit" in statements
+    assert "DELETE FROM aio_embed_jobs WHERE client LIKE 'user:%'" in statements
+    assert "DELETE FROM aio_settings WHERE client LIKE 'user:%'" in statements
+    assert "DELETE FROM aio_users" in statements
     authority_update = next(call for call in execute.await_args_list if "UPDATE aio_auth_authority SET" in call.args[1])
     assert authority_update.args[2]["auth_mode"] == "LOCAL_USERS"
-    admin_update = next(call for call in execute.await_args_list if "UPDATE aio_users SET" in call.args[1])
-    assert admin_update.args[2]["database_username"] == "APP_ADMIN"
+    admin_insert = next(call for call in execute.await_args_list if "MERGE INTO aio_users" in call.args[1])
+    assert admin_insert.args[2]["database_username"] == "APP_ADMIN"
 
 
-@pytest.mark.parametrize(
-    ("users", "activity"),
-    [
-        (
-            [
-                (repository.ADMIN_USER_ID.bytes, "OIDC", None, "issuer", "subject", "ADMIN", "ACTIVE"),
-                (b"x" * 16, "OIDC", None, "issuer", "member", "MEMBER", "ACTIVE"),
-            ],
-            [(0, 0)],
-        ),
-        ([(repository.ADMIN_USER_ID.bytes, "OIDC", None, "issuer", "subject", "ADMIN", "ACTIVE")], [(1, 0)]),
-        ([(repository.ADMIN_USER_ID.bytes, "OIDC", None, "issuer", "subject", "ADMIN", "ACTIVE")], [(0, 1)]),
-    ],
-    ids=["member", "session", "audit"],
-)
-async def test_pristine_authority_migration_refuses_authentication_history(monkeypatch, users, activity):
-    app_settings = _settings()
-    existing = ("OIDC", repository.SCHEMA_VERSION, "LOGICAL_DB", "APP_SCHEMA", "issuer", "subject")
-    expected = repository._configured_authority(app_settings, ("LOGICAL_DB", "APP_SCHEMA"))
-    side_effect = [None, None, None, users]
-    if len(users) == 1:
-        side_effect.append(activity)
-    execute = AsyncMock(side_effect=side_effect)
-    monkeypatch.setattr(repository, "execute_sql", execute)
-
-    migrated = await repository._migrate_pristine_authority(cast(Any, object()), existing, expected, app_settings)
-
-    assert migrated is False
-    assert not any("UPDATE aio_auth" in call.args[1] for call in execute.await_args_list)
-
-
-async def test_pristine_authority_migration_refuses_different_core(monkeypatch):
+async def test_realm_reset_refuses_different_core(monkeypatch):
     app_settings = _settings()
     existing = ("OIDC", repository.SCHEMA_VERSION, "OTHER_DB", "APP_SCHEMA", "issuer", "subject")
     expected = repository._configured_authority(app_settings, ("LOGICAL_DB", "APP_SCHEMA"))
     execute = AsyncMock()
     monkeypatch.setattr(repository, "execute_sql", execute)
 
-    migrated = await repository._migrate_pristine_authority(cast(Any, object()), existing, expected, app_settings)
-
-    assert migrated is False
+    with pytest.raises(ValueError, match="Authentication authority does not match"):
+        await repository._reset_authentication_realm(cast(Any, object()), existing, expected)
     execute.assert_not_awaited()
+
+
+async def test_oidc_resolution_locks_and_checks_runtime_authority(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="oidc-admin",
+    )
+    conn = SimpleNamespace(commit=AsyncMock())
+    execute = AsyncMock(
+        side_effect=[
+            [("OIDC", repository.SCHEMA_VERSION, app_settings.oidc_issuer, app_settings.oidc_admin_subject)],
+            None,
+        ]
+    )
+    monkeypatch.setattr(repository, "settings", app_settings)
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+    monkeypatch.setattr(
+        repository,
+        "get_user_by_oidc_subject",
+        AsyncMock(return_value=SimpleNamespace(user_id=repository.ADMIN_USER_ID)),
+    )
+    assert app_settings.oidc_issuer is not None
+    assert app_settings.oidc_admin_subject is not None
+
+    await repository.resolve_oidc_user(
+        issuer=app_settings.oidc_issuer,
+        subject=app_settings.oidc_admin_subject,
+        username="admin",
+        display_name=None,
+        email=None,
+    )
+
+    assert execute.await_args_list[0].args[1].endswith("FOR UPDATE")
+    assert "MERGE INTO aio_users" in execute.await_args_list[1].args[1]
+
+
+async def test_oidc_resolution_rejects_stale_replica(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="oidc-admin",
+    )
+    conn = SimpleNamespace(commit=AsyncMock())
+    execute = AsyncMock(return_value=[("LOCAL_USERS", repository.SCHEMA_VERSION, None, None)])
+    monkeypatch.setattr(repository, "settings", app_settings)
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+    assert app_settings.oidc_issuer is not None
+
+    with pytest.raises(repository.AuthAuthorityNotInitialized):
+        await repository.resolve_oidc_user(
+            issuer=app_settings.oidc_issuer,
+            subject="member",
+            username="member",
+            display_name=None,
+            email=None,
+        )
+
+    assert len(execute.await_args_list) == 1
+    conn.commit.assert_not_awaited()
 
 
 async def test_user_and_session_lookups_map_oracle_rows(monkeypatch):

@@ -23,6 +23,19 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 
 
+{{/* Server service account name. */}}
+{{- define "ai-optimizer.server.serviceAccountName" -}}
+{{- $configured := .Values.server.serviceAccount.name | default "" | trim -}}
+{{- if $configured -}}
+{{- $configured -}}
+{{- else if not .Values.server.serviceAccount.create -}}
+{{- fail "server.serviceAccount.name is required when server.serviceAccount.create=false" -}}
+{{- else -}}
+{{- printf "%s-server" (include "ai-optimizer.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end }}
+
+
 {{/* ******************************************
 Expand the name of the chart.
 *********************************************** */}}

@@ -281,6 +281,14 @@ Use `scripts/oci_config.py` to create the `fileSecretName` secret from your `~/.
 | `server.models.cohere.secretName` | Secret containing Cohere API key | `""` |
 | `server.models.cohere.secretKey` | Key within secret | `"apiKey"` |
 
+#### Server Service Account
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `server.serviceAccount.create` | Create the dedicated Server service account | `true` |
+| `server.serviceAccount.name` | Service account name; generated when empty | `""` |
+| `server.serviceAccount.automountServiceAccountToken` | Mount a token for workload identity | `false` |
+
 #### Server Ingress
 
 | Parameter | Description | Default |

@@ -15,8 +15,9 @@ from server.app.auth.models import Principal
 from server.app.auth.policy import ROUTE_POLICIES
 from server.app.auth.service import AUTHENTICATORS, AuthenticationError
 from server.app.core.schemas import ClientSettings
-from server.app.core.settings import _client_store
+from server.app.core.settings import _client_store, settings
 from server.app.runtime.langgraph.chat import ChatOrchestrator
+from server.tests.conftest import make_test_database_config, make_test_model_config, make_test_oci_profile
 
 _ADMIN_ID = UUID("f4304c28-4bf6-5e7d-a284-33cc0a5a6c01")
 _MEMBER_ID = UUID("0fc6d82d-56ea-44c6-933f-a50fe69db9e0")
@@ -127,6 +128,29 @@ async def test_member_cannot_mutate_shared_configuration(app_client, two_users):
     admin = {"Authorization": "Bearer test-token"}
     assert (await app_client.post("/v1/databases", headers=member)).status_code == 403
     assert (await app_client.post("/v1/databases", headers=admin)).status_code == 422
+
+
+@pytest.mark.unit
+@pytest.mark.anyio
+async def test_only_admin_can_read_sensitive_configuration(app_client, two_users):
+    del two_users
+    member = {"Authorization": "Bearer member-token"}
+    admin = {"Authorization": "Bearer test-token"}
+    original = (settings.database_configs, settings.model_configs, settings.oci_configs)
+    settings.database_configs = [make_test_database_config()]
+    settings.model_configs = [make_test_model_config()]
+    settings.oci_configs = [make_test_oci_profile()]
+    try:
+        paths = ("/v1/databases/TEST", "/v1/models/openai/test-model", "/v1/oci/TEST")
+        for path in paths:
+            masked = await app_client.get(path, headers=member)
+            forbidden = await app_client.get(path, params={"include_sensitive": "true"}, headers=member)
+            sensitive = await app_client.get(path, params={"include_sensitive": "true"}, headers=admin)
+            assert masked.status_code == 200
+            assert forbidden.status_code == 403
+            assert sensitive.status_code == 200
+    finally:
+        settings.database_configs, settings.model_configs, settings.oci_configs = original
 
 
 @pytest.mark.unit

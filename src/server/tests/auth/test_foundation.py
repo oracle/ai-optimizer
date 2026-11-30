@@ -21,6 +21,7 @@ from server.app.auth.setup import (
     _ensure_login_data_role,
     _init_core_database_with_retry,
     _install_local_user_management,
+    _lock_retired_local_members,
 )
 from server.app.core.settings import (
     CoreDatabaseConfigurationError,
@@ -263,6 +264,35 @@ async def test_missing_member_privileges_do_not_block_local_authentication(monke
     assert available is False
     install.assert_awaited_once()
     assert "Local member administration is unavailable: ALTER END USER privilege" in caplog.text
+
+
+async def test_oidc_setup_locks_retired_local_members(monkeypatch):
+    calls = []
+
+    class Cursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def callproc(self, name, args):
+            calls.append((name, args))
+
+    conn = type("Connection", (), {"cursor": lambda self: Cursor()})()
+    execute = AsyncMock(side_effect=[[("LOCAL_USERS",)], [("MEMBER_ONE",), ("MEMBER_TWO",)]])
+    monkeypatch.setattr(
+        "server.app.auth.setup.settings",
+        _settings(oidc_issuer="https://identity.example.test", oidc_admin_subject="admin"),
+    )
+    monkeypatch.setattr("server.app.auth.setup.execute_sql", execute)
+
+    await _lock_retired_local_members(cast(Any, conn))
+
+    assert calls == [
+        ("AIO_AUTH_ADMIN.ALTER_USER", ["MEMBER_ONE", "LOCK", None]),
+        ("AIO_AUTH_ADMIN.ALTER_USER", ["MEMBER_TWO", "LOCK", None]),
+    ]
 
 
 async def test_setup_reuses_preprovisioned_connect_role(monkeypatch):

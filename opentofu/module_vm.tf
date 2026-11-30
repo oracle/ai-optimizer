@@ -43,6 +43,7 @@ module "vm" {
   ssl_key_pem            = local.ssl_key_pem
   lb_certificate_ocid    = oci_certificates_management_certificate.lb_cert.id
   db_name                = local.db_name
+  db_ocid                = local.db_ocid
   db_conn                = local.db_conn
   vm_is_gpu_shape        = local.is_always_free ? false : var.vm_is_gpu_shape
   compute_install_ollama = var.compute_install_ollama

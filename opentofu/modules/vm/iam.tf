@@ -17,27 +17,27 @@ resource "oci_identity_policy" "identity_node_policies" {
   compartment_id = var.tenancy_id
   name           = format("%s-compute-instance-policy", var.label_prefix)
   description    = format("%s InstancePrinciples", var.label_prefix)
-  statements = [
+  statements = compact([
+    contains(["ADB", "ADB-S"], var.db_conn.db_type) ? format(
+      "allow dynamic-group %s to use autonomous-database-family in compartment id %s where target.id = '%s'",
+      oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id, var.db_ocid
+    ) : null,
     format(
-      "allow dynamic-group %s to use autonomous-database-family in compartment id %s",
+      "allow dynamic-group %s to use generative-ai-family in compartment id %s",
       oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id
     ),
-    format(
+    var.object_storage_bucket != "" ? format(
       "allow dynamic-group %s to read objectstorage-namespaces in compartment id %s",
       oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id
-    ),
-    format(
+    ) : null,
+    var.object_storage_bucket != "" ? format(
       "allow dynamic-group %s to inspect buckets in compartment id %s",
       oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id
-    ),
-    format(
-      "allow dynamic-group %s to read objects in compartment id %s",
-      oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id
-    ),
-    format(
-      "allow dynamic-group %s to use generative-ai-family in tenancy",
-      oci_identity_dynamic_group.compute_dynamic_group.name
-    ),
-  ]
+    ) : null,
+    var.object_storage_bucket != "" ? format(
+      "allow dynamic-group %s to read objects in compartment id %s where target.bucket.name = '%s'",
+      oci_identity_dynamic_group.compute_dynamic_group.name, var.compartment_id, var.object_storage_bucket
+    ) : null,
+  ])
   provider = oci.home_region
 }
