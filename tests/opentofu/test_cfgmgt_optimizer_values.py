@@ -17,6 +17,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "templates" / "ai-optimizer-values.yaml"
@@ -24,8 +25,14 @@ CHART_DIR = REPO_ROOT / "helm"
 ROOT_MAIN_PATH = REPO_ROOT / "opentofu" / "main.tf"
 ROOT_PROVIDER_PATH = REPO_ROOT / "opentofu" / "provider.tf"
 ROOT_VARIABLES_PATH = REPO_ROOT / "opentofu" / "variables.tf"
+ROOT_OIDC_PATH = REPO_ROOT / "opentofu" / "iam_oidc.tf"
+ROOT_OUTPUT_PATH = REPO_ROOT / "opentofu" / "output.tf"
+ROOT_SCHEMA_PATH = REPO_ROOT / "opentofu" / "schema.yaml"
 K8S_VARIABLES_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "variables.tf"
+K8S_MANIFEST_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "templates" / "k8s-manifest.yaml"
 VM_VARIABLES_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "variables.tf"
+VM_COMPUTE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-compute.tpl"
+VM_DATABASE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-database.tpl"
 BYO_URL = "iad.ocir.io/byo-namespace"
 COOKIE_SECRET = "cccccccccccccccccccccccccccccccc"
 
@@ -48,11 +55,18 @@ _INTERNAL_HOST_RE = re.compile(
 )
 
 
-def _render(tmp_path: Path, is_obs: bool, byo_url: str) -> str:
+def _render(
+    tmp_path: Path,
+    is_obs: bool,
+    byo_url: str,
+    ssl_hostname: str = "optimizer.example.test",
+    oidc_enabled: bool = True,
+) -> str:
     """Render ai-optimizer-values.yaml the way cfgmgt_optimizer.tf does:
     is_observability_enabled forwards directly; byo_ocir_url is
     forwarded as ocir_url."""
     is_obs_hcl = "true" if is_obs else "false"
+    oidc_enabled_hcl = "true" if oidc_enabled else "false"
     main_tf = tmp_path / "main.tf"
     main_tf.write_text(
         textwrap.dedent(
@@ -72,8 +86,18 @@ def _render(tmp_path: Path, is_obs: bool, byo_url: str) -> str:
                 node_pool_gpu_deploy     = false
                 install_ollama           = false
                 app_version              = "0.0.0"
-                ssl_enabled              = false
                 client_cookie_secret     = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                oidc_enabled             = {oidc_enabled_hcl}
+                oidc_issuer              = "https://identity.example.test"
+                oidc_discovery_url       = "https://domain.example.test/.well-known/openid-configuration"
+                oidc_audience            = "optimizer-api"
+                oidc_required_scopes     = jsonencode(["optimizer.read"])
+                oidc_client_id           = "optimizer-client"
+                oidc_redirect_uri        = "https://optimizer.example.test/oauth2callback"
+                oidc_admin_subject       = "admin-subject"
+                oidc_public_server_url   = "https://optimizer.example.test"
+                ssl_hostname             = "{ssl_hostname}"
+                lb_certificate_ocid      = "ocid1.certificate.oc1..test"
                 is_observability_enabled = local.is_observability_enabled
                 ocir_url                 = local.byo_ocir_url
                 object_storage_bucket    = ""
@@ -151,6 +175,149 @@ def test_byo_type_variable_validation_supports_opentofu_1_5():
     assert "var.byo_odb_port >= 1 && var.byo_odb_port <= 65535" in variables
 
 
+def test_root_iac_provisions_and_forwards_oci_iam_oidc():
+    oidc = ROOT_OIDC_PATH.read_text()
+    variables = ROOT_VARIABLES_PATH.read_text()
+    data = (REPO_ROOT / "opentofu" / "data.tf").read_text()
+    kubernetes = (REPO_ROOT / "opentofu" / "module_kubernetes.tf").read_text()
+    vm = (REPO_ROOT / "opentofu" / "module_vm.tf").read_text()
+
+    assert 'resource "oci_identity_domains_app" "optimizer"' in oidc
+    assert 'resource "oci_identity_domains_grant" "optimizer_admin"' in oidc
+    assert "name           = local.optimizer_identity_domain_name" in data
+    assert 'type           = local.optimizer_identity_domain_name == null ? "DEFAULT" : null' in data
+    assert 'reverse(split("/", local.optimizer_oci_username))' in oidc
+    assert 'grant_mechanism = "ADMINISTRATOR_TO_USER"' in oidc
+    assert "allow_access_control      = true" in oidc
+    assert "is_oauth_client           = true" in oidc
+    assert "is_oauth_resource         = true" in oidc
+    assert "sensitive(oci_identity_domains_app.optimizer[0].client_secret)" in oidc
+    assert 'default     = "oci_oidc"' in variables
+    assert "local.uses_oci_oidc ? 1 : 0" in oidc
+
+    for name in (
+        "oidc_issuer",
+        "oidc_discovery_url",
+        "oidc_audience",
+        "oidc_required_scopes",
+        "oidc_client_id",
+        "oidc_client_secret",
+        "oidc_redirect_uri",
+        "oidc_admin_subject",
+        "oidc_public_server_url",
+    ):
+        assert f"{name}" in kubernetes
+        assert f"local.{name}" in kubernetes
+        assert f"{name}" in vm
+        assert f"local.{name}" in vm
+
+
+def test_root_iac_supports_external_oidc_and_local_database_authentication():
+    oidc = ROOT_OIDC_PATH.read_text()
+    variables = ROOT_VARIABLES_PATH.read_text()
+    data = (REPO_ROOT / "opentofu" / "data.tf").read_text()
+
+    assert 'contains(["oci_oidc", "external_oidc", "local_database"]' in variables
+    for name in (
+        "external_oidc_issuer",
+        "external_oidc_discovery_url",
+        "external_oidc_audience",
+        "external_oidc_required_scopes",
+        "external_oidc_admin_subject",
+        "external_oidc_client_id",
+        "external_oidc_client_secret",
+    ):
+        assert f'variable "{name}"' in variables
+    assert "sensitive   = true" in variables
+    assert "local.uses_external_oidc ? trimspace(var.external_oidc_issuer)" in oidc
+    assert "local.uses_external_oidc ? toset([for scope in var.external_oidc_required_scopes" in oidc
+    assert "local.uses_external_oidc ? var.external_oidc_client_secret" in oidc
+    assert "count    = local.uses_oci_oidc ? 1 : 0" in data
+    assert "external_oidc_issuer is required" in oidc
+
+
+def test_resource_manager_defaults_to_oci_oidc_and_reveals_external_fields():
+    schema = yaml.safe_load(ROOT_SCHEMA_PATH.read_text())
+    variables = schema["variables"]
+
+    assert variables["optimizer_authentication"]["default"] == "oci_oidc"
+    assert variables["optimizer_authentication"]["enum"] == ["oci_oidc", "external_oidc", "local_database"]
+    for name in (
+        "external_oidc_issuer",
+        "external_oidc_discovery_url",
+        "external_oidc_audience",
+        "external_oidc_required_scopes",
+        "external_oidc_admin_subject",
+        "external_oidc_client_id",
+        "external_oidc_client_secret",
+    ):
+        assert variables[name]["visible"] == {"eq": ["optimizer_authentication", "external_oidc"]}
+
+
+def test_local_database_login_output_is_sensitive():
+    outputs = ROOT_OUTPUT_PATH.read_text()
+    schema = yaml.safe_load(ROOT_SCHEMA_PATH.read_text())
+
+    start = outputs.index('output "optimizer_database_login"')
+    end = outputs.index("\n}\n", start)
+    output = outputs[start:end]
+    assert 'var.optimizer_authentication == "local_database"' in output
+    assert 'username = "AI_OPTIMIZER"' in output
+    assert "password = local.db_conn.password" in output
+    assert "url" not in output
+    assert "sensitive = true" in output
+    assert schema["outputs"]["optimizer_database_login"]["type"] == "map"
+    assert schema["outputs"]["optimizer_database_login"]["sensitive"] is True
+
+
+def test_database_authentication_omits_packaged_oidc_settings():
+    manifest = K8S_MANIFEST_PATH.read_text()
+    vm_cloud_init = VM_COMPUTE_TEMPLATE_PATH.read_text()
+
+    assert "%{ if deploy_optimizer && oidc_enabled ~}" in manifest
+    assert '%{~ if oidc_issuer != "" }' in vm_cloud_init
+    assert manifest.index("%{ if deploy_optimizer && oidc_enabled ~}") < manifest.index(
+        "name: ai-optimizer-oidc-${label}"
+    )
+    assert vm_cloud_init.index('%{~ if oidc_issuer != "" }') < vm_cloud_init.index("AIO_OIDC_ISSUER=")
+
+
+def test_local_database_values_omit_oidc_configuration(tmp_path):
+    rendered = _render(tmp_path, is_obs=False, byo_url="", oidc_enabled=False)
+
+    assert "authentication:" not in rendered
+    assert "ai-optimizer-oidc" not in rendered
+    assert "clientId:" not in rendered
+
+
+def test_oke_workloads_use_service_account_scoped_identity(tmp_path):
+    rendered = yaml.safe_load(_render(tmp_path, is_obs=False, byo_url=""))
+    assert rendered["server"]["serviceAccount"] == {
+        "create": True,
+        "name": "test-server",
+        "automountServiceAccountToken": True,
+    }
+
+    policy = (REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "iam.tf").read_text()
+    assert "request.principal.service_account = '%s-server'" in policy
+    assert "request.principal.service_account = '%s-buildkit'" in policy
+    assert 'var.deploy_optimizer && var.byo_ocir_url == ""' in policy
+    assert "request.principal.cluster_id = '%s'" in policy
+    assert "target.bucket.name = '%s'" in policy
+    assert "use generative-ai-family in tenancy" not in policy
+    assert "manage objects in compartment" not in policy
+
+    manifest = K8S_MANIFEST_PATH.read_text()
+    assert "name: ${label}-buildkit" in manifest
+    assert "serviceAccountName: ${label}-buildkit" in manifest
+
+    vm_policy = (REPO_ROOT / "opentofu" / "modules" / "vm" / "iam.tf").read_text()
+    assert "use autonomous-database-family" in vm_policy
+    assert "where target.id = '%s'" in vm_policy
+    assert "use generative-ai-family in tenancy" not in vm_policy
+    assert "where target.bucket.name = '%s'" in vm_policy
+
+
 @pytest.mark.parametrize("path", [K8S_VARIABLES_PATH, VM_VARIABLES_PATH])
 def test_deployment_modules_reject_incomplete_db_conn(path: Path):
     """Both deployment modules validate the final generated connection."""
@@ -159,6 +326,13 @@ def test_deployment_modules_reject_incomplete_db_conn(path: Path):
     for field in ("username", "password", "service"):
         assert f"trimspace(var.db_conn.{field})" in variables
     assert "db_conn must provide a non-empty username, password, and service" in variables
+
+
+def test_vm_database_provisioning_grants_local_member_administration():
+    template = VM_DATABASE_TEMPLATE_PATH.read_text()
+
+    for privilege in ("CREATE END USER", "ALTER END USER", "DROP END USER"):
+        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in template
 
 
 @pytest.fixture(scope="module")
@@ -242,6 +416,20 @@ def test_render_uses_current_chart_value_names_and_pinned_tags(tmp_path):
     assert "privAuthN:" not in rendered
     assert 'tag: "latest"' not in rendered
     assert rendered.count('tag: "0.0.0"') == 2
+    assert rendered.count('oci-native-ingress.oraclecloud.com/backend-tls-enabled: "false"') == 2
+    assert rendered.count("oci-native-ingress.oraclecloud.com/healthcheck-protocol: HTTP") == 2
+
+
+def test_self_signed_render_uses_managed_certificate_without_hostname(tmp_path):
+    rendered = _render(
+        tmp_path,
+        is_obs=False,
+        byo_url="",
+        ssl_hostname="",
+    )
+    assert rendered.count("oci-native-ingress.oraclecloud.com/certificate-ocid:") == 2
+    assert 'host: ""' not in rendered
+    assert '- ""' not in rendered
 
 
 def test_byo_render_passes_helm_validation(byo_helm_render):

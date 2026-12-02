@@ -38,6 +38,7 @@ async def test_readiness(app_client):
     with (
         patch(f"{MODULE}.get_core_pool", return_value=_mock_pool()),
         patch(f"{MODULE}.execute_sql", new_callable=AsyncMock, return_value=[(1,)]),
+        patch(f"{MODULE}.assert_runtime_authority", new_callable=AsyncMock),
     ):
         resp = await app_client.get("/v1/readiness")
     assert resp.status_code == 200
@@ -60,6 +61,21 @@ async def test_readiness_oracle_error(app_client):
     with (
         patch(f"{MODULE}.get_core_pool", return_value=_mock_pool()),
         patch(f"{MODULE}.execute_sql", new_callable=AsyncMock, side_effect=oracledb.Error("connection lost")),
+        patch(f"{MODULE}.assert_runtime_authority", new_callable=AsyncMock),
+    ):
+        resp = await app_client.get("/v1/readiness")
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "CORE database is unavailable"}
+
+
+@pytest.mark.unit
+@pytest.mark.anyio
+async def test_readiness_rejects_stale_authentication_authority(app_client):
+    with (
+        patch(f"{MODULE}.get_core_pool", return_value=_mock_pool()),
+        patch(f"{MODULE}.execute_sql", new_callable=AsyncMock, return_value=[(1,)]),
+        patch(f"{MODULE}.assert_runtime_authority", new_callable=AsyncMock, side_effect=RuntimeError("stale")),
     ):
         resp = await app_client.get("/v1/readiness")
 
@@ -76,6 +92,7 @@ async def test_readiness_timeout(app_client):
     with (
         patch(f"{MODULE}.get_core_pool", return_value=_mock_pool()),
         patch(f"{MODULE}.execute_sql", side_effect=_slow_query),
+        patch(f"{MODULE}.assert_runtime_authority", new_callable=AsyncMock),
         patch(f"{MODULE}._READINESS_TIMEOUT_SECONDS", 0.01),
     ):
         resp = await app_client.get("/v1/readiness")

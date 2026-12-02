@@ -332,12 +332,16 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
       - name: Install Python tooling
-        run: pip install ruff pytest
+        run: |
+          curl --fail --location --silent --show-error https://astral.sh/uv/install.sh |
+            env UV_UNMANAGED_INSTALL="$RUNNER_TEMP/uv-bin" sh
+          echo "$RUNNER_TEMP/uv-bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/uv-bin:$PATH"
+          uv python install 3.12
+          uv venv "$RUNNER_TEMP/opentofu-test-venv" --python 3.12
+          uv pip install --python "$RUNNER_TEMP/opentofu-test-venv/bin/python" ruff pytest pyyaml
+          echo "$RUNNER_TEMP/opentofu-test-venv/bin" >> "$GITHUB_PATH"
 
       - uses: ./.github/actions/setup-helm
 

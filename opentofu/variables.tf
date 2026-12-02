@@ -29,6 +29,59 @@ variable "optimizer_branch" {
   default     = ""
 }
 
+variable "optimizer_authentication" {
+  description = "Authentication authority: OCI IAM OIDC, an externally managed OIDC provider, or Oracle database accounts."
+  type        = string
+  default     = "oci_oidc"
+  validation {
+    condition     = contains(["oci_oidc", "external_oidc", "local_database"], var.optimizer_authentication)
+    error_message = "optimizer_authentication must be 'oci_oidc', 'external_oidc', or 'local_database'."
+  }
+}
+
+variable "external_oidc_issuer" {
+  description = "Exact token issuer for an externally managed OIDC provider."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_discovery_url" {
+  description = "Optional OIDC discovery endpoint. Defaults to the issuer's well-known OpenID configuration URL."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_audience" {
+  description = "Audience required in external OIDC access tokens for AI Optimizer Server."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_required_scopes" {
+  description = "Scopes required in external OIDC access tokens."
+  type        = set(string)
+  default     = []
+}
+
+variable "external_oidc_admin_subject" {
+  description = "Exact external OIDC subject mapped to the reserved AI Optimizer Admin."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_client_id" {
+  description = "Confidential OIDC client identifier used by the Streamlit client."
+  type        = string
+  default     = ""
+}
+
+variable "external_oidc_client_secret" {
+  description = "Confidential OIDC client secret used by the Streamlit client."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
 check "optimizer_branch_required" {
   assert {
     condition     = var.optimizer_version != "Branch" || var.optimizer_branch != ""
@@ -273,12 +326,25 @@ variable "lb_max_shape" {
 
 // TLS
 variable "ssl_mode" {
-  description = "TLS termination mode: 'none' (HTTP only), 'self-signed' (auto-generated cert), or 'provided' (user-supplied cert/key)."
+  description = "TLS certificate mode: 'self-signed' (auto-generated cert) or 'provided' (user-supplied cert/key)."
   type        = string
-  default     = "none"
+  default     = "self-signed"
   validation {
-    condition     = contains(["none", "self-signed", "provided"], var.ssl_mode)
-    error_message = "ssl_mode must be 'none', 'self-signed', or 'provided'."
+    condition     = contains(["self-signed", "provided"], var.ssl_mode)
+    error_message = "ssl_mode must be 'self-signed' or 'provided'."
+  }
+}
+
+variable "ssl_hostname" {
+  description = "Public DNS hostname for the load balancer TLS listener."
+  type        = string
+  default     = ""
+  validation {
+    condition = var.ssl_hostname == "" || can(regex(
+      "^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$",
+      var.ssl_hostname,
+    ))
+    error_message = "ssl_hostname must be a DNS hostname without a scheme, port, path, or trailing dot."
   }
 }
 
@@ -303,11 +369,18 @@ check "ssl_provided_requires_cert_and_key" {
   }
 }
 
+check "ssl_requires_hostname" {
+  assert {
+    condition     = var.ssl_mode != "provided" || var.ssl_hostname != ""
+    error_message = "ssl_hostname must be set when ssl_mode is 'provided'."
+  }
+}
+
 // NSGs
 variable "client_allowed_cidrs" {
   description = "Comma separated string of CIDR blocks from which the application client can be accessed."
   type        = string
-  default     = "127.0.0.0/8"
+  default     = "0.0.0.0/0"
   validation {
     condition     = can(regex("$|((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]).(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]).(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]).(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(3[0-2]|[1-2]?[0-9])(,?)( ?)){1,}$", var.client_allowed_cidrs))
     error_message = "Must be a comma separated string of valid CIDRs."

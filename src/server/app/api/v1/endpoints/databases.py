@@ -9,11 +9,13 @@ import asyncio
 import logging
 
 import oracledb
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from server.app.api.v1.endpoints._helpers import _build_updates, _log_sensitive_read
 from server.app.api.v1.persistence import persistence_succeeded
+from server.app.auth.dependencies import require_admin, require_authenticated
+from server.app.auth.models import AuthContext
 from server.app.core.constants import PERSIST_FAIL_DETAIL as _PERSIST_FAIL
 from server.app.core.error_detail import response_error_detail
 from server.app.core.secrets import REVEAL_KEY
@@ -136,6 +138,7 @@ async def get_database(
     alias: str,
     request: Request,
     include_sensitive: bool = Query(default=False),
+    context: AuthContext = Depends(require_authenticated),
 ):
     """Return a single database configuration by alias (case-insensitive).
 
@@ -150,6 +153,7 @@ async def get_database(
         raise HTTPException(status_code=404, detail=f"Database config not found: {alias}")
     await refresh_db_vector_stores(cfg)
     if include_sensitive:
+        await require_admin(context)
         _log_sensitive_read(LOGGER, "databases", cfg.alias, request)
         # Keep this path explicit so the configured serializer context is preserved.
         return JSONResponse(content=cfg.model_dump(mode="json", context={REVEAL_KEY: True}))

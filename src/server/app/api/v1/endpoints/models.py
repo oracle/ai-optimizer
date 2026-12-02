@@ -11,11 +11,13 @@ import logging
 from typing import Optional
 
 import litellm
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from server.app.api.v1.endpoints._helpers import _build_updates, _log_sensitive_read
 from server.app.api.v1.persistence import persistence_succeeded
+from server.app.auth.dependencies import require_admin, require_authenticated
+from server.app.auth.models import AuthContext
 from server.app.core.constants import PERSIST_FAIL_DETAIL as _PERSIST_FAIL
 from server.app.core.secrets import REVEAL_KEY
 from server.app.core.settings import _settings_lock, settings
@@ -169,12 +171,14 @@ async def get_model(
     model_id: str,
     request: Request,
     include_sensitive: bool = Query(default=False),
+    context: AuthContext = Depends(require_authenticated),
 ):
     """Return a single model configuration by provider and id (case-insensitive)."""
     cfg = _find_model(provider, model_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"Model config not found: {provider}/{model_id}")
     if include_sensitive:
+        await require_admin(context)
         _log_sensitive_read(LOGGER, "models", f"{cfg.provider}/{cfg.id}", request)
         return JSONResponse(content=cfg.model_dump(mode="json", context={REVEAL_KEY: True}))
     return cfg.model_dump(exclude=SENSITIVE_FIELDS)

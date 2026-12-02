@@ -47,16 +47,20 @@ The IaC is packaged and attached to each release using GitHub Actions. Below is 
 1. Zip the IaC with Archives
     ```bash
     zip -r ai-optimizer-iac.zip . \
-      -x "terraform*" ".terraform*" "*/terraform*" "*/.terraform*" \
+      -x ".terraform*" "*/.terraform*" \
+      -x "terraform.tfstate*" "*/terraform.tfstate*" "terraform.tfvars*" "*/terraform.tfvars*" \
       -x "cfgmgt/stage/*.*" "*.tfplan*" "examples/*" "*.md" ".gitignore" "*pycache*"
     ```
+
+The archive includes the project-local OCI provider packages under `terraform.d/plugins`.
 
 ## Quick Start
 
 ### 1. Prerequisites
 
 - OpenTofu/Terraform 1.5+
-- OCI account with appropriate permissions
+- OCI account with permission to create the selected infrastructure
+- Permission to read users and manage applications and grants in the deploying OCI user's identity domain
 - OCI CLI configured (optional, for easier setup)
 
 ### 2. Configure Variables
@@ -77,6 +81,26 @@ private_key_path = "./private_key.pem"
 infrastructure   = "VM"
 # ... other variables
 EOF
+```
+
+### Authentication
+
+`optimizer_authentication` selects one authority:
+
+- `oci_oidc` provisions OCI IAM OIDC and is the default;
+- `external_oidc` consumes an existing OIDC registration;
+- `local_database` uses Oracle database accounts.
+
+Changing this value starts a fresh authentication realm. The apply preserves infrastructure and shared application data while removing the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Switching away from database authentication locks managed member database accounts.
+
+For external OIDC, provide the issuer, audience, required scopes, Admin subject, confidential client ID, and client secret through the `external_oidc_*` variables. The provider must issue signed JWT access tokens for the configured audience. AI Optimizer does not deploy or manage the provider.
+
+Register `https://<client-host>/oauth2callback` as both the callback and post-logout redirect with the provider. The generated OCI secret or supplied external secret is stored in OpenTofu state, so protect state and plan artifacts.
+
+With `local_database`, retrieve the sensitive Client login after apply:
+
+```bash
+tofu output -json optimizer_database_login
 ```
 
 ### 3. Deploy
@@ -134,6 +158,8 @@ To use this infrastructure in another project:
    tofu plan
    tofu apply
    ```
+
+With the default `oci_oidc` selection, the apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user is granted the application and becomes AI Optimizer Admin.
 
 ## Testing
 
