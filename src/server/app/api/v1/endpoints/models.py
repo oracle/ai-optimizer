@@ -146,7 +146,7 @@ async def pull_model(provider: str, model_id: str):
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"Model config not found: {provider}/{model_id}")
     if not cfg.api_base:
-        raise HTTPException(status_code=400, detail=f"Model {provider}/{model_id} has no API base URL configured")
+        raise HTTPException(status_code=400, detail=f"Model {provider}/{model_id} has no Provider URL configured")
     api_base: str = cfg.api_base
 
     async def _stream():

@@ -139,7 +139,6 @@ class ModelUpdate(ModelSensitive):
         }
     }
 
-    type: Optional[Literal["ll", "embed", "rerank"]] = None
     provider: Optional[str] = None
     enabled: Optional[bool] = None
     api_base: Optional[str] = None

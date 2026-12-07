@@ -31,11 +31,6 @@ def route_paths() -> tuple[str, str]:
     return _ROUTE_SUFFIX, f"/{{base:path}}{_ROUTE_SUFFIX}"
 
 
-def _cookie_path(request: Request) -> str:
-    """Scope the cookie to the active Streamlit base path."""
-    return request.url.path.removesuffix(_ROUTE_SUFFIX) or "/"
-
-
 def browser_token() -> str | None:
     """Read the HttpOnly local-session token from the initial browser request."""
     return st.context.cookies.get(COOKIE_NAME)
@@ -70,7 +65,7 @@ async def session_cookie_route(request: Request) -> JSONResponse:
     action = payload.get("action")
     response = JSONResponse({"ok": True})
     if action == "clear":
-        response.delete_cookie(COOKIE_NAME, path=_cookie_path(request), samesite="strict")
+        response.delete_cookie(COOKIE_NAME, path="/", samesite="strict")
         return response
     if action == "check":
         return _cookie_check_response(request, payload.get("token"))
@@ -95,6 +90,6 @@ async def session_cookie_route(request: Request) -> JSONResponse:
         httponly=True,
         secure=True,
         samesite="strict",
-        path=_cookie_path(request),
+        path="/",
     )
     return response

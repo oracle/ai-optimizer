@@ -223,6 +223,24 @@ async def test_update_model_partial(app_client, auth_headers):
     assert body["provider"] == "openai"  # unchanged
 
 
+@pytest.mark.unit
+@pytest.mark.anyio
+async def test_update_model_preserves_type(app_client, auth_headers):
+    """Editing model settings cannot change an embedding model into a language model."""
+    with patch("server.app.api.v1.endpoints.models.check_single_model", new_callable=AsyncMock):
+        resp = await app_client.put(
+            "/v1/models/openai/test-embed",
+            json={"type": "ll", "enabled": True, "api_base": "http://localhost:11434"},
+            headers=auth_headers,
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["type"] == "embed"
+    assert body["enabled"] is True
+    assert body["api_base"] == "http://localhost:11434"
+
+
 # --- DELETE /models/{provider}/{model_id} ---
 
 

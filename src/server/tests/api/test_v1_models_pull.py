@@ -176,7 +176,7 @@ async def test_pull_no_api_base_returns_400(app_client, auth_headers):
     """Pull for an Ollama model with no api_base returns 400."""
     resp = await app_client.post("/v1/models/pull/ollama/no-base", headers=auth_headers)
     assert resp.status_code == 400
-    assert "API base URL" in resp.json()["detail"]
+    assert "Provider URL" in resp.json()["detail"]
 
 
 # --- Auth ---

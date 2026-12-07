@@ -24,7 +24,7 @@ By the end of the walkthrough you will be familiar with:
 What you'll need for the walkthrough:
 
 - Internet Access (docker.io and container-registry.oracle.com)
-- Access to an environment where you can run container images (Podman or Docker).
+- Access to an environment where you can run container images ([Podman](https://podman.io/docs/installation) or [Docker](https://docs.docker.com/engine/install/)).
 - 100G of free disk space.
 - 12G of usable memory.
 - Sufficient GPU/CPU resources to run the language model, embedding model, and database (see below).
@@ -32,7 +32,7 @@ What you'll need for the walkthrough:
 :::info[Performance: A Word of Caution]
 The performance will vary depending on the infrastructure.
 
-Language and embedding models are designed to use GPUs, but this walkthrough _can work_ on machines with just CPUs; albeit _much_ slower!
+Language and embedding models are designed to use AI Accelerators (GPU's, ASICs, NPUs, etc.), but this walkthrough _can work_ on machines with just CPUs; albeit _much_ slower!
 When testing the language model, if you don't get a response in a couple of minutes; your hardware is not sufficient to continue with the walkthrough.
 :::
 
@@ -144,17 +144,36 @@ To enable the **RAG** functionality, access to an embedding model is required. T
 
 ### The AI Optimizer
 
-The **AI Optimizer** provides a web client for experimenting with language-model parameters, agent routes, and **RAG**.
+The **AI Optimizer** provides a full harness for experimenting with language-model parameters, agent routes, and **RAG**.
 
 <LocalContainer />
 
 3. Start the **AI Optimizer**:
 
+   <Tabs groupId="runtime">
+
+   <TabItem value="podman" label="Podman">
+
    ```bash
-   podman run -d --name ai-optimizer-aio --network=host \
+   podman run -d --name ai-optimizer-aio -p 8501:8501 \
      -v ai-optimizer-data:/app/data \
      localhost/ai-optimizer-aio:dev
    ```
+
+   </TabItem>
+
+   <TabItem value="docker" label="Docker">
+
+   ```bash
+   docker run -d --name ai-optimizer-aio -p 8501:8501 \
+     --add-host=host.docker.internal:host-gateway \
+     -v ai-optimizer-data:/app/data \
+     localhost/ai-optimizer-aio:dev
+   ```
+
+   </TabItem>
+
+   </Tabs>
 
 ### Vector Store - Oracle AI Database Free
 
@@ -186,10 +205,6 @@ AI Vector Search in Oracle AI Database provides the ability to store and query p
 
 ## Configuration
 
-Operating System specific instructions:
-
-<Tabs groupId="client">
-<TabItem value="linux" label="Linux">
 If you are running on a remote host, you may need to allow access to the `8501` port.
 
 For example, in Oracle Linux 8/9 with `firewalld`:
@@ -197,18 +212,6 @@ For example, in Oracle Linux 8/9 with `firewalld`:
 ```bash
 firewall-cmd --zone=public --add-port=8501/tcp
 ```
-
-</TabItem>
-<TabItem value="macos-windows" label="macOS/Windows">
-As the container is running in a VM, a port-forward is required from the localhost to the Podman VM:
-```bash
-podman machine ssh -- -N -L 8501:localhost:8501
-```
-
-This command holds the tunnel open. Leave it running in its own terminal for the duration of the walkthrough, and open a new terminal for the remaining commands.
-
-</TabItem>
-</Tabs>
 
 With the infrastructure in place, you're ready to configure the **AI Optimizer**.
 
@@ -224,14 +227,20 @@ Enter:
 
 1. **Username**: `WALKTHROUGH`
 1. **Password**: `OrA_41_OpTIMIZER`
-1. **Connection string**: `//localhost:1521/FREEPDB1`
+1. **Connection string**: `//host.docker.internal:1521/FREEPDB1`
+
 1. Select **Connect and start**.
 
-The Client starts the Server after the database connection succeeds and its schema initializes. It stores the successful configuration in the `ai-optimizer-data` container volume.
+1. Once the Server has started, you will be prompted to login using Database Authentication:
+   ![Database Authentication](_assets/images/access-control-db.png)
 
-For required database setup, see [Oracle AI Database](./guides/database). To add or select connections in the client, see [Database Configuration](./client/configuration/databases).
+Enter:
 
-After startup, the application opens on the Chatbot with a language model ready to configure:
+1. **Username**: `WALKTHROUGH`
+1. **Password**: `OrA_41_OpTIMIZER`
+
+---
+After authentication, the **AI Optimizer** opens on the Chatbot:
 
 ![Chatbot](_assets/images/chatbot-no-models.png)
 
@@ -243,7 +252,10 @@ To configure the on-premises language model, navigate to **Configuration** > **M
 
 1. Enable the `granite4.1:8b` model that you pulled earlier by clicking the _Edit_ button
    ![Configure Language Model](_assets/images/models-edit.png)
-1. Tick the _Enabled_ checkbox, leave all other settings as-is, and _Save_
+1. Tick the _Enabled_ checkbox and set **Provider URL** to `http://host.docker.internal:11434`.
+
+   Select _Save_.
+
    ![Enable Language Model](_assets/images/models-enable-llm.png)
    ⭐️ More information about configuring language models can be found in the [Model Configuration](./client/configuration/models) documentation.
 
@@ -263,7 +275,7 @@ You'll come back to the _Chatbot_ later to experiment further.
 
 To configure the On-Premises Embedding Model, navigate back to the _Configuration_ screen and _Models_ tab:
 
-1. Enable the `mxbai-embed-large` embedding model following the same process as you did for the language model.
+1. Enable the `mxbai-embed-large` embedding model following the same process as you did for the language model. Use the same **Provider URL**: `http://host.docker.internal:11434`.
    ![Configure Embedding Model](_assets/images/models-edit-embed.png)
 
 ⭐️ More information about configuring embedding models can be found in the [Model Configuration](./client/configuration/models) documentation.
@@ -279,7 +291,7 @@ Navigate to **Tools** > **Split/Embed**:
 1. Enter the URL and press Enter:
    ![Split and Embed Web Pages](_assets/images/split-embed-web-pages.png)
    ```text
-   https://docs.oracle.com/en/database/oracle/oracle-database/26/xeinl/oracle-ai-database-free-installation-guide-linux.pdf
+   https://docs.oracle.com/en/database/oracle/oracle-database/26/xeinl/installing-oracle-ai-database-free/installing-oracle-ai-database-free-using-rpm-packages.html
    ```
 
 1. Give the Vector Store an Alias: `WALKTHROUGH` and press Enter

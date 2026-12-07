@@ -127,7 +127,7 @@ async def test_clear_deletes_session_cookie():
     cookie = response.headers["set-cookie"]
     assert "aio_local_session=" in cookie
     assert "Max-Age=0" in cookie
-    assert "Path=/optimizer" in cookie
+    assert "Path=/" in cookie
 
 
 async def test_cookie_check_requires_matching_browser_cookie():
