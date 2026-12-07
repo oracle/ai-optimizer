@@ -161,6 +161,11 @@ async def test_init_core_database_success():
 
     with (
         patch("server.app.database.registry.test_connection", new_callable=AsyncMock) as mock_test,
+        patch(
+            "server.app.database.registry.require_agent_memory_baseline",
+            new_callable=AsyncMock,
+            return_value="26.1.0.0.0",
+        ) as mock_memory_capability,
         patch("server.app.database.registry.execute_sql", new_callable=AsyncMock, side_effect=_execute) as mock_exec,
     ):
 
@@ -173,6 +178,7 @@ async def test_init_core_database_success():
         result = await init_core_database(cfg)
 
     assert result is mock_pool
+    mock_memory_capability.assert_awaited_once_with(mock_conn)
     assert mock_exec.await_count > 0
 
 
@@ -196,6 +202,11 @@ async def test_init_core_database_fails_schema_postconditions():
 
     with (
         patch("server.app.database.registry.test_connection", new_callable=AsyncMock, side_effect=_set_pool),
+        patch(
+            "server.app.database.registry.require_agent_memory_baseline",
+            new_callable=AsyncMock,
+            return_value="26.1.0.0.0",
+        ),
         patch("server.app.database.registry.execute_sql", new_callable=AsyncMock, side_effect=_execute),
         patch("server.app.database.registry.close_pool", new_callable=AsyncMock) as mock_close,
         pytest.raises(CoreSchemaInitializationError, match="AIO_EMBED_JOBS_CLIENT_IX"),
@@ -220,6 +231,11 @@ async def test_init_core_database_sanitizes_schema_execution_failure():
     with (
         patch("server.app.database.registry.test_connection", new_callable=AsyncMock, side_effect=_set_pool),
         patch(
+            "server.app.database.registry.require_agent_memory_baseline",
+            new_callable=AsyncMock,
+            return_value="26.1.0.0.0",
+        ),
+        patch(
             "server.app.database.registry.execute_sql",
             new_callable=AsyncMock,
             side_effect=oracledb.Error("DDL failed"),
@@ -232,6 +248,36 @@ async def test_init_core_database_sanitizes_schema_execution_failure():
     assert cfg.usable is False
     assert cfg.pool is None
     mock_close.assert_awaited_once_with(mock_pool)
+
+
+@pytest.mark.unit
+async def test_init_core_database_requires_agent_memory_baseline_before_schema_ddl():
+    """CORE is unavailable when required Agent Memory capabilities are absent."""
+    cfg = DatabaseConfig(alias="CORE", username="u", password=SecretStr("p"), dsn="d")
+    mock_conn = AsyncMock()
+    mock_pool = _make_mock_pool(mock_conn)
+
+    async def _set_pool(db_cfg):
+        db_cfg.pool = mock_pool
+        db_cfg.usable = True
+
+    with (
+        patch("server.app.database.registry.test_connection", new_callable=AsyncMock, side_effect=_set_pool),
+        patch(
+            "server.app.database.registry.require_agent_memory_baseline",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("unsupported details"),
+        ),
+        patch("server.app.database.registry.execute_sql", new_callable=AsyncMock) as mock_exec,
+        patch("server.app.database.registry.close_pool", new_callable=AsyncMock) as mock_close,
+        pytest.raises(CoreDatabaseInitializationError, match="Agent Memory capability check failed"),
+    ):
+        await init_core_database(cfg)
+
+    mock_exec.assert_not_awaited()
+    mock_close.assert_awaited_once_with(mock_pool)
+    assert cfg.pool is None
+    assert cfg.usable is False
 
 
 @pytest.mark.unit
