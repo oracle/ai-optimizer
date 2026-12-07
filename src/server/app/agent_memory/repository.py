@@ -223,3 +223,14 @@ async def rotate_active_thread(
     if not updated_rows:
         raise RuntimeError("Rotated active memory thread could not be resolved")
     return _active_thread_from_row(updated_rows[0])
+
+
+async def delete_active_threads_for_user(conn: oracledb.AsyncConnection, user_id: UUID) -> None:
+    """Delete all active pointers after the user's managed memory is removed."""
+    await execute_sql(
+        conn,
+        "DELETE FROM aio_memory_active_threads WHERE user_id = :user_id",
+        {"user_id": user_id.bytes},
+        ignored_error_codes=frozenset(),
+    )
+    await conn.commit()

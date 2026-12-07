@@ -114,6 +114,11 @@ class AgentMemoryLifecycle:
     def stores(self) -> tuple[MemoryStoreRuntimeState, ...]:
         return tuple(self._states.values())
 
+    @property
+    def metadata_pool(self) -> oracledb.AsyncConnectionPool:
+        """Return the CORE pool used for application-owned memory metadata."""
+        return self._metadata_pool
+
     def get_client(self, memory_store_id: str) -> OracleAgentMemory:
         if not self._accepting:
             raise RuntimeError("Agent Memory is not accepting work")

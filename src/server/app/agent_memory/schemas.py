@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from secrets import choice
 from string import ascii_uppercase, digits
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
@@ -104,6 +104,38 @@ class MemoryStoreConfig(BaseModel):
     def search_strategy(self) -> MemorySearchStrategy:
         """Derive retrieval behavior from the immutable embedding contract."""
         return "vector" if self.embedding_model is not None else "keyword"
+
+
+class MemoryMessage(BaseModel):
+    """Application representation of one durable conversation message."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str | None = None
+    role: str
+    content: str
+    timestamp: datetime | None = None
+
+
+class MemorySearchResult(BaseModel):
+    """Application representation of one bounded Agent Memory result."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str | None = None
+    record_type: str | None = None
+    content: str
+    status: str | None = None
+
+
+class MemoryContext(BaseModel):
+    """Bounded, normalized context produced for a model request."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content: str
+    results: tuple[MemorySearchResult, ...] = ()
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 def default_memory_store() -> MemoryStoreConfig:
