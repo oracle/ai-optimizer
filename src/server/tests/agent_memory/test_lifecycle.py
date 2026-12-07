@@ -1,0 +1,301 @@
+"""Tests for Agent Memory managed-schema and client lifecycle."""
+
+import asyncio
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+
+from server.app.agent_memory.lifecycle import (
+    AgentMemoryLifecycle,
+    MemoryStoreRuntimeState,
+    _construct_client,
+    build_memory_embedder,
+    close_agent_memory,
+    get_agent_memory_lifecycle,
+    initialize_agent_memory,
+)
+from server.app.agent_memory.repository import (
+    ActiveThreadConflictError,
+    RetentionReadiness,
+    get_or_create_active_thread,
+    rotate_active_thread,
+)
+from server.app.agent_memory.schemas import (
+    DEFAULT_MEMORY_STORE_ID,
+    MemoryEmbeddingModel,
+    MemoryStoreConfig,
+    default_memory_store,
+)
+from server.app.database.config import close_pool
+from server.app.database.registry import init_core_database
+from server.app.database.schemas import DatabaseConfig
+from server.app.database.sql import execute_sql
+from server.app.models.schemas import ModelConfig
+from server.tests.conftest import make_core_db_config
+
+
+def _make_async_pool(conn):
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+    return pool
+
+
+@pytest.mark.unit
+def test_keyword_client_construction_uses_explicit_strategy_and_policy():
+    pool = MagicMock()
+    with patch("server.app.agent_memory.lifecycle.OracleAgentMemory") as client_class:
+        _construct_client(pool, default_memory_store(), MagicMock(name="policy"), None)
+
+    kwargs = client_class.call_args.kwargs
+    assert kwargs["connection"] is pool
+    assert kwargs["memory_store_id"] == DEFAULT_MEMORY_STORE_ID
+    assert kwargs["embedder"] is None
+    assert kwargs["search_strategy"].value == "keyword"
+    assert kwargs["memory_extraction_config"].extract_memories is False
+
+
+@pytest.mark.unit
+def test_embedder_uses_recorded_model_dimension_and_resolved_secret():
+    model = ModelConfig(
+        type="embed",
+        provider="openai",
+        id="text-embedding-3-small",
+        enabled=True,
+        status="available",
+        api_base="https://example.test/v1",
+        api_key=SecretStr("secret"),
+    )
+    with patch("server.app.agent_memory.lifecycle.Embedder") as embedder_class:
+        build_memory_embedder(model, 1536, [])
+
+    embedder_class.assert_called_once_with(
+        model="openai/text-embedding-3-small",
+        api_base="https://example.test/v1",
+        api_key="secret",
+        embedding_dimension=1536,
+        max_input_tokens=8192,
+        trust_env=True,
+    )
+
+
+@pytest.mark.unit
+async def test_start_creates_default_store_before_persisting_metadata():
+    conn = MagicMock()
+    lifecycle = AgentMemoryLifecycle(_make_async_pool(conn), MagicMock())
+    runtime_client = MagicMock()
+    prepare = AsyncMock(return_value=runtime_client)
+    lifecycle._prepare_store = prepare
+    default = default_memory_store()
+
+    with (
+        patch("server.app.agent_memory.lifecycle.list_memory_stores", new_callable=AsyncMock, return_value=[]),
+        patch(
+            "server.app.agent_memory.lifecycle.register_memory_store",
+            new_callable=AsyncMock,
+            return_value=default,
+        ) as register,
+        patch(
+            "server.app.agent_memory.lifecycle.inspect_retention_readiness",
+            new_callable=AsyncMock,
+            return_value=RetentionReadiness(True, False),
+        ),
+    ):
+        await lifecycle.start([], [])
+
+    prepare.assert_awaited_once()
+    assert prepare.await_args is not None
+    prepared_store = prepare.await_args.args[0]
+    assert prepared_store.memory_store_id == DEFAULT_MEMORY_STORE_ID
+    register.assert_awaited_once_with(conn, prepared_store)
+    assert lifecycle.get_client(DEFAULT_MEMORY_STORE_ID) is runtime_client
+    assert lifecycle.stores == (MemoryStoreRuntimeState(default, True),)
+
+
+@pytest.mark.unit
+async def test_initialize_and_close_own_dedicated_sync_pool():
+    core = DatabaseConfig(alias="CORE")
+    core.pool = MagicMock()
+    sync_pool = MagicMock()
+
+    with (
+        patch("server.app.agent_memory.lifecycle.create_sync_pool", return_value=sync_pool),
+        patch.object(AgentMemoryLifecycle, "start", new_callable=AsyncMock),
+        patch.object(AgentMemoryLifecycle, "close", new_callable=AsyncMock) as close,
+    ):
+        lifecycle = await initialize_agent_memory(core, [], [])
+        assert get_agent_memory_lifecycle() is lifecycle
+        await close_agent_memory()
+
+    close.assert_awaited_once_with()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        get_agent_memory_lifecycle()
+
+
+@pytest.mark.unit
+async def test_create_store_persists_only_after_managed_schema_initialization():
+    conn = MagicMock()
+    lifecycle = AgentMemoryLifecycle(_make_async_pool(conn), MagicMock())
+    lifecycle._accepting = True
+    store = MemoryStoreConfig(alias="Experiment")
+    client = MagicMock()
+    lifecycle._prepare_store = AsyncMock(return_value=client)
+
+    with patch(
+        "server.app.agent_memory.lifecycle.register_memory_store",
+        new_callable=AsyncMock,
+        return_value=store,
+    ) as register:
+        state = await lifecycle.create_store(store, [], [])
+
+    lifecycle._prepare_store.assert_awaited_once_with(store, [], [])
+    register.assert_awaited_once_with(conn, store)
+    assert state == MemoryStoreRuntimeState(store, True)
+    assert lifecycle.get_client(store.memory_store_id) is client
+
+
+@pytest.mark.unit
+async def test_close_stops_accepting_and_closes_clients_before_pool():
+    lifecycle = AgentMemoryLifecycle(MagicMock(), MagicMock())
+    client = MagicMock()
+    client.close_async = AsyncMock()
+    lifecycle._clients[DEFAULT_MEMORY_STORE_ID] = client
+    lifecycle._accepting = True
+
+    await lifecycle.close()
+
+    client.close_async.assert_awaited_once()
+    cast(Any, lifecycle._memory_pool.close).assert_called_once_with(True)
+    with pytest.raises(RuntimeError, match="not accepting"):
+        lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
+
+
+@pytest.mark.integration
+@pytest.mark.db
+async def test_default_keyword_store_is_repeatable_and_shared_across_instances(configure_db_env):
+    """The real SDK store persists without an embedder and active pointers are cluster-wide."""
+    del configure_db_env
+    core = make_core_db_config()
+    lifecycle = None
+    user_id = uuid4()
+    sdk_user_id = f"integration-{uuid4()}"
+    phrase = f"persistent keyword {uuid4()}"
+    vector_models = [
+        ModelConfig(
+            type="embed",
+            provider="ollama",
+            id="memory-embed-one",
+            api_base="http://localhost:11434",
+            enabled=True,
+            status="available",
+        ),
+        ModelConfig(
+            type="embed",
+            provider="ollama",
+            id="memory-embed-two",
+            api_base="http://localhost:11434",
+            enabled=True,
+            status="available",
+        ),
+    ]
+    try:
+        await init_core_database(core)
+        assert core.pool is not None
+        core_pool = core.pool
+        lifecycle = await initialize_agent_memory(core, [], [])
+        client = lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
+        await client.add_memory_async(
+            phrase,
+            user_id=sdk_user_id,
+            agent_id="AI_OPTIMIZER",
+        )
+        vector_one = MemoryStoreConfig(
+            memory_store_id="AIO_MEMORY_V1",
+            alias="Vector one",
+            embedding_model=MemoryEmbeddingModel(provider="ollama", id="memory-embed-one"),
+            embedding_dimension=8,
+        )
+        vector_two = MemoryStoreConfig(
+            memory_store_id="AIO_MEMORY_V2",
+            alias="Vector two",
+            embedding_model=MemoryEmbeddingModel(provider="ollama", id="memory-embed-two"),
+            embedding_dimension=16,
+        )
+        await lifecycle.create_store(vector_one, vector_models, [])
+        await lifecycle.create_store(vector_two, vector_models, [])
+
+        async with core_pool.acquire() as conn:
+            rows = await execute_sql(
+                conn,
+                "SELECT search_strategy, embedding_model_id FROM aio_memory_stores "
+                "WHERE memory_store_id = :memory_store_id",
+                {"memory_store_id": DEFAULT_MEMORY_STORE_ID},
+            )
+            assert rows == [("KEYWORD", None)]
+            vector_rows = await execute_sql(
+                conn,
+                "SELECT memory_store_id, embedding_model_id, embedding_dimension "
+                "FROM aio_memory_stores WHERE memory_store_id IN ('AIO_MEMORY_V1', 'AIO_MEMORY_V2') "
+                "ORDER BY memory_store_id",
+            )
+            assert vector_rows == [
+                ("AIO_MEMORY_V1", "memory-embed-one", 8),
+                ("AIO_MEMORY_V2", "memory-embed-two", 16),
+            ]
+            await execute_sql(
+                conn,
+                "INSERT INTO aio_users (user_id, username, auth_source, database_username, role) "
+                "VALUES (:user_id, :username, 'DATABASE_END_USER', :database_username, 'MEMBER')",
+                {
+                    "user_id": user_id.bytes,
+                    "username": f"memory-{user_id}",
+                    "database_username": f"M{user_id.hex[:20]}".upper(),
+                },
+            )
+            await conn.commit()
+
+        async def resolve_pointer():
+            async with core_pool.acquire() as conn:
+                return await get_or_create_active_thread(conn, user_id, DEFAULT_MEMORY_STORE_ID)
+
+        first, second = await asyncio.gather(resolve_pointer(), resolve_pointer())
+        assert first == second
+
+        async def rotate_pointer():
+            async with core_pool.acquire() as conn:
+                return await rotate_active_thread(
+                    conn,
+                    user_id,
+                    DEFAULT_MEMORY_STORE_ID,
+                    expected_version=first.version,
+                )
+
+        rotations = await asyncio.gather(
+            rotate_pointer(),
+            rotate_pointer(),
+            return_exceptions=True,
+        )
+        assert sum(not isinstance(result, Exception) for result in rotations) == 1
+        assert sum(isinstance(result, ActiveThreadConflictError) for result in rotations) == 1
+
+        await close_agent_memory()
+        lifecycle = await initialize_agent_memory(core, vector_models, [])
+        reopened = lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
+        lifecycle.get_client("AIO_MEMORY_V1")
+        lifecycle.get_client("AIO_MEMORY_V2")
+        results = await reopened.search_async(
+            phrase,
+            user_id=sdk_user_id,
+            agent_id="AI_OPTIMIZER",
+            exact_user_match=True,
+            exact_agent_match=True,
+            record_types=["memory"],
+            max_results=5,
+        )
+        assert any(result.content == phrase for result in results)
+    finally:
+        await close_agent_memory()
+        await close_pool(core.pool)

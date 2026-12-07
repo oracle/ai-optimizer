@@ -237,6 +237,7 @@ class TestLifespan:
             patch(f"{MODULE}.apply_env_overrides"),
             patch(f"{MODULE}.load_factory_prompts"),
             patch(f"{MODULE}.persist_settings", new_callable=AsyncMock, side_effect=error),
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock),
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock) as mock_close_sqlcl,
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock) as mock_close_pool,
         ):
@@ -287,6 +288,8 @@ class TestLifespan:
             patch(f"{MODULE}.register_mcp_tools"),
             patch(f"{MODULE}.register_sqlcl_proxy", new_callable=AsyncMock, return_value=None),
             patch(f"{MODULE}.check_model_reachability", new_callable=AsyncMock),
+            patch(f"{MODULE}.initialize_agent_memory", new_callable=AsyncMock),
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock),
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock),
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock),
         ):
@@ -324,6 +327,8 @@ class TestLifespan:
             patch(f"{MODULE}.register_mcp_tools"),
             patch(f"{MODULE}.register_sqlcl_proxy", new_callable=AsyncMock, return_value=mock_transport),
             patch(f"{MODULE}.check_model_reachability", new_callable=AsyncMock),
+            patch(f"{MODULE}.initialize_agent_memory", new_callable=AsyncMock) as mock_init_memory,
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock) as mock_close_memory,
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock) as mock_close_sqlcl,
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock) as mock_close_pool,
         ):
@@ -332,6 +337,8 @@ class TestLifespan:
             async with lifespan(MagicMock()):
                 pass
 
+            mock_init_memory.assert_awaited_once()
+            mock_close_memory.assert_awaited_once_with()
             mock_close_sqlcl.assert_awaited_once_with()
             # close_pool called once per database config
             assert mock_close_pool.await_count == len(saved_db_configs)

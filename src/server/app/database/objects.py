@@ -300,6 +300,57 @@ SCHEMA_DDL = [
     CREATE INDEX IF NOT EXISTS aio_auth_audit_user_ix
         ON aio_auth_audit (user_id, created)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS aio_memory_stores (
+        memory_store_id      VARCHAR2(128) NOT NULL,
+        alias                VARCHAR2(128) NOT NULL,
+        description          VARCHAR2(1000),
+        search_strategy      VARCHAR2(16) NOT NULL,
+        embedding_provider   VARCHAR2(128),
+        embedding_model_id   VARCHAR2(512),
+        embedding_dimension  NUMBER(10),
+        created_by           RAW(16),
+        created              TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        updated              TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        CONSTRAINT aio_memory_stores_pk PRIMARY KEY (memory_store_id),
+        CONSTRAINT aio_memory_stores_alias_uq UNIQUE (alias),
+        CONSTRAINT aio_memory_stores_creator_fk FOREIGN KEY (created_by)
+            REFERENCES aio_users(user_id) ON DELETE SET NULL,
+        CONSTRAINT aio_memory_stores_strategy_ck CHECK (search_strategy IN ('KEYWORD', 'VECTOR')),
+        CONSTRAINT aio_memory_stores_model_ck CHECK (
+            (search_strategy = 'KEYWORD' AND embedding_provider IS NULL
+                AND embedding_model_id IS NULL AND embedding_dimension IS NULL)
+            OR
+            (search_strategy = 'VECTOR' AND embedding_provider IS NOT NULL
+                AND embedding_model_id IS NOT NULL AND embedding_dimension > 0)
+        )
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS aio_memory_stores_creator_ix
+        ON aio_memory_stores (created_by)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS aio_memory_active_threads (
+        user_id          RAW(16) NOT NULL,
+        memory_store_id  VARCHAR2(128) NOT NULL,
+        thread_id        VARCHAR2(64) NOT NULL,
+        version          NUMBER(19) DEFAULT 1 NOT NULL,
+        created          TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        updated          TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        CONSTRAINT aio_memory_active_threads_pk PRIMARY KEY (user_id, memory_store_id),
+        CONSTRAINT aio_memory_active_threads_thread_uq UNIQUE (memory_store_id, thread_id),
+        CONSTRAINT aio_memory_active_threads_user_fk FOREIGN KEY (user_id)
+            REFERENCES aio_users(user_id) ON DELETE CASCADE,
+        CONSTRAINT aio_memory_active_threads_store_fk FOREIGN KEY (memory_store_id)
+            REFERENCES aio_memory_stores(memory_store_id) ON DELETE CASCADE,
+        CONSTRAINT aio_memory_active_threads_version_ck CHECK (version > 0)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS aio_memory_active_threads_store_ix
+        ON aio_memory_active_threads (memory_store_id)
+    """,
 ]
 
 REQUIRED_SCHEMA_TABLES = frozenset(
@@ -313,6 +364,8 @@ REQUIRED_SCHEMA_TABLES = frozenset(
         "AIO_USERS",
         "AIO_AUTH_SESSIONS",
         "AIO_AUTH_AUDIT",
+        "AIO_MEMORY_STORES",
+        "AIO_MEMORY_ACTIVE_THREADS",
     }
 )
 
@@ -324,5 +377,7 @@ REQUIRED_SCHEMA_INDEXES = frozenset(
         "AIO_AUTH_SESSIONS_USER_IX",
         "AIO_AUTH_SESSIONS_EXPIRY_IX",
         "AIO_AUTH_AUDIT_USER_IX",
+        "AIO_MEMORY_STORES_CREATOR_IX",
+        "AIO_MEMORY_ACTIVE_THREADS_STORE_IX",
     }
 )

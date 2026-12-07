@@ -15,6 +15,7 @@ The [**Oracle AI Database**](https://www.oracle.com/database/) is required by th
 - **AI Optimizer** settings and configuration
 - [Testbed](../client/testbed) question-and-answer test sets and evaluations
 - background job state
+- conversation context and reusable memories managed by [Oracle AI Agent Memory](https://www.oracle.com/database/ai-agent-memory/)
 
 The required connection and any additional database connections can also provide:
 
@@ -28,6 +29,12 @@ Server startup requires complete database settings, a successful connection, and
 :::
 
 Oracle Autonomous Database and [Oracle AI Database Free](https://www.oracle.com/database/free/get-started/) are supported. Oracle AI Database Free provides a no-cost option for local development.
+
+## Agent Memory
+
+AI Optimizer initializes Agent Memory in the required application database during startup. The built-in keyword store provides persistent memory storage and keyword retrieval. Vector-backed stores add semantic retrieval with Oracle AI Vector Search.
+
+The application schema includes `AIO_MEMORY_STORES` for store metadata and `AIO_MEMORY_ACTIVE_THREADS` for active-thread pointers shared across Server instances. Agent Memory creates and maintains the store-specific tables, indexes, procedures, graph, trigger, and cleanup jobs. Managed objects for the built-in store use the internal ID `AIO_MEMORY_DEF`.
 
 ## Database Configuration
 

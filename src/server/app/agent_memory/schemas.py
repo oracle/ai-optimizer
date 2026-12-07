@@ -1,21 +1,25 @@
 """Application-owned Agent Memory store metadata."""
 
 from datetime import datetime, timezone
+from secrets import choice
+from string import ascii_uppercase, digits
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from server.app.models.schemas import ModelIdentity
 
 MEMORY_STORE_ID_PREFIX = "AIO_MEMORY_"
-DEFAULT_MEMORY_STORE_ID = f"{MEMORY_STORE_ID_PREFIX}DEFAULT"
+DEFAULT_MEMORY_STORE_ID = f"{MEMORY_STORE_ID_PREFIX}DEF"
+MAX_MEMORY_STORE_ID_LENGTH = 16
 MemorySearchStrategy = Literal["keyword", "vector"]
 
 
 def generate_memory_store_id() -> str:
     """Return an application-owned identifier suitable for an SDK store."""
-    return f"{MEMORY_STORE_ID_PREFIX}{uuid4().hex.upper()}"
+    suffix_length = MAX_MEMORY_STORE_ID_LENGTH - len(MEMORY_STORE_ID_PREFIX)
+    return f"{MEMORY_STORE_ID_PREFIX}{''.join(choice(ascii_uppercase + digits) for _ in range(suffix_length))}"
 
 
 class MemoryEmbeddingModel(ModelIdentity):
@@ -56,10 +60,13 @@ class MemoryStoreConfig(BaseModel):
     @field_validator("memory_store_id")
     @classmethod
     def _validate_memory_store_id(cls, value: str) -> str:
+        if len(value) > MAX_MEMORY_STORE_ID_LENGTH:
+            raise ValueError(f"memory_store_id must be at most {MAX_MEMORY_STORE_ID_LENGTH} characters")
         if not value.startswith(MEMORY_STORE_ID_PREFIX):
             raise ValueError(f"memory_store_id must start with {MEMORY_STORE_ID_PREFIX}")
         suffix = value.removeprefix(MEMORY_STORE_ID_PREFIX)
-        if not suffix or not suffix.replace("_", "").isalnum() or suffix != suffix.upper():
+        allowed = frozenset(ascii_uppercase + digits + "_")
+        if not suffix or any(character not in allowed for character in suffix):
             raise ValueError("memory_store_id must contain only uppercase letters, digits, and underscores")
         return value
 

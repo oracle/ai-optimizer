@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
+    MAX_MEMORY_STORE_ID_LENGTH,
     MEMORY_STORE_ID_PREFIX,
     MemoryEmbeddingModel,
     MemoryStoreConfig,
@@ -31,6 +32,7 @@ def test_generated_store_id_uses_memory_prefix():
 
     assert store.memory_store_id.startswith(MEMORY_STORE_ID_PREFIX)
     assert store.memory_store_id != DEFAULT_MEMORY_STORE_ID
+    assert len(store.memory_store_id) <= MAX_MEMORY_STORE_ID_LENGTH
 
 
 @pytest.mark.unit

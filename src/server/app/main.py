@@ -17,6 +17,7 @@ from starlette.middleware import Middleware
 
 import server.app.core.environ  # noqa: F401, E402  # side-effect: loads .env
 from _version import __version__
+from server.app.agent_memory.lifecycle import close_agent_memory, initialize_agent_memory
 from server.app.api.mcp.router import router as mcp_router
 from server.app.api.v1.router import router as v1_router
 from server.app.auth.dependencies import set_authority_state
@@ -164,7 +165,10 @@ async def lifespan(_app: FastAPI):
         # --- Phase 6: Model reachability ---
         await check_model_reachability()
 
-        # --- Phase 7: Embed-job heartbeat + reaper ---
+        # --- Phase 7: Required Agent Memory runtime ---
+        await initialize_agent_memory(core_db, settings.model_configs, settings.oci_configs)
+
+        # --- Phase 8: Embed-job heartbeat + reaper ---
         embed_job_manager = get_embed_job_manager()
         background_tasks.extend(
             [
@@ -184,6 +188,7 @@ async def lifespan(_app: FastAPI):
             task.cancel()
             with contextlib.suppress(BaseException):
                 await task
+        await close_agent_memory()
         await close_sqlcl_proxy()
         for db in settings.database_configs:
             await close_pool(db.pool)
