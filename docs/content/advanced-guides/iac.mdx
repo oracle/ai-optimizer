@@ -114,6 +114,8 @@ The available compute, database, networking, and load-balancer options depend on
 
 VM deployments can use a GPU shape. Kubernetes deployments can add a GPU node pool. A VM deployment can also install Ollama and pull the default models; CPU-only Ollama deployments are intended for development use. For model configuration after deployment, see [AI Models](../guides/ai-models).
 
+VM and AlwaysFree compute instances and new OKE worker nodes use version 2 of the OCI Instance Metadata Service (IMDSv2) with legacy metadata endpoints disabled.
+
 :::note[Models Needed]
 GPU deployments install Ollama and pull the default models. For a CPU VM deployment, select **Install Ollama** to do the same; otherwise, configure a model before using model-dependent features.
 :::
@@ -153,6 +155,8 @@ The stack terminates TLS at the load balancer. Set **TLS Certificate** to one of
 - `provided` to supply PEM-encoded certificate and private-key content.
 
 When providing a certificate, set **Public TLS Hostname** to the DNS name covered by that certificate.
+
+VM and AlwaysFree deployments use TLS between the load balancer and the Client and Server on the VM. The OCI backend sets use `HTTP` health checks over TLS to probe `/_stcore/health` on the Client and `/v1/liveness` on the Server.
 
 Kubernetes deployments normally preserve TLS from the ingress to the pods. This OCI stack terminates TLS at the load balancer and uses HTTP on the private backend path, whose worker ingress is restricted to the load-balancer network security group.
 
