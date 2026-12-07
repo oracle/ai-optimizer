@@ -6,6 +6,8 @@ Tests for MCP catalog ordering and cache hints.
 """
 
 from collections.abc import Sequence
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from fastmcp import Client
@@ -17,7 +19,9 @@ from fastmcp.tools import Tool
 from mcp.client.caching import CacheConfig
 from pydantic import AnyUrl
 
-from server.app.core.mcp import _create_mcp_server
+from server.app.auth.models import Principal
+from server.app.core import mcp as mcp_module
+from server.app.core.mcp import _create_mcp_server, _ProjectTokenVerifier
 from server.app.mcp.transforms import DeterministicCatalogTransform
 
 pytestmark = [pytest.mark.unit]
@@ -47,6 +51,23 @@ class _CountingTransform(Transform):
     async def list_tools(self, tools: Sequence[Tool]) -> Sequence[Tool]:
         self.tool_lists += 1
         return tools
+
+
+async def test_token_claims_include_server_owned_workspace(monkeypatch):
+    user_id = UUID("0fc6d82d-56ea-44c6-933f-a50fe69db9e0")
+    principal = Principal(
+        user_id=user_id,
+        subject="member",
+        username="Member",
+        auth_source="oidc",
+        roles=frozenset({"member"}),
+    )
+    monkeypatch.setattr(mcp_module, "authenticate_credential", AsyncMock(return_value=principal))
+
+    token = await _ProjectTokenVerifier().verify_token("credential")
+
+    assert token is not None
+    assert token.claims["workspace"] == f"user:{user_id}"
 
 
 async def test_transform_sorts_every_catalog_by_protocol_identity():

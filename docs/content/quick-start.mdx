@@ -36,6 +36,12 @@ The all-in-one container includes SQLcl. Language and embedding models can use t
 
 <sub>*Oracle recommends running on-premises models on hardware with GPUs.</sub>
 
+## Choose an Authentication Method
+
+The bare-metal and container instructions below use **Oracle database authentication**, the default when no Server OIDC variables are set. The Oracle database account configured for the required application database becomes the initial **AI Optimizer Admin**. After the Server starts, sign in with that same database username and password.
+
+To use OIDC instead, configure the identity provider, Server resource, Streamlit client registration, and Admin subject before starting the application. Follow [OIDC Authentication](./guides/access-control#oidc-authentication) and set the required [Server authentication](./guides/env-vars#authentication) and [client](./guides/env-vars#client) environment variables. Setting any Server OIDC variable selects OIDC; an incomplete configuration prevents the application from starting.
+
 ## Deployment Options
 
 Available deployment options:
@@ -73,7 +79,11 @@ To run the **AI Optimizer** on bare-metal:
    uv run python src/entrypoint.py client
    ```
 
-1. Navigate to `http://localhost:8501`.
+1. Navigate to `https://localhost:8501`.
+
+1. If the Oracle AI Database setup page opens, enter the database account that the application will use and select **Connect and start**. This account becomes the AI Optimizer Admin.
+
+1. On the **Database Authentication** page, sign in with the same database username and password.
 
 1. [Configure](./client/configuration) the **AI Optimizer**.
 
@@ -91,9 +101,11 @@ To run the **AI Optimizer** in a container, use the following `podman` commands.
    podman run -v ai-optimizer-data:/app/data -p 8501:8501 -it --rm localhost/ai-optimizer-aio:dev
    ```
 
-1. Navigate to `http://localhost:8501`.
+1. Navigate to `https://localhost:8501`.
 
-1. Complete the required Oracle AI Database setup page. A successful configuration is stored in the `ai-optimizer-data` container volume.
+1. Complete the required Oracle AI Database setup page and select **Connect and start**. The configured database account becomes the AI Optimizer Admin, and a successful configuration is stored in the `ai-optimizer-data` container volume.
+
+1. On the **Database Authentication** page, sign in with the same database username and password.
 
 1. [Configure](./client/configuration) the **AI Optimizer**.
 

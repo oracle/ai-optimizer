@@ -35,10 +35,10 @@ server = [
     "giskard==3.0.1",
     "langchain-litellm==0.11.2",
     "langchain-oracledb==1.6.0",
-    "litellm==1.108.3",
+    "litellm==1.108.4",
     "llama-index-core==0.14.25",
     "oci~=2.0",
-    #"oracleagentmemory==26.8.0",
+    "oracleagentmemory==26.8.1",
     "pyagentspec==26.3.1",
     "pypdf==7.0.0",
     "torch", # Direct requirement to select the CPU-only PyTorch distribution for Docling.
@@ -47,7 +47,7 @@ server = [
 
 # - client: client side only
 client = [
-    "streamlit==1.67.0",
+    "streamlit[auth]==1.67.0",
 ]
 
 # - otel: opentelemetry collector for server-side observability
@@ -80,6 +80,7 @@ dev = [
     "pyright[nodejs]",
     "pytest-asyncio",
     "pytest-cov",
+    "pyyaml",
     "types-jsonschema",
     "yamllint"
 ]
@@ -117,6 +118,9 @@ py-modules = ["_version", "entrypoint", "logging_config", "logging_redaction", "
 where = ["src"]
 namespaces = false
 include = ["server*", "client*"]
+
+[tool.setuptools.package-data]
+client = ["app/components/local_session/index.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]

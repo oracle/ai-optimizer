@@ -24,6 +24,26 @@ The test script automatically loads credentials from `~/.oci/config`, sets compa
 | `k8s-byo-other-db.tfvars` | Kubernetes with BYO other database | Kubernetes (OKE) | BYO OTHER |
 | `always-free.tfvars` | Always Free (A1.Flex compute + free-tier ADB) | AlwaysFree | New ADB (Free Tier) |
 
+Every example uses the default `oci_oidc` authentication. To plan another authority, add one of these blocks to a copied example.
+
+External OIDC:
+
+```hcl
+optimizer_authentication      = "external_oidc"
+external_oidc_issuer          = "https://keycloak.example.com/realms/ai-optimizer"
+external_oidc_audience        = "ai-optimizer-api"
+external_oidc_required_scopes = ["invoke:optimizer"]
+external_oidc_admin_subject   = "<exact-sub-claim>"
+external_oidc_client_id       = "ai-optimizer-web"
+external_oidc_client_secret   = "<client-secret>"
+```
+
+Local database authentication:
+
+```hcl
+optimizer_authentication = "local_database"
+```
+
 ## Manual Setup (Without Helper Script)
 
 If you prefer not to use the helper script:

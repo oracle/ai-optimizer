@@ -33,7 +33,7 @@ The end user can see only rows where `property_location = 'Leeds'`. For those ro
 
 1. **Oracle AI Database 26ai.** DDS is available only in Oracle AI Database 26ai. If the connected database does not support it, the **Deep Data Security** tab shows a *not available* notice.
 2. **The mortgage schema is loaded.** Complete [Setup](./setup) so `MORTGAGE_APPLICATION_SUMMARY` exists in the AI Optimizer's configured database user (referred to below as `<SCHEMA>`).
-3. **DDS privileges on `<SCHEMA>`.** As a DBA, grant the configured user the [Deep Data Security privileges](../../guides/database#deep-data-security-privileges) below. Replace `<DATABASE_USER>` with `<SCHEMA>`.
+3. **DDS privileges on `<SCHEMA>`.** As a DBA, first apply the [Local End-User and Data-Role Foundation](../../guides/database#local-end-user-and-data-role-foundation) to the configured user. In the commands below, replace `<DATABASE_USER>` with `<SCHEMA>`.
 
    <DeepDataSecurityPrivileges />
 

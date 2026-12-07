@@ -10,24 +10,32 @@ for each configured database, then mounts a proxy onto the main MCP server.
 import asyncio
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 from fastmcp.prompts import Prompt
 from fastmcp.resources import Resource, ResourceTemplate
+from fastmcp.server.auth import require_roles
+from fastmcp.server.context import Context
 from fastmcp.server.providers import Provider
-from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider
-from fastmcp.tools import Tool
+from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider, ProxyTool
+from fastmcp.tools import Tool, ToolResult
 from fastmcp.utilities.versions import VersionSpec
+from mcp.server.auth.middleware.auth_context import get_access_token
+from pydantic import PrivateAttr
 
 from server.app.core.mcp import mcp
 from server.app.core.paths import PROJECT_ROOT
 from server.app.core.secrets import reveal
 from server.app.core.settings import settings
+from server.app.database.config import DdsConnectionError, resolve_effective_tool_alias
 
 LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +54,125 @@ _TYPE_COERCIONS: dict[str, tuple[type, type]] = {
 }
 
 _BOOL_STRINGS = {"true": True, "false": False, "1": True, "0": False}
+_ADMIN_TOOL_AUTH = require_roles("admin", extract=lambda claims: claims.get("roles", ()))
+_MEMBER_SQLCL_TOOLS = frozenset({"connect", "schema_information", "sql_run", "request_status"})
+_SQL_IGNORED = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\r\n]*|/\*.*?\*/", re.DOTALL)
+_BLOCKED_SQL_WORDS = frozenset(
+    {
+        "ALTER",
+        "BEGIN",
+        "CALL",
+        "COMMIT",
+        "CREATE",
+        "DECLARE",
+        "DELETE",
+        "DROP",
+        "EXECUTE",
+        "FUNCTION",
+        "GRANT",
+        "INSERT",
+        "LOCK",
+        "MERGE",
+        "NEXTVAL",
+        "PROCEDURE",
+        "REVOKE",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "TRUNCATE",
+        "UPDATE",
+    }
+)
+
+
+def _sql_code(sql: str) -> str | None:
+    """Remove quoted values and comments from one SQL statement."""
+    statement = sql.strip()
+    if not statement:
+        return None
+
+    def _replace_ignored(match: re.Match[str]) -> str:
+        value = match.group()
+        return value[1:-1].replace('""', '"') if value.startswith('"') else " "
+
+    unquoted = _SQL_IGNORED.sub(_replace_ignored, statement).strip()
+    if any(marker in unquoted for marker in ("'", '"', "/*", "*/")):
+        return None
+    if unquoted.endswith(";"):
+        unquoted = unquoted[:-1]
+    return None if not unquoted or ";" in unquoted else unquoted
+
+
+def _is_read_only_sql(sql: object) -> bool:
+    if not isinstance(sql, str):
+        return False
+    code = _sql_code(sql)
+    if code is None:
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z0-9_$#]*", code.upper())
+    if not words or words[0] not in {"SELECT", "WITH"}:
+        return False
+    if any(word in _BLOCKED_SQL_WORDS or word.startswith(("DBMS_", "UTL_")) for word in words):
+        return False
+    return not any(left == "FOR" and right == "UPDATE" for left, right in zip(words, words[1:], strict=False))
+
+
+class _ReadOnlySQLTool(Tool):
+    _delegate: ProxyTool = PrivateAttr()
+
+    @classmethod
+    def from_proxy(cls, tool: ProxyTool) -> "_ReadOnlySQLTool":
+        wrapped = cls(**tool.model_dump())
+        wrapped._delegate = tool
+        return wrapped
+
+    async def run(self, arguments: dict[str, Any], context: Context | None = None) -> ToolResult:
+        if not _is_admin_request() and _member_sqlcl_alias() is None:
+            raise ToolError("NL2SQL requires a permitted database connection")
+        if not _is_read_only_sql(arguments.get("sql")):
+            raise ToolError("NL2SQL accepts one read-only SELECT statement")
+        return await self._delegate.run(arguments, context)
+
+
+class _AuthorizedConnectTool(Tool):
+    _delegate: ProxyTool = PrivateAttr()
+
+    @classmethod
+    def from_proxy(cls, tool: ProxyTool) -> "_AuthorizedConnectTool":
+        wrapped = cls(**tool.model_dump())
+        wrapped._delegate = tool
+        return wrapped
+
+    async def run(self, arguments: dict[str, Any], context: Context | None = None) -> ToolResult:
+        requested = arguments.get("connection_name")
+        if not isinstance(requested, str) or not requested:
+            raise ToolError("A database connection is required")
+        if not _is_admin_request():
+            allowed = _member_sqlcl_alias()
+            if allowed is None or requested.casefold() != allowed.casefold():
+                raise ToolError("The database connection is unavailable to this user")
+        return await self._delegate.run(arguments, context)
+
+
+def _mcp_claims() -> dict[str, Any]:
+    token = get_access_token()
+    claims = getattr(token, "claims", None)
+    return claims if isinstance(claims, dict) else {}
+
+
+def _is_admin_request() -> bool:
+    roles = _mcp_claims().get("roles", ())
+    return isinstance(roles, (list, tuple, set, frozenset)) and "admin" in roles
+
+
+def _member_sqlcl_alias() -> str | None:
+    workspace = _mcp_claims().get("workspace")
+    if not isinstance(workspace, str) or not workspace.startswith("user:"):
+        return None
+    try:
+        alias = resolve_effective_tool_alias(workspace)
+    except DdsConnectionError:
+        return None
+    return None if alias.upper() == "CORE" else alias
 
 
 def _coerce_schema_defaults(schema: dict) -> None:
@@ -140,6 +267,13 @@ class _SQLclProvider(Provider):
     def _sanitize_tool(tool: Tool | None) -> Tool | None:
         if tool is not None and tool.parameters:
             _coerce_schema_defaults(tool.parameters)
+        if tool is not None:
+            if isinstance(tool, ProxyTool):
+                if tool.name == "connect":
+                    tool = _AuthorizedConnectTool.from_proxy(tool)
+                elif tool.name == "sql_run":
+                    tool = _ReadOnlySQLTool.from_proxy(tool)
+            tool.auth = None if tool.name in _MEMBER_SQLCL_TOOLS else _ADMIN_TOOL_AUTH
         return tool
 
     async def _list_tools(self) -> Sequence[Tool]:
@@ -147,9 +281,7 @@ class _SQLclProvider(Provider):
         if delegate is None:
             return ()
         tools = await delegate.list_tools()
-        for tool in tools:
-            self._sanitize_tool(tool)
-        return tools
+        return [sanitized for tool in tools if (sanitized := self._sanitize_tool(tool)) is not None]
 
     async def _get_tool(self, name: str, version: VersionSpec | None = None) -> Tool | None:
         delegate = self._delegate
@@ -158,26 +290,29 @@ class _SQLclProvider(Provider):
         return self._sanitize_tool(await delegate.get_tool(name, version))
 
     async def _list_resources(self) -> Sequence[Resource]:
-        return () if self._delegate is None else await self._delegate.list_resources()
+        return ()
 
     async def _get_resource(self, uri: str, version: VersionSpec | None = None) -> Resource | None:
-        return None if self._delegate is None else await self._delegate.get_resource(uri, version)
+        del uri, version
+        return None
 
     async def _list_resource_templates(self) -> Sequence[ResourceTemplate]:
-        return () if self._delegate is None else await self._delegate.list_resource_templates()
+        return ()
 
     async def _get_resource_template(
         self,
         uri: str,
         version: VersionSpec | None = None,
     ) -> ResourceTemplate | None:
-        return None if self._delegate is None else await self._delegate.get_resource_template(uri, version)
+        del uri, version
+        return None
 
     async def _list_prompts(self) -> Sequence[Prompt]:
-        return () if self._delegate is None else await self._delegate.list_prompts()
+        return ()
 
     async def _get_prompt(self, name: str, version: VersionSpec | None = None) -> Prompt | None:
-        return None if self._delegate is None else await self._delegate.get_prompt(name, version)
+        del name, version
+        return None
 
 
 def _resolve_dbtools_home() -> Path:

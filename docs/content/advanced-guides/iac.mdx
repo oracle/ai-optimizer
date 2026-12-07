@@ -11,7 +11,69 @@ import {GitHubSourceLink, OciResourceManagerStackLink} from '@site/src/component
 
 The **AI Optimizer** includes [OpenTofu](https://opentofu.org/) infrastructure as code (**IaC**) in the <GitHubSourceLink path="opentofu" type="tree"><code>opentofu/</code></GitHubSourceLink> directory for deploying into Oracle Cloud Infrastructure (OCI). You can either deploy the IaC from [OCI Resource Manager](https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Concepts/resourcemanager.htm) or from a local checkout using OpenTofu or Terraform.
 
-The stack provisions compute, networking, load balancer, Oracle AI Database resources, and the **AI Optimizer** platform. It can provision a new Autonomous Database or connect the deployment to an existing Autonomous Database or other Oracle database.
+The stack provisions compute, networking, load balancer, Oracle AI Database resources, authentication configuration, and the **AI Optimizer** platform. It can provision a new Autonomous Database or connect the deployment to an existing Autonomous Database or other Oracle database.
+
+## Authentication
+
+Set `optimizer_authentication` to select one authentication authority for a new deployment:
+
+| Value | Behavior |
+| --- | --- |
+| `oci_oidc` | Provisions and configures an OCI IAM identity-domain application. This is the default. |
+| `external_oidc` | Uses an existing standards-compatible OIDC registration, such as Keycloak. |
+| `local_database` | Uses Oracle database accounts and creates no OIDC resources or secrets. |
+
+The selected authority is stored in the CORE database. Changing it starts a fresh authentication realm while preserving the infrastructure and shared application data. The setup job removes the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. When leaving database authentication, it locks managed member database accounts first.
+
+## OCI IAM authentication
+
+The stack selects the active identity domain containing the OCI user applying the stack and registers AI Optimizer as an access-controlled OAuth client and resource server. It also enables public access to the domain's signing certificate so OIDC clients can validate tokens. The registration uses the load balancer URLs for its audience, Streamlit callback, and post-logout return; the identity-domain endpoint for discovery; and OCI IAM's published issuer for token validation. It passes those values, the generated scope, and client credentials directly to the VM or OKE deployment.
+
+The OCI user applying the stack receives access to the IAM application and becomes the reserved AI Optimizer Admin. Grant the IAM application to additional users or groups from **Identity & Security → Domains → _the selected domain_ → Integrated applications**. They join AI Optimizer as members on first sign-in.
+
+The deployment principal needs permission to read users and manage applications, grants, and settings in the selected identity domain. Assign the appropriate identity-domain administrator role before applying the stack.
+
+OKE deployments assign OCI permissions to the Server service account through a workload identity policy constrained by cluster, namespace, and service-account name. The Client and setup job do not mount Kubernetes service-account tokens. Object reads are constrained to the configured bucket. VM deployments use an instance principal scoped to the deployment compartment and configured bucket; code running as the VM identity shares that trust boundary.
+
+:::warning[Protect deployment state]
+The generated OAuth client secret is stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
+:::
+
+## External OIDC
+
+Choose `external_oidc` and provide:
+
+```hcl
+optimizer_authentication          = "external_oidc"
+external_oidc_issuer              = "https://keycloak.example.com/realms/ai-optimizer"
+external_oidc_audience            = "ai-optimizer-api"
+external_oidc_required_scopes     = ["invoke:optimizer"]
+external_oidc_admin_subject       = "<exact-sub-claim>"
+external_oidc_client_id           = "ai-optimizer-web"
+external_oidc_client_secret       = "<client-secret>"
+```
+
+`external_oidc_discovery_url` is optional and defaults to the issuer plus `/.well-known/openid-configuration`. The stack derives the Streamlit callback and post-logout return from the load-balancer URL. Register those URLs with the provider before signing in.
+
+The external provider must already exist. The stack passes its registration to AI Optimizer and creates no identity-provider resources. See [Access Control](../guides/access-control#keycloak-example) for the tested Keycloak configuration.
+
+The external client secret is stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
+
+## Database authentication
+
+Set:
+
+```hcl
+optimizer_authentication = "local_database"
+```
+
+The configured AI Optimizer database account becomes Admin. Members authenticate with Oracle database accounts as described in [Access Control](../guides/access-control#database-authentication). The stack creates no OIDC application or client secret.
+
+The sensitive `optimizer_database_login` output contains the generated `AI_OPTIMIZER` username and password. OpenTofu hides it in ordinary output; retrieve it explicitly after apply:
+
+```bash
+tofu output -json optimizer_database_login
+```
 
 ## OCI Resource Manager
 
@@ -36,11 +98,11 @@ Select **Next** to configure variables.
 
 Choose the deployment type that suits your use case, then select it under **Infrastructure to Deploy**.
 
-| Deployment | Use case |
-| --- | --- |
-| **AlwaysFree** | An Always Free-compatible VM deployment with a free-tier Autonomous Database. |
-| **VM** | An all-in-one Server and Client deployment for development or small-scale use. |
-| **Kubernetes** | Separate Server and Client deployments on Oracle Kubernetes Engine (OKE). |
+| Deployment     | Use case                                                                       |
+| -------------- | ------------------------------------------------------------------------------ |
+| **AlwaysFree** | An Always Free-compatible VM deployment with a free-tier Autonomous Database.  |
+| **VM**         | An all-in-one Server and Client deployment for development or small-scale use. |
+| **Kubernetes** | Separate Server and Client deployments on Oracle Kubernetes Engine (OKE).      |
 
 ![Resource Manager infrastructure selection](../_assets/images/iac-stack-infra-selection.png)
 
@@ -85,11 +147,14 @@ For OKE, leave **API Endpoint Access Control** empty when deploying through Reso
 
 #### TLS
 
-The stack terminates TLS at the load balancer. Set **TLS Termination** to one of the following:
+The stack terminates TLS at the load balancer. Set **TLS Certificate** to one of the following:
 
-- `none` for HTTP only.
-- `self-signed` to generate a certificate. Retrieve the sensitive `ssl_ca_certificate` stack output and add it to the trust store of browsers, operating systems, or other clients that connect to the deployment.
+- `self-signed` to generate a certificate.
 - `provided` to supply PEM-encoded certificate and private-key content.
+
+When providing a certificate, set **Public TLS Hostname** to the DNS name covered by that certificate.
+
+Kubernetes deployments normally preserve TLS from the ingress to the pods. This OCI stack terminates TLS at the load balancer and uses HTTP on the private backend path, whose worker ingress is restricted to the load-balancer network security group.
 
 ![Load-balancer TLS settings](../_assets/images/iac-stack-tls.png)
 
@@ -104,6 +169,8 @@ Review the plan and costs, then select **Apply** to create the stack.
 ### Outputs
 
 After the apply job succeeds, use the stack outputs to open the Client or Server API URL. The Server output points to its OpenAPI documentation. Initial image pulls and application startup can take several minutes after the infrastructure job completes. If a URL is not ready, wait a few minutes and try again.
+
+Open the Client URL and select **Log in**. OCI IAM authenticates the user and returns an access token scoped to the generated AI Optimizer resource server.
 
 ![Resource Manager outputs](../_assets/images/iac-stack-outputs.png)
 

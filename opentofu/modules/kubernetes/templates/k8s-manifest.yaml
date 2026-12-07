@@ -7,16 +7,28 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: ${label}
-%{ if deploy_optimizer ~}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: ai-optimizer-api-key-${label}
+  name: ai-optimizer-tls
+  namespace: ${label}
+type: kubernetes.io/tls
+data:
+  tls.crt: ${ssl_cert_b64}
+  tls.key: ${ssl_key_b64}
+%{ if deploy_optimizer && oidc_enabled ~}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-optimizer-oidc-${label}
   namespace: ${label}
 type: Opaque
 stringData:
-  apiKey: "${optimizer_api_key}"
+  clientSecret: "${oidc_client_secret}"
+%{ endif ~}
+%{ if deploy_optimizer ~}
 ---
 # Secret containing non-privileged DB User details.
 # Used for Optimizer application connectivity to database.
@@ -93,8 +105,15 @@ spec:
     name: native-ic-params
 %{ if deploy_buildkit && deploy_optimizer ~}
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${label}-buildkit
+  namespace: ${label}
+automountServiceAccountToken: true
+---
 # Builds and pushes application images to container registry.
-# Uses instance principles.
+# Uses OKE workload identity.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -104,6 +123,7 @@ spec:
   ttlSecondsAfterFinished: 300
   template:
     spec:
+      serviceAccountName: ${label}-buildkit
       restartPolicy: Never
       initContainers:
         - name: prepare-source-code

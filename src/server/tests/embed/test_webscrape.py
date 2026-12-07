@@ -10,6 +10,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from server.app.embed.webscrape import (
+    clean_soup,
     group_by_headings,
     group_by_sections,
     normalize_ws,
@@ -56,6 +57,25 @@ def test_normalize_ws():
     """Collapses multiple whitespace into single space."""
     assert normalize_ws("  hello   world  ") == "hello world"
     assert normalize_ws("tab\there") == "tab here"
+
+
+# ---------------------------------------------------------------------------
+# clean_soup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_clean_soup_handles_nested_tags_in_removed_content():
+    """Skips descendants invalidated when their parent is decomposed."""
+    soup = BeautifulSoup(
+        '<main><div class="nav"><div><p>Navigation</p></div></div><p>Content</p></main>',
+        "lxml",
+    )
+
+    clean_soup(soup)
+
+    assert soup.find(class_="nav") is None
+    assert soup.get_text(strip=True) == "Content"
 
 
 # ---------------------------------------------------------------------------

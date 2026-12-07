@@ -55,6 +55,8 @@ def clean_soup(soup: BeautifulSoup) -> None:
     for c in soup.find_all(string=lambda t: isinstance(t, Comment)):
         c.extract()
     for tag in soup.find_all(True):
+        if tag.attrs is None:
+            continue
         ident = " ".join(
             [str(tag.get("id") or ""), " ".join(str(c) for c in (tag.get("class") or [])), str(tag.get("role") or "")]
         ).lower()

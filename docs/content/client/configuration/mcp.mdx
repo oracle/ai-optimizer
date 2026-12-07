@@ -10,7 +10,7 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 The **Oracle AI Optimizer and Toolkit** (the **AI Optimizer**) exposes a built-in [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server using [FastMCP](https://github.com/PrefectHQ/fastmcp). At startup, the server automatically registers tools, prompts, and any configured proxy servers (such as SQLcl for NL2SQL).
 
 :::tip[SQLcl MCP Server]
-The **AI Optimizer** natively supports the [SQLcl MCP Server](../../guides/sqlcl-mcp-server.mdx) for Natural Language to SQL (NL2SQL) capabilities. When SQLcl is available, the Server registers its MCP server under the `sqlcl` namespace and creates saved connections for database aliases with complete credentials.
+The **AI Optimizer** natively supports the [SQLcl MCP Server](../../guides/sqlcl-mcp-server.mdx) for Natural Language to SQL (NL2SQL) capabilities. When SQLcl is available, the Server registers its MCP server under the `sqlcl` namespace and creates saved connections for database aliases with complete credentials, including CORE and runtime Deep Data Security connections. Tool authorization controls which alias a caller can connect to.
 :::
 
 ⭐️ For developing custom MCP tools to integrate into the **AI Optimizer**, see [Custom MCP Tools](../../advanced-guides/mcp-custom).
@@ -28,7 +28,7 @@ The **Model Context Protocol** page displays:
 
 The **AI Optimizer** MCP server can be consumed by external MCP clients. The web client provides tailored configurations for MCP Inspector, Cline for VS Code, LangGraph, and Claude Desktop. For another client that accepts Streamable HTTP, select **Generic Streamable HTTP**.
 
-The API key authorizes an external MCP client to invoke the tools published by this server, including registered SQLcl proxy tools. Keep the key with users and systems authorized to use those server-side operations.
+The bearer token authorizes an external MCP client for its assigned role. Members can use the constrained SQLcl tools required by NL2SQL; other SQLcl tools require Admin. Keep Admin tokens with users and systems authorized to run server-side database operations.
 
 Use the client configuration from **Configuration** > **MCP Server** to retrieve the settings required for connecting external MCP clients. For configuration examples and connection verification, see [External MCP Clients](../../guides/mcp-clients). For connection problems, see [Troubleshooting](../../troubleshoot#mcp-client-connections).
 

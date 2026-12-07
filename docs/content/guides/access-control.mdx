@@ -1,66 +1,130 @@
 ---
 title: Access Control
-description: Configure access control for shared deployments.
+description: Configure database-account or OIDC authentication for AI Optimizer Server.
 sidebar_position: 10
 ---
 
 {/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
-One **AI Optimizer Server** can serve many web client sessions, IDE and MCP clients, and external applications. Teams sharing one server use [separate client sessions](../server/multi-user-sessions) to keep conversations and working selections apart while using the same configured resources.
+AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
 
-## Choose a Deployment Boundary
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
-- **Trusted collaborators:** Use one server and [protect shared configuration](#protecting-the-shared-configuration) controls with a password.
-- **External applications:** Authenticate requests with the API key.
-- **Untrusted users or tenants:** Use separate deployments with different API keys.
+During a rollout, a server replica whose configured authority differs from the persisted authority fails readiness and rejects authentication. Complete the rollout before admitting traffic.
 
-## Client IDs and Access Boundary
+## Database authentication
 
-A client ID selects a session; it does not authenticate a client or restrict access to a session.
+The Oracle account configured by `AIO_DB_USERNAME` is Admin. Database members require the `AIO_LOGIN_ROLE` data role.
 
-Any client with the API key can use any client ID, including `server`. A client that knows or guesses another client ID can read that session's conversation history and submit requests using its settings.
+With the [end-user administration privileges](./database#authentication-member-administration), Admin can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
 
-:::tip
-Use client IDs to separate conversation context and client settings. To isolate untrusted tenants, run separate deployments of the **AI Optimizer** with different API keys.
-:::
+## OIDC authentication
 
-## Protecting the Shared Configuration
+AI Optimizer Server validates bearer tokens from the configured identity provider. The configured Admin subject receives the Admin identity; other accepted subjects receive member identities.
 
-The password gate keeps unauthenticated browser sessions from changing shared configuration, including adding or deleting databases, editing models, resetting settings, and exporting configuration that contains secrets.
+`AIO_OIDC_ISSUER` is the exact token issuer. Discovery defaults to the issuer's `/.well-known/openid-configuration` endpoint. Set `AIO_OIDC_DISCOVERY_URL` when the provider publishes its configuration at another URL.
 
-For shared or multi-client deployments, set a **shared password** to protect these controls using the [`AIO_CLIENT_PASSWORD`](../guides/env-vars#client) environment variable to enable the gate.
+REST and MCP clients use their own OAuth registrations. The optional Streamlit client uses an authorization-code registration.
 
-When the password is set, the gate is enabled and protected controls are read-only until a user signs in.
+OCI OpenTofu deployments create the Streamlit client/resource-server registration in the deploying OCI user's identity domain, grant it to that user, and configure the user as Admin. Grant the generated IAM application to additional users or groups to admit members.
 
-When it is unset, the gate is disabled and all controls are accessible.
+### Provider requirements
 
-:::note
-This check applies only to the web client. It does not replace or affect API Server authentication. External clients still authenticate with `AIO_API_KEY`. See [Environment Variables](../guides/env-vars).
-:::
+An externally managed provider must supply:
 
-### What the gate covers
+- OpenID Provider discovery metadata and a public JWKS endpoint;
+- authorization-code login for a confidential web client;
+- signed JWT access tokens whose `iss` and `aud` claims match the configured issuer and audience;
+- an immutable `sub` claim and every configured required scope;
+- the `openid`, `profile`, and `email` scopes used by the Streamlit client;
+- a registered callback URL ending in `/oauth2callback` and a registered post-logout return URL.
 
-When a password is configured, the following remain read-only until sign-in:
+AI Optimizer consumes this registration. It does not install, configure, or operate an external identity provider.
 
-- **Configuration** tabs: Databases, Models, OCI, MCP, and Settings
-- The **API Server** page (including the server key)
-- Stored connection fields (passwords and keys render as a redacted `••••••••` placeholder rather than editable inputs)
-- **Reset** / **Delete** actions and configuration **import/export**
-- **Prompt Engineering** edits
+### Keycloak example
 
-Personal workspace pages, including **ChatBot**, **Tools**, and **Testbed**, stay usable while signed out. Only controls that change shared configuration are protected.
+Keycloak is one tested external OIDC provider. In an externally operated Keycloak realm:
 
-### Signing in and out
+1. Create an API client with a stable client ID such as `ai-optimizer-api`. This value is the AI Optimizer audience.
+2. Create a client scope such as `invoke:optimizer`. Add an **Audience** mapper that includes `ai-optimizer-api` in the access-token audience.
+3. Create a confidential OIDC web client with **Standard flow** enabled. Assign `invoke:optimizer` as an optional client scope.
+4. Register `https://<client-host>/oauth2callback` as both a valid redirect URI and a valid post-logout redirect URI.
+5. Obtain the Admin user's immutable `sub` claim from a token issued by the realm.
 
-When the password is configured, a **🔐 Sign-in** entry appears in the sidebar. Select it, or the inline **Sign in** link next to a protected control, to open the password dialog. Enter the shared password and press **Enter**.
+Configure AI Optimizer with values equivalent to:
 
-![Access Control](../_assets/images/access-control-signin.png)
+```text
+issuer: https://<keycloak-host>/realms/<realm>
+audience: ai-optimizer-api
+required scopes: invoke:optimizer
+client ID: <confidential-web-client-id>
+client secret: <confidential-web-client-secret>
+Admin subject: <exact-sub-claim>
+```
 
-Authentication applies to one browser session. Signing in unlocks protected controls for that session only, and other browser sessions are unaffected. Once signed in, the entry becomes **🔓 Sign-out**, which clears that session's authenticated state.
+The discovery URL is derived as `<issuer>/.well-known/openid-configuration` unless an explicit override is provided. The Keycloak audience mapper is required because AI Optimizer validates that the access token was issued for its API, rather than accepting a token intended only for another resource.
 
-![Access Control](../_assets/images/access-control-signout.png)
+## User settings
 
-:::warning
-The password is _shared_. It protects shared controls, but does not identify the browser session that supplies it.
-:::
+Each account has its own model, tool, database, and OCI selections, chat history, embedding jobs, and Deep Data Security sessions. Test sets and evaluations are shared across the deployment.
+
+## Authorization
+
+Members can use their own settings, chat, history, and built-in tools, together with shared test sets and evaluations. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are restricted to Admin.
+
+MCP uses the same bearer identity. Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one `SELECT` or `WITH` statement and rejects database-changing SQL. Other SQLcl tools require Admin.
+
+SQLcl includes CORE and runtime Deep Data Security connections. Admin can connect directly to CORE. A member can connect only to the effective database alias selected by that member's workspace. When CORE is selected, the member must enable Deep Data Security connect-as so SQLcl uses the governed end-user alias instead of the CORE schema owner.
+
+Database privileges remain the final boundary for objects and functions invoked by a query. Give member-accessible NL2SQL connections `SELECT` on the intended objects and no execution privileges for mutating functions or packages.
+
+## Obtain a bearer token
+
+The command examples use `AIO_BEARER_TOKEN` as a shell variable containing the caller's token.
+
+### Database accounts
+
+Sign in with a managed database account:
+
+```bash
+curl -X POST https://localhost:8000/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"<database-username>","password":"<database-password>"}'
+```
+
+The response contains the bearer token and its expiry:
+
+```json
+{
+  "access_token": "<token>",
+  "token_type": "bearer",
+  "expires": "<timestamp>"
+}
+```
+
+Export the returned `access_token` in the shell used by the REST or MCP client:
+
+```bash
+export AIO_BEARER_TOKEN='<token>'
+```
+
+### OIDC clients
+
+Use the external client's OAuth registration to obtain an access token for the configured `AIO_OIDC_AUDIENCE` and `AIO_OIDC_REQUIRED_SCOPES`, then export that access token as `AIO_BEARER_TOKEN`. The optional Streamlit client uses its own authorization-code registration; REST and MCP clients use their own OAuth registrations.
+
+## Database sessions
+
+`POST /v1/auth/login` accepts the managed database username and password and returns an opaque bearer token. Send that token as `Authorization: Bearer <token>` on protected requests. `POST /v1/auth/logout` revokes the current token.
+
+Database sessions use the configured absolute lifetime, idle timeout, and per-user limit. Account locks and password resets made through AI Optimizer revoke active sessions. External account-state changes are applied within `AIO_AUTH_ACCOUNT_STATUS_CACHE_SECONDS`.
+
+Authenticated members can change their own password with `POST /v1/auth/password-change`; password rules and failure accounting come from the database profile. Locked or expired accounts require Admin recovery. Admin password changes use database administration so `AIO_DB_PASSWORD` can be updated at the same time.
+
+Password changes made outside AI Optimizer leave existing sessions active until logout or expiry.
+
+## Admin credential recovery
+
+For database authentication, recover the `AIO_DB_USERNAME` account using database administration. Update `AIO_DB_PASSWORD`, or the backing Helm database Secret, and restart AI Optimizer.
+
+For OIDC, run `python -m server.app.auth.recovery` with `AIO_RECOVERY_OIDC_ADMIN_SUBJECT` from an environment with the deployment configuration and database access. Set `AIO_OIDC_ADMIN_SUBJECT` to the replacement subject before restarting AI Optimizer.

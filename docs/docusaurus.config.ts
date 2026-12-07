@@ -26,6 +26,7 @@ const config: Config = {
   projectName: 'ai-optimizer',
 
   onBrokenLinks: 'throw',
+  onBrokenAnchors: 'throw',
 
   markdown: {
     mermaid: true,
