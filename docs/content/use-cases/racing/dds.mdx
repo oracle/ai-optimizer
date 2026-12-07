@@ -51,9 +51,9 @@ If you have already completed this DDS demo in the same clean environment, creat
    **Deep Data Security** tab shows a *"not available"* notice instead of the management UI.
 2. **The racing schema is loaded.** Complete [Setup](./setup) so `DRIVERS`, `RACE_RESULTS`,
    etc. exist in the AI Optimizer's configured database user (referred to below as `<SCHEMA>`).
-3. **DDS privileges on `<SCHEMA>`.** As a DBA, grant the configured user the [Deep Data Security
-   privileges](../../guides/database#deep-data-security-privileges) below. In the commands, replace
-   `<DATABASE_USER>` with `<SCHEMA>`.
+3. **DDS privileges on `<SCHEMA>`.** As a DBA, first apply the [Local End-User and Data-Role
+   Foundation](../../guides/database#local-end-user-and-data-role-foundation) to the configured user. In the commands
+   below, replace `<DATABASE_USER>` with `<SCHEMA>`.
 
    <DeepDataSecurityPrivileges />
 
