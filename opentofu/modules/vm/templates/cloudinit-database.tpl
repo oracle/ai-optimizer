@@ -98,33 +98,34 @@ write_files:
     permissions: '0755'
     content: |
       #!/bin/bash
+      set -e
 
       if [ ${db_type} == "ADB" ]; then
         export OCI_CLI_AUTH=instance_principal
-        mkdir -p /app/tns_admin
-        # Wait for Database and Download Wallet
-        echo "Downloading ADB Wallet..."
-        max_attempts=40
-        attempt=1
-        while [ $attempt -le $max_attempts ]; do
-          echo "Waiting for Database... ${db_name}"
-          STATE=$(oci db autonomous-database get --autonomous-database-id ${db_ocid} \
-            --query 'data."lifecycle-state"' --raw-output)
-          if [ "$STATE" == "AVAILABLE" ]; then
-            echo "Database Found; Downloading Wallet..."
-            oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid} --password '${db_password}' --file /app/tns_admin/wallet.zip
-            break
+        umask 077
+        wallet_dir=/app/tns_admin
+        mkdir -p "$wallet_dir"
+        wallet_tmp=$(mktemp -d "$wallet_dir/.wallet.XXXXXX")
+        trap 'rm -rf -- "$wallet_tmp"' EXIT
+
+        for attempt in {1..40}; do
+          echo "Downloading ADB Wallet for ${db_name} (attempt $attempt of 40)..."
+          if oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid} \
+            --password '${db_password}' --file "$wallet_tmp/wallet.zip"; then
+            unzip -o "$wallet_tmp/wallet.zip" -d "$wallet_dir"
+            mv -f "$wallet_tmp/wallet.zip" "$wallet_dir/wallet.zip"
+            exit 0
           fi
+          rm -f "$wallet_tmp/wallet.zip"
           sleep 15
-          ((attempt++))
         done
-        unzip -o /app/tns_admin/wallet.zip -d /app/tns_admin
+        echo "Could not download the ADB wallet for ${db_name}." >&2
+        exit 1
       else
         echo "Database is not ADB... skipping."
       fi
 
 runcmd:
   - /tmp/install_packages.sh policycoreutils-python-utils python39-oci-cli jdk-26-headless sqlcl
-  - su - oracleai -c '/tmp/db_setup.sh'
-  - su - oracleai -c '/tmp/db_priv_sql.sh'
+  - su - oracleai -c '/tmp/db_setup.sh && /tmp/db_priv_sql.sh'
   - rm /tmp/db_setup.sh /tmp/db_priv_sql.sh
