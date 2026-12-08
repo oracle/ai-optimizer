@@ -402,7 +402,7 @@ def build_vecsearch_flow(
         output_name=output_name,
         extra_outputs=[
             StringProperty(title="vs_metadata"),
-            StringProperty(title="grade_relevant", default="yes"),
+            StringProperty(title="grade_relevant", default="" if vs_settings.grade else "grading_disabled"),
         ],
     )
     state.data_edges.append(

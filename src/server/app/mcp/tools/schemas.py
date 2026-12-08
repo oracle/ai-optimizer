@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from server.app.core.settings import resolve_client, settings
 from server.app.database.config import get_tool_pool
 from server.app.embed.schemas import VectorStoreConfig
+from server.app.models.grading import VectorGradeResponse  # noqa: F401 - preserve the public import path
 from server.app.oci.schemas import OciProfileConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -34,17 +35,6 @@ class VectorStoreListResponse(BaseModel):
     """Response from the optimizer_vs_discovery tool."""
 
     parsed_tables: list[VectorTable]
-    status: str
-    error: Optional[str] = None
-
-
-class VectorGradeResponse(BaseModel):
-    """Response from the optimizer_vs_grade tool."""
-
-    relevant: str
-    formatted_documents: str
-    grading_performed: bool
-    num_documents: int
     status: str
     error: Optional[str] = None
 

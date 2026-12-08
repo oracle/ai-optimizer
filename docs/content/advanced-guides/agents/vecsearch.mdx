@@ -34,3 +34,30 @@ flowchart TD
 - The final LLM node generates the answer using the system prompt and the retrieved (or graded) documents.
 - The flow uses Vector Search MCP tools against the active database configuration.
 - When a small model is selected in the client, its first CPU-optimization pass disables Store Discovery, Rephrase, and Grade. You can re-enable these options; API and persisted settings are otherwise used as configured. See [Model Configuration](../../guides/ai-models#cpu-optimization) for details.
+
+## Grading outcomes
+
+The grading tool accepts only a complete `yes` or `no` model reply, ignoring
+case and surrounding whitespace. Explanations, quoted decisions, JSON, mixed
+decisions and other output are not interpreted as a relevance decision.
+
+`optimizer_vs_grade` returns `status`, a nullable `relevant` value,
+`grading_performed`, document count and `formatted_documents`:
+
+- `success`: a valid decision was produced; only `yes` forwards passage text.
+- `error`: `relevant` is null, `grading_performed` is false, and no passage text
+  is forwarded. A stable `error_code` distinguishes `invalid_response`,
+  `service_error`, missing/invalid prompts, configuration and input failures.
+  Error messages do not include model output, passages or service exception text.
+- `skipped`: no relevance decision was produced. `skip_reason=grading_disabled`
+  preserves the explicit setting to bypass grading and forwards passage text;
+  `skip_reason=empty_documents` forwards none.
+
+Callers should inspect `status` before interpreting `relevant`. A failed grade
+is not evidence that the documents are irrelevant. Chat metadata preserves
+skipped/error outcomes in `vs_metadata.grading`; failed grading clears document
+citations. A flow built with grading enabled does not accept a disabled-grading
+marker as a fallback for a missing result. Combined database/document requests use the database result without
+synthesizing a failed document branch. Source scope and provenance still require
+independent checks. These outcome fields describe processing, not operational
+readiness or the truth of the underlying request.

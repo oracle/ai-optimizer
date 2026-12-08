@@ -8,47 +8,54 @@ MCP tool: Document Grading for vector search results.
 
 import json
 import logging
-from typing import Union
-
-from litellm.exceptions import APIConnectionError
+from typing import Literal, Union
 
 from server.app.auth.workspace import mcp_workspace_key
 from server.app.core.mcp import mcp
 from server.app.core.settings import resolve_client
 from server.app.mcp.prompts.registry import find_prompt
+from server.app.models.grading import GradeErrorCode, VectorGradeResponse, grade_error
 from server.app.models.litellm_utils import LiteLlmModelSpec
 from server.app.runtime.langgraph.adapters.litellm import ainvoke_text_from_spec
 
-from .schemas import VectorGradeResponse, get_oci_profile
+from .schemas import get_oci_profile
 
 LOGGER = logging.getLogger(__name__)
 
 
+class GradingFailure(Exception):
+    """A bounded grading failure category; never holds model or service text."""
+
+    def __init__(self, code: GradeErrorCode):
+        self.code: GradeErrorCode = code
+        super().__init__(code)
+
+
 def _format_documents(documents: list[dict]) -> str:
-    """Extract and format document page content."""
-    return "\n\n".join(doc["page_content"] for doc in documents if "page_content" in doc)
+    """Validate all records before extracting passage text."""
+    if not isinstance(documents, list) or any(
+        not isinstance(doc, dict) or not isinstance(doc.get("page_content"), str) for doc in documents
+    ):
+        raise GradingFailure("invalid_documents")
+    return "\n\n".join(doc["page_content"] for doc in documents)
 
 
-async def _grade_documents_with_llm(question: str, documents_str: str, spec: LiteLlmModelSpec) -> str:
-    """Grade documents using LLM."""
+async def _grade_documents_with_llm(question: str, documents_str: str, spec: LiteLlmModelSpec) -> Literal["yes", "no"]:
+    """Accept only a complete binary reply, allowing case and surrounding whitespace."""
     prompt_cfg = find_prompt("optimizer_vs-grade")
     if not prompt_cfg:
-        LOGGER.warning("Grading prompt not found; assuming all results relevant")
-        return "yes"
-
-    grade_template = prompt_cfg.text
-    formatted_prompt = grade_template.format(question=question, documents=documents_str)
-
-    relevant = (await ainvoke_text_from_spec(spec, formatted_prompt, disable_reasoning=True)).lower()
-    LOGGER.info("Grading completed. Relevant: %s", relevant)
-
-    if "yes" in relevant:
-        return "yes"
-    if "no" in relevant:
-        return "no"
-
-    LOGGER.error("LLM did not return binary relevant in grader; assuming all results relevant.")
-    return "yes"
+        raise GradingFailure("missing_prompt")
+    try:
+        formatted_prompt = prompt_cfg.text.format(question=question, documents=documents_str)
+    except (KeyError, IndexError, ValueError):
+        raise GradingFailure("invalid_prompt") from None
+    try:
+        reply = await ainvoke_text_from_spec(spec, formatted_prompt, disable_reasoning=True)
+    except Exception:
+        raise GradingFailure("service_error") from None
+    if not isinstance(reply, str) or reply.strip().lower() not in ("yes", "no"):
+        raise GradingFailure("invalid_response")
+    return "yes" if reply.strip().lower() == "yes" else "no"
 
 
 async def _vs_grade_impl(
@@ -56,47 +63,57 @@ async def _vs_grade_impl(
     documents: list[dict],
     client: str = "CONFIGURED",
 ) -> VectorGradeResponse:
-    """Implementation of document grading."""
+    """Return a genuine decision, an explicit skipped outcome, or an error."""
+    count = len(documents) if isinstance(documents, list) else 0
     try:
-        cs = resolve_client(client)
-        vector_search = cs.vector_search
         documents_str = _format_documents(documents)
-        LOGGER.debug("Grading %d document(s):\n%s", len(documents), documents_str)
-        relevant = "yes"
-        grading_performed = False
-
-        if vector_search.grade and documents:
-            grading_performed = True
-            oci_profile = get_oci_profile(client)
-            spec = LiteLlmModelSpec.from_ll_model_settings(cs.ll_model, oci_profile)
-
-            try:
-                relevant = await _grade_documents_with_llm(question, documents_str, spec)
-            except APIConnectionError as ex:
-                LOGGER.error("Failed to grade; marking all results relevant: %s", ex)
-                relevant = "yes"
-        else:
-            LOGGER.info("Vector Search Grading disabled; assuming all results relevant.")
-
-        formatted_docs = documents_str if relevant == "yes" else ""
-
+        if not documents_str.strip():
+            return VectorGradeResponse(
+                status="skipped", skip_reason="empty_documents", formatted_documents="", num_documents=count
+            )
+        try:
+            cs = resolve_client(client)
+            enabled = cs.vector_search.grade
+        except Exception:
+            raise GradingFailure("configuration_error") from None
+        if not enabled:
+            return VectorGradeResponse(
+                status="skipped",
+                skip_reason="grading_disabled",
+                formatted_documents=documents_str,
+                num_documents=count,
+            )
+        try:
+            spec = LiteLlmModelSpec.from_ll_model_settings(cs.ll_model, get_oci_profile(client))
+        except Exception:
+            raise GradingFailure("configuration_error") from None
+        relevant = await _grade_documents_with_llm(question, documents_str, spec)
         return VectorGradeResponse(
-            relevant=relevant,
-            formatted_documents=formatted_docs,
-            grading_performed=grading_performed,
-            num_documents=len(documents),
             status="success",
+            relevant=relevant,
+            grading_performed=True,
+            num_documents=count,
+            formatted_documents=documents_str if relevant == "yes" else "",
         )
-    except Exception as ex:
-        LOGGER.error("Grading failed: %s", ex)
-        return VectorGradeResponse(
-            relevant="yes",
-            formatted_documents="",
-            grading_performed=False,
-            num_documents=len(documents) if documents else 0,
-            status="error",
-            error=str(ex),
-        )
+    except GradingFailure as exc:
+        LOGGER.warning("Relevance grading failed (%s)", exc.code)
+        return grade_error(exc.code, count)
+    except Exception:
+        LOGGER.error("Relevance grading failed (internal_error)")
+        return grade_error("internal_error", count)
+
+
+def _parse_documents(documents: Union[list[dict], str]) -> list[dict]:
+    try:
+        parsed = json.loads(documents) if isinstance(documents, str) else documents
+    except (ValueError, TypeError):
+        raise GradingFailure("invalid_documents") from None
+    if isinstance(parsed, dict) and parsed.get("status", "success") == "success":
+        parsed = parsed.get("documents")
+    if not isinstance(parsed, list):
+        raise GradingFailure("invalid_documents")
+    _format_documents(parsed)
+    return parsed
 
 
 def register_grade_tool():
@@ -114,12 +131,14 @@ def register_grade_tool():
         question: str,
         documents: Union[list[dict], str],
     ) -> VectorGradeResponse:
-        """Grade relevance of retrieved documents to the user's question."""
-        LOGGER.info("VS Grade (Thread ID: %s, Docs: %d)", thread_id, len(documents))
-        parsed_docs = json.loads(documents) if isinstance(documents, str) else documents
-        if isinstance(parsed_docs, dict) and "documents" in parsed_docs:
-            parsed_docs = parsed_docs["documents"]
-        if not isinstance(parsed_docs, list):
-            raise TypeError(f"Expected list of documents, got {type(parsed_docs)}")
-        client = await mcp_workspace_key(thread_id)
-        return await _vs_grade_impl(question, parsed_docs, client=client)
+        """Grade passages; errors have no relevance decision and forward no documents."""
+        try:
+            parsed = _parse_documents(documents)
+        except GradingFailure as exc:
+            return grade_error(exc.code)
+        try:
+            client = await mcp_workspace_key(thread_id)
+        except Exception:
+            return grade_error("configuration_error", len(parsed))
+        LOGGER.info("VS Grade (Thread ID: %s, Docs: %d)", thread_id, len(parsed))
+        return await _vs_grade_impl(question, parsed, client=client)
