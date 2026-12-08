@@ -66,4 +66,10 @@ data "cloudinit_config" "workers" {
     filename     = "51-custom-database-init.sh"
     merge_type   = "list(append)+dict(no_replace,recurse_list)+str(append)"
   }
+  part {
+    content_type = "text/x-shellscript"
+    content      = local.cloud_init_compute_start
+    filename     = "52-custom-compute-start.sh"
+    merge_type   = "list(append)+dict(no_replace,recurse_list)+str(append)"
+  }
 }

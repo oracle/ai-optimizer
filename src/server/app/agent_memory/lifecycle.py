@@ -8,6 +8,12 @@ from typing import Any
 import oracledb
 from oracleagentmemory.core.dbschemapolicy import SchemaPolicy  # pyright: ignore[reportMissingImports]
 from oracleagentmemory.core.dbsearch import SearchStrategy  # pyright: ignore[reportMissingImports]
+from oracleagentmemory.core.deepsec.admin import (  # pyright: ignore[reportMissingImports]
+    OciGroupPrincipal,
+    add_deep_data_security_policies,
+    grant_agent_memory_policies,
+)
+from oracleagentmemory.core.deepsec.policies import UserOwnRowsDeepDataSecurityPolicy  # pyright: ignore[reportMissingImports]
 from oracleagentmemory.core.embedders.embedder import Embedder  # pyright: ignore[reportMissingImports]
 from oracleagentmemory.core.extractors.memoryextractionconfig import (  # pyright: ignore[reportMissingImports]
     MemoryExtractionConfig,
@@ -16,6 +22,7 @@ from oracleagentmemory.core.oracleagentmemory import OracleAgentMemory  # pyrigh
 from oracleagentmemory.core.retention import MemoryRetentionConfig  # pyright: ignore[reportMissingImports]
 
 from server.app.core.secrets import reveal
+from server.app.core.settings import settings
 from server.app.database.config import create_sync_pool
 from server.app.database.schemas import DatabaseConfig
 from server.app.models.litellm_utils import build_oci_litellm_params
@@ -26,6 +33,7 @@ from .capabilities import inspect_vector_capability
 from .models import MemoryStoreModelUnavailableError, resolve_store_embedding_model
 from .repository import RetentionReadiness, inspect_retention_readiness, list_memory_stores, register_memory_store
 from .schemas import MemoryStoreConfig, default_memory_store
+from .security import MemorySecurityConfig
 
 LOGGER = logging.getLogger(__name__)
 _OCI_CUSTOM_ENDPOINT_PREFIX = "ocid1.generativeaiendpoint"
@@ -81,8 +89,10 @@ def _construct_client(
     store: MemoryStoreConfig,
     schema_policy: SchemaPolicy,
     embedder: Embedder | None,
+    schema_owner: str | None = None,
 ) -> OracleAgentMemory:
     strategy = SearchStrategy.VECTOR if store.search_strategy == "vector" else SearchStrategy.KEYWORD
+    connection_options = {"schema_owner": schema_owner} if schema_owner else {}
     return OracleAgentMemory(
         connection=pool,
         embedder=embedder,
@@ -91,7 +101,15 @@ def _construct_client(
         memory_store_id=store.memory_store_id,
         search_strategy=strategy,
         memory_retention_config=_RETENTION,
+        **connection_options,
     )
+
+
+def _protect_store(pool: oracledb.ConnectionPool, owner: str, store_id: str, group: str) -> None:
+    policies = [UserOwnRowsDeepDataSecurityPolicy()]
+    with pool.acquire() as conn:
+        add_deep_data_security_policies(conn, owner, store_id, policies)
+        grant_agent_memory_policies(conn, store_id, owner, [OciGroupPrincipal(group)], policies)
 
 
 class AgentMemoryLifecycle:
@@ -101,10 +119,18 @@ class AgentMemoryLifecycle:
         self,
         metadata_pool: oracledb.AsyncConnectionPool,
         memory_pool: oracledb.ConnectionPool,
+        *,
+        runtime_pool: oracledb.ConnectionPool | None = None,
+        owner: str | None = None,
+        security: MemorySecurityConfig | None = None,
     ) -> None:
         self._metadata_pool = metadata_pool
         self._memory_pool = memory_pool
+        self._runtime_pool = runtime_pool
+        self._owner = owner
+        self.security = security
         self._clients: dict[str, OracleAgentMemory] = {}
+        self._protected_embedders: dict[str, Embedder | None] = {}
         self._states: dict[str, MemoryStoreRuntimeState] = {}
         self._accepting = False
         self._lock = asyncio.Lock()
@@ -127,12 +153,33 @@ class AgentMemoryLifecycle:
         except KeyError:
             raise RuntimeError("The selected memory store is unavailable") from None
 
+    async def get_request_client(self, memory_store_id: str) -> OracleAgentMemory:
+        """Open protected clients under the active request's end-user context."""
+        if self._runtime_pool is None:
+            return self.get_client(memory_store_id)
+        if not self._accepting:
+            raise RuntimeError("Agent Memory is not accepting work")
+        async with self._lock:
+            client = self._clients.get(memory_store_id)
+            if client is None:
+                state = self._states[memory_store_id]
+                client = await asyncio.to_thread(
+                    _construct_client,
+                    self._runtime_pool,
+                    state.config,
+                    SchemaPolicy.NO_CHECK,
+                    self._protected_embedders[memory_store_id],
+                    self._owner,
+                )
+                self._clients[memory_store_id] = client
+            return client
+
     async def _prepare_store(
         self,
         store: MemoryStoreConfig,
         model_configs: list[ModelConfig],
         oci_profiles: list[OciProfileConfig],
-    ) -> OracleAgentMemory:
+    ) -> OracleAgentMemory | None:
         embedder = None
         if store.embedding_model is not None:
             async with self._metadata_pool.acquire() as conn:
@@ -150,10 +197,18 @@ class AgentMemoryLifecycle:
             _construct_client,
             self._memory_pool,
             store,
-            SchemaPolicy.CREATE_IF_NECESSARY,
+            SchemaPolicy.CREATE_IF_EMPTY,
             embedder,
         )
         await administrative.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        if self.security is not None:
+            if not self._owner:
+                raise RuntimeError("Agent Memory requires a schema owner")
+            await asyncio.to_thread(
+                _protect_store, self._memory_pool, self._owner, store.memory_store_id, self.security.group
+            )
+            self._protected_embedders[store.memory_store_id] = embedder
+            return None
         return await asyncio.to_thread(
             _construct_client,
             self._memory_pool,
@@ -179,11 +234,12 @@ class AgentMemoryLifecycle:
             client = await self._prepare_store(default, model_configs, oci_profiles)
             async with self._metadata_pool.acquire() as conn:
                 default = await register_memory_store(conn, default)
-            self._clients[default.memory_store_id] = client
+            if client is not None:
+                self._clients[default.memory_store_id] = client
             stores.append(default)
 
         for store in stores:
-            if store.memory_store_id in self._clients:
+            if store.memory_store_id in self._clients or store.memory_store_id in self._protected_embedders:
                 self._states[store.memory_store_id] = MemoryStoreRuntimeState(store, True)
                 continue
             try:
@@ -192,10 +248,11 @@ class AgentMemoryLifecycle:
                 self._states[store.memory_store_id] = MemoryStoreRuntimeState(store, False, str(exc))
                 LOGGER.warning("Agent Memory store %s is unavailable: %s", store.memory_store_id, exc)
                 continue
-            self._clients[store.memory_store_id] = client
+            if client is not None:
+                self._clients[store.memory_store_id] = client
             self._states[store.memory_store_id] = MemoryStoreRuntimeState(store, True)
 
-        if default.memory_store_id not in self._clients:
+        if not self._states[default.memory_store_id].available:
             raise RuntimeError("The default Agent Memory store is unavailable")
         async with self._metadata_pool.acquire() as conn:
             self.retention_readiness = await inspect_retention_readiness(conn)
@@ -219,10 +276,13 @@ class AgentMemoryLifecycle:
                 async with self._metadata_pool.acquire() as conn:
                     persisted = await register_memory_store(conn, store)
             except Exception:
-                await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+                self._protected_embedders.pop(store.memory_store_id, None)
+                if client is not None:
+                    await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
                 raise
             state = MemoryStoreRuntimeState(persisted, True)
-            self._clients[persisted.memory_store_id] = client
+            if client is not None:
+                self._clients[persisted.memory_store_id] = client
             self._states[persisted.memory_store_id] = state
             return state
 
@@ -240,6 +300,8 @@ class AgentMemoryLifecycle:
                 if isinstance(result, BaseException):
                     LOGGER.warning("Agent Memory client shutdown did not complete; category=%s", type(result).__name__)
         await asyncio.to_thread(self._memory_pool.close, True)
+        if self._runtime_pool is not None:
+            await asyncio.to_thread(self._runtime_pool.close, True)
 
 
 @dataclass
@@ -258,8 +320,29 @@ async def initialize_agent_memory(
     """Create the process lifecycle after CORE and model setup are ready."""
     if core_db.pool is None:
         raise RuntimeError("CORE database pool is unavailable")
+    security = MemorySecurityConfig.from_settings(settings)
+    if security is not None and (
+        not core_db.username
+        or security.runtime_username.upper() in {core_db.username.upper(), "ADMIN", "SYS", "SYSTEM"}
+    ):
+        raise ValueError("Agent Memory requires a dedicated runtime account")
     memory_pool = await asyncio.to_thread(create_sync_pool, core_db)
-    lifecycle = AgentMemoryLifecycle(core_db.pool, memory_pool)
+    runtime_pool = None
+    try:
+        if security is not None:
+            runtime_db = core_db.model_copy(
+                update={
+                    "username": security.runtime_username,
+                    "password": security.runtime_password,
+                }
+            )
+            runtime_pool = await asyncio.to_thread(create_sync_pool, runtime_db)
+    except BaseException:
+        await asyncio.to_thread(memory_pool.close, True)
+        raise
+    lifecycle = AgentMemoryLifecycle(
+        core_db.pool, memory_pool, runtime_pool=runtime_pool, owner=core_db.username, security=security
+    )
     try:
         await lifecycle.start(model_configs, oci_profiles)
     except Exception:

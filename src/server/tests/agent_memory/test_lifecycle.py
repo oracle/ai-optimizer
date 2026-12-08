@@ -116,6 +116,21 @@ async def test_start_creates_default_store_before_persisting_metadata():
 
 
 @pytest.mark.unit
+async def test_store_preparation_can_create_but_cannot_upgrade_the_schema():
+    pool = MagicMock()
+    lifecycle = AgentMemoryLifecycle(MagicMock(), pool)
+    administrative = MagicMock()
+    administrative.close_async = AsyncMock()
+    runtime = MagicMock()
+    with patch(
+        "server.app.agent_memory.lifecycle._construct_client", side_effect=[administrative, runtime]
+    ) as construct:
+        assert await lifecycle._prepare_store(default_memory_store(), [], []) is runtime
+
+    assert [call.args[2].name for call in construct.call_args_list] == ["CREATE_IF_EMPTY", "REQUIRE_EXISTING"]
+
+
+@pytest.mark.unit
 async def test_initialize_and_close_own_dedicated_sync_pool():
     core = DatabaseConfig(alias="CORE")
     core.pool = MagicMock()

@@ -35,6 +35,7 @@ from .schemas import (
     MemorySearchResult,
     MemoryStoreConfig,
 )
+from .security import MemorySecurityContextResolver
 
 AGENT_ID = "AI_OPTIMIZER"
 _TURN_ID_NAMESPACE = UUID("1694e15c-ab7c-44c7-936a-7b819bd3bb18")
@@ -70,6 +71,7 @@ class MemoryScope:
     """Server-created scope for one authenticated user's active memory thread."""
 
     user_id: UUID
+    memory_user_id: str
     agent_id: str
     memory_store_id: str
     active_thread: ActiveMemoryThread
@@ -88,9 +90,11 @@ class MemoryScope:
         active_thread: ActiveMemoryThread,
         seal: object,
         end_user_security_context: Any | None,
+        memory_user_id: str | None = None,
     ) -> "MemoryScope":
         scope = object.__new__(cls)
         object.__setattr__(scope, "user_id", user_id)
+        object.__setattr__(scope, "memory_user_id", memory_user_id if memory_user_id is not None else str(user_id))
         object.__setattr__(scope, "agent_id", AGENT_ID)
         object.__setattr__(scope, "memory_store_id", memory_store_id)
         object.__setattr__(scope, "active_thread", active_thread)
@@ -192,22 +196,27 @@ class AgentMemoryService:
             raise AgentMemoryDeletionError("The requested memory could not be deleted") from None
         raise AgentMemoryUnavailableError("Agent Memory is unavailable") from None
 
-    def _client(self, scope: MemoryScope) -> OracleAgentMemory:
+    async def _client(self, scope: MemoryScope) -> OracleAgentMemory:
         self._require_scope(scope)
+        return await self._store_client(scope.memory_store_id)
+
+    async def _store_client(self, store_id: str) -> OracleAgentMemory:
         try:
-            return self._lifecycle.get_client(scope.memory_store_id)
+            if self._own_row_policy_enabled:
+                return await self._lifecycle.get_request_client(store_id)
+            return self._lifecycle.get_client(store_id)
         except Exception as exc:
             self._raise_stable(exc)
 
     async def _thread(self, scope: MemoryScope):
-        client = self._client(scope)
+        client = await self._client(scope)
         try:
             thread = await client.get_thread_async(scope.active_thread.thread_id)
         except KeyError:
             try:
                 thread = await client.create_thread_async(
                     thread_id=scope.active_thread.thread_id,
-                    user_id=str(scope.user_id),
+                    user_id=scope.memory_user_id,
                     agent_id=scope.agent_id,
                 )
             except Exception:
@@ -217,7 +226,7 @@ class AgentMemoryService:
                     self._raise_stable(exc)
         except Exception as exc:
             self._raise_stable(exc)
-        if str(thread.user_id) != str(scope.user_id) or thread.agent_id != scope.agent_id:
+        if str(thread.user_id) != scope.memory_user_id or thread.agent_id != scope.agent_id:
             raise AgentMemoryForbiddenError("The Agent Memory thread is outside the authenticated scope")
         return thread
 
@@ -249,6 +258,7 @@ class AgentMemoryService:
             active_thread=active,
             seal=self._scope_seal,
             end_user_security_context=end_user_context,
+            memory_user_id=context.principal.subject if self._own_row_policy_enabled else None,
         )
         async with self._operation(scope):
             await self._thread(scope)
@@ -301,9 +311,9 @@ class AgentMemoryService:
             return MemoryContext(content="")
         try:
             async with self._operation(scope):
-                results = await self._client(scope).search_async(
+                results = await (await self._client(scope)).search_async(
                     query,
-                    user_id=str(scope.user_id),
+                    user_id=scope.memory_user_id,
                     agent_id=scope.agent_id,
                     thread_id=None,
                     exact_user_match=True,
@@ -397,6 +407,7 @@ class AgentMemoryService:
                 active_thread=active,
                 seal=self._scope_seal,
                 end_user_security_context=scope.end_user_security_context,
+                memory_user_id=scope.memory_user_id,
             )
             async with self._operation(rotated):
                 await self._thread(rotated)
@@ -411,7 +422,7 @@ class AgentMemoryService:
         try:
             rotated = await self.rotate_thread(scope)
             async with self._operation(scope):
-                deleted = await self._client(scope).delete_thread_async(old_thread_id)
+                deleted = await (await self._client(scope)).delete_thread_async(old_thread_id)
             if deleted < 1:
                 raise AgentMemoryDeletionError("The requested memory could not be deleted")
             return rotated
@@ -421,13 +432,16 @@ class AgentMemoryService:
     async def delete_user_data(self, scope: MemoryScope) -> None:
         """Delete the authenticated user's Agent Memory data from every store."""
         self._require_scope(scope)
+
+        async def delete_from_store(store_id: str) -> None:
+            client = await self._store_client(store_id)
+            await client.delete_user_async(scope.memory_user_id, cascade=True)
+
         try:
             async with self._operation(scope):
                 await asyncio.gather(
                     *(
-                        self._lifecycle.get_client(state.config.memory_store_id).delete_user_async(
-                            str(scope.user_id), cascade=True
-                        )
+                        delete_from_store(state.config.memory_store_id)
                         for state in self._lifecycle.stores
                         if state.available
                     )
@@ -443,6 +457,11 @@ def get_agent_memory_service() -> AgentMemoryService:
     lifecycle = get_agent_memory_lifecycle()
     service = getattr(lifecycle, "_application_service", None)
     if service is None:
-        service = AgentMemoryService(lifecycle)
+        security = lifecycle.security
+        service = AgentMemoryService(
+            lifecycle,
+            own_row_policy_enabled=security is not None,
+            security_context_resolver=MemorySecurityContextResolver(security) if security is not None else None,
+        )
         setattr(lifecycle, "_application_service", service)
     return service

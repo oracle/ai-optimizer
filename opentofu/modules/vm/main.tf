@@ -33,12 +33,23 @@ resource "oci_load_balancer_backend_set" "server_lb_backend_set" {
   }
 }
 
+resource "oci_load_balancer_rule_set" "client_headers" {
+  load_balancer_id = var.lb_id
+  name             = format("%s_client_headers", var.label_prefix)
+
+  items {
+    action                       = "HTTP_HEADER"
+    http_large_header_size_in_kb = 16
+  }
+}
+
 resource "oci_load_balancer_listener" "client_https_lb_listener" {
   load_balancer_id         = var.lb_id
   name                     = format("%s-client-https-lb-listener", var.label_prefix)
   default_backend_set_name = oci_load_balancer_backend_set.client_lb_backend_set.name
   port                     = var.lb_client_https_port
   protocol                 = "HTTP"
+  rule_set_names           = [oci_load_balancer_rule_set.client_headers.name]
   ssl_configuration {
     certificate_ids         = [var.lb_certificate_ocid]
     verify_peer_certificate = false

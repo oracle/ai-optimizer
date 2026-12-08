@@ -114,6 +114,15 @@ def test_server_uses_dedicated_service_account_and_other_pods_do_not_mount_token
     assert auth_setup["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
 
 
+def test_local_database_client_uses_the_standard_websocket_header_limit():
+    result = _render()
+    assert result.returncode == 0, result.stderr
+    client = _client_deployment(_docs(result.stdout))
+    env = {item["name"]: item.get("value") for item in client["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["WEBSOCKETS_MAX_LINE_LENGTH"] == "16384"
+    assert "AIO_OIDC_ISSUER" not in env
+
+
 def test_server_service_account_supports_oke_workload_identity():
     result = _render(
         "server.serviceAccount.name=optimizer-server",
@@ -359,6 +368,39 @@ def test_oidc_client_secret_is_not_sent_to_authentication_setup():
     assert "AIO_OIDC_CLIENT_SECRET" not in auth_env
     assert "AIO_OIDC_CLIENT_SECRET" not in server_env
     assert "AIO_OIDC_CLIENT_SECRET" in client_env
+
+
+def test_oci_memory_credentials_are_scoped_to_server_and_setup():
+    result = _render(
+        *_ADB_S_BASE,
+        "global.authentication.oidc.issuer=https://identity.oraclecloud.com/",
+        "global.authentication.oidc.discoveryUrl=https://domain.example.test/.well-known/openid-configuration",
+        "global.authentication.oidc.audience=optimizer-api",
+        "global.authentication.oidc.requiredScopes[0]=optimizer.invoke",
+        "global.authentication.oidc.adminSubject=admin-subject",
+        "global.authentication.oidc.publicServerUrl=https://optimizer.example.test",
+        "client.oidc.clientId=optimizer-client",
+        "client.oidc.clientSecretName=oidc-secret",
+        "client.oidc.redirectUri=https://optimizer.example.test/oauth2callback",
+        "server.agentMemory.oci.group=AIO_test_Users",
+        "server.agentMemory.oci.databaseScope=optimizer-db.connect",
+        "server.agentMemory.oci.runtimeSecret=memory-runtime",
+        "server.agentMemory.oci.databaseSecret=memory-setup",
+    )
+    assert result.returncode == 0, result.stderr
+    docs = _docs(result.stdout)
+
+    def env(doc):
+        return {item["name"]: item for item in doc["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+    server = env(_server_deployment(docs))
+    client = env(_client_deployment(docs))
+    job = env(next(doc for doc in docs if doc.get("kind") == "Job" and "-auth-setup-" in doc["metadata"]["name"]))
+    assert server["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
+    assert job["AIO_MEMORY_OCI_DB_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-setup"
+    assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in server
+    assert all(not name.startswith("AIO_MEMORY_") for name in client)
+    assert client["WEBSOCKETS_MAX_LINE_LENGTH"]["value"] == "16384"
 
 
 def test_server_only_oidc_does_not_require_web_client_credentials():

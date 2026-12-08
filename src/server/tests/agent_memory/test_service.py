@@ -1,6 +1,6 @@
 """Tests for the authenticated Agent Memory application adapter."""
 
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -124,6 +124,52 @@ async def test_own_row_policy_fails_closed_without_database_context():
 
     with pytest.raises(AgentMemoryForbiddenError, match="security context"):
         await service.resolve_scope(context)
+
+
+@pytest.mark.unit
+async def test_protected_scope_uses_oidc_subject_only_for_sdk_rows(monkeypatch):
+    context = _auth_context()
+    conn = MagicMock()
+    thread = SimpleNamespace(user_id=context.principal.subject, agent_id=AGENT_ID)
+    client = MagicMock()
+    client.get_thread_async = AsyncMock(side_effect=KeyError)
+    client.create_thread_async = AsyncMock(return_value=thread)
+    lifecycle = _lifecycle(conn, client)
+    token_context = object()
+    in_operation = False
+
+    @asynccontextmanager
+    async def operation(payload):
+        nonlocal in_operation
+        assert payload is token_context
+        in_operation = True
+        try:
+            yield
+        finally:
+            in_operation = False
+
+    async def get_request_client(_store_id):
+        assert in_operation
+        return client
+
+    lifecycle.get_request_client = AsyncMock(side_effect=get_request_client)
+    monkeypatch.setattr("server.app.agent_memory.service.OracleMemoryEndUserSecurityContext", operation)
+    service = AgentMemoryService(
+        lifecycle, own_row_policy_enabled=True, security_context_resolver=AsyncMock(return_value=token_context)
+    )
+    active = _active_thread(context.principal.user_id)
+    with patch(
+        "server.app.agent_memory.service.get_or_create_active_thread", new_callable=AsyncMock, return_value=active
+    ) as resolve:
+        scope = await service.resolve_scope(context)
+
+    resolve.assert_awaited_once_with(conn, context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
+    client.create_thread_async.assert_awaited_once_with(
+        thread_id=active.thread_id, user_id=context.principal.subject, agent_id=AGENT_ID
+    )
+    lifecycle.get_client.assert_not_called()
+    assert scope.memory_user_id == context.principal.subject
+    assert not in_operation
 
 
 @pytest.mark.unit

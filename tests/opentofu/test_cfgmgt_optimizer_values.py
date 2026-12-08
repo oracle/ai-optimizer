@@ -61,12 +61,15 @@ def _render(
     byo_url: str,
     ssl_hostname: str = "optimizer.example.test",
     oidc_enabled: bool = True,
+    memory_oci: bool = False,
 ) -> str:
     """Render ai-optimizer-values.yaml the way cfgmgt_optimizer.tf does:
     is_observability_enabled forwards directly; byo_ocir_url is
     forwarded as ocir_url."""
     is_obs_hcl = "true" if is_obs else "false"
     oidc_enabled_hcl = "true" if oidc_enabled else "false"
+    memory_group = "AIO_test_Users" if memory_oci else ""
+    memory_scope = "https://optimizer.example.test/agent-memory/connect" if memory_oci else ""
     main_tf = tmp_path / "main.tf"
     main_tf.write_text(
         textwrap.dedent(
@@ -96,6 +99,8 @@ def _render(
                 oidc_redirect_uri        = "https://optimizer.example.test/oauth2callback"
                 oidc_admin_subject       = "admin-subject"
                 oidc_public_server_url   = "https://optimizer.example.test"
+                memory_oci_group         = "{memory_group}"
+                memory_oci_scope         = "{memory_scope}"
                 ssl_hostname             = "{ssl_hostname}"
                 lb_certificate_ocid      = "ocid1.certificate.oc1..test"
                 is_observability_enabled = local.is_observability_enabled
@@ -188,6 +193,16 @@ def test_root_iac_provisions_and_forwards_oci_iam_oidc():
     assert 'type           = local.optimizer_identity_domain_name == null ? "DEFAULT" : null' in data
     assert 'reverse(split("/", local.optimizer_oci_username))' in oidc
     assert 'grant_mechanism = "ADMINISTRATOR_TO_USER"' in oidc
+    group, group_grant = oidc.split('resource "oci_identity_domains_group" "optimizer_users"', 1)[1].split(
+        'resource "oci_identity_domains_grant" "optimizer_users"', 1
+    )
+    assert "local.uses_oci_oidc ? 1 : 0" in group
+    assert "value = local.optimizer_admin_user.id" in group
+    assert "ignore_changes = [members]" in group
+    assert "local.uses_oci_oidc ? 1 : 0" in group_grant
+    assert 'grant_mechanism = "ADMINISTRATOR_TO_GROUP"' in group_grant
+    assert "value = oci_identity_domains_group.optimizer_users[0].id" in group_grant
+    assert "value = oci_identity_domains_app.optimizer[0].id" in group_grant
     assert "allow_access_control      = true" in oidc
     assert "is_oauth_client           = true" in oidc
     assert "is_oauth_resource         = true" in oidc
@@ -328,6 +343,24 @@ def test_deployment_modules_reject_incomplete_db_conn(path: Path):
     assert "db_conn must provide a non-empty username, password, and service" in variables
 
 
+def test_vm_installs_app_then_prepares_database_before_binding_authentication():
+    vm_module = VM_COMPUTE_TEMPLATE_PATH.parent.parent
+    parts = (vm_module / "data.tf").read_text()
+    assert parts.index("50-custom-compute-init.sh") < parts.index("51-custom-database-init.sh")
+    assert parts.index("51-custom-database-init.sh") < parts.index("52-custom-compute-start.sh")
+
+    install = VM_COMPUTE_TEMPLATE_PATH.read_text().split("\nruncmd:", 1)[1]
+    database = VM_DATABASE_TEMPLATE_PATH.read_text().split("\nruncmd:", 1)[1]
+    start = (vm_module / "templates" / "cloudinit-compute-start.tpl").read_text()
+    assert "/tmp/app_setup.sh" in install
+    assert "server.app.auth.setup" not in install
+    assert "systemctl start" not in install
+    wallet_and_schema = "su - oracleai -c '/tmp/db_setup.sh && /tmp/db_priv_sql.sh' || exit 1"
+    assert database.index(wallet_and_schema) < database.index("/run/aio-memory-db-setup.sh")
+    assert "--memory-database-only" in VM_DATABASE_TEMPLATE_PATH.read_text()
+    assert start.index("-m server.app.auth.setup") < start.index("systemctl start ai-optimizer.service")
+
+
 def test_vm_database_provisioning_grants_local_member_administration():
     template = VM_DATABASE_TEMPLATE_PATH.read_text()
 
@@ -430,6 +463,16 @@ def test_self_signed_render_uses_managed_certificate_without_hostname(tmp_path):
     assert rendered.count("oci-native-ingress.oraclecloud.com/certificate-ocid:") == 2
     assert 'host: ""' not in rendered
     assert '- ""' not in rendered
+
+
+def test_generated_oke_values_reference_separate_memory_secrets(tmp_path):
+    rendered = _render(tmp_path, is_obs=False, byo_url="", memory_oci=True)
+    assert yaml.safe_load(rendered)["server"]["agentMemory"]["oci"] == {
+        "group": "AIO_test_Users",
+        "databaseScope": "https://optimizer.example.test/agent-memory/connect",
+        "runtimeSecret": "ai-optimizer-memory-runtime-test",
+        "databaseSecret": "ai-optimizer-memory-setup-test",
+    }
 
 
 def test_byo_render_passes_helm_validation(byo_helm_render):

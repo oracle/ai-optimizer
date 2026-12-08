@@ -20,6 +20,7 @@ locals {
     db_service               = var.db_conn.service
     oidc_enabled             = var.oidc_issuer != ""
     oidc_client_secret       = var.oidc_client_secret
+    memory_oci               = var.memory_oci
     deploy_buildkit          = var.byo_ocir_url == ""
     deploy_optimizer         = var.deploy_optimizer
     optimizer_version        = var.optimizer_version

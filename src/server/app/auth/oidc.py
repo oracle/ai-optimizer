@@ -109,6 +109,12 @@ class OIDCAuthenticator:
         if user.status != "active":
             LOGGER.info("OIDC access token rejected: user inactive")
             raise AuthenticationError("Invalid bearer credential")
+        if expected_group := settings.oidc_group_diagnostic:
+            groups = claims.get("group")
+            matched = isinstance(groups, list) and any(
+                isinstance(group, str) and group.casefold() == expected_group.casefold() for group in groups
+            )
+            LOGGER.info("OIDC group diagnostic present=%s expected_group_member=%s", "group" in claims, matched)
         return Principal(
             user_id=user.user_id,
             subject=subject,

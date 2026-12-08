@@ -53,6 +53,7 @@ spec:
           env:
             - name: AIO_ENV
               value: {{ .Values.global.env | quote }}
+            {{- include "ai-optimizer.server.agentMemory.runtimeEnv" . | nindent 12 }}
             {{- if and .Values.server.database .Values.server.database.type }}
             {{- include "ai-optimizer.server.database.authn" . | nindent 12 }}
               {{- if eq (include "ai-optimizer.server.database.isADBS" .) "true" }}

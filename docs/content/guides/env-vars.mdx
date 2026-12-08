@@ -40,6 +40,13 @@ export AIO_DB_DSN=localhost:1521/FREEPDB1
 A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN`) is required before the Server can start. The Server uses this database for application settings, Testbed data, and background job state. The bare-metal client launcher can retain setup-page values in memory for the current process; the all-in-one container stores them in its configured application-data volume.
 :::
 
+For Agent Memory protected by OCI IAM on Autonomous Database, configure the Server with
+`AIO_MEMORY_OCI_GROUP`, `AIO_MEMORY_OCI_DATABASE_SCOPE`, `AIO_MEMORY_OCI_CLIENT_ID`,
+`AIO_MEMORY_OCI_CLIENT_SECRET`, `AIO_MEMORY_RUNTIME_USERNAME` and `AIO_MEMORY_RUNTIME_PASSWORD`.
+Use the Server confidential client and the dedicated runtime database account. The
+Server derives the token endpoint from the OCI IAM discovery URL. See the
+[access control guide](/guides/access-control#agent-memory-with-oci-iam-and-autonomous-database) for the group claim and Helm configuration.
+
 ### Common Starting Configurations
 
 To use a hosted model, configure its provider key. For example:
@@ -180,6 +187,8 @@ These settings populate the DEFAULT OCI profile. See [OCI Configuration](./oracl
 | -------------------------- | ----------------------------------------- | -------- |
 | `AIO_GENAI_COMPARTMENT_ID` | Compartment OCID for OCI GenAI inference  | _(none)_ |
 | `AIO_GENAI_REGION`         | Region for the OCI GenAI service endpoint | _(none)_ |
+
+The OpenTofu stack sets `AIO_GENAI_COMPARTMENT_ID` to the deployment compartment for VM and OKE deployments.
 
 #### OCI Object Storage Source Lock
 

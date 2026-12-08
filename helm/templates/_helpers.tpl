@@ -1375,3 +1375,27 @@ endpoint while the app sends HTTP.
 {{- if ne $suffix "" -}}{{- printf "%s%s" $base $suffix -}}{{- end -}}
 {{- end -}}
 {{- end -}}
+{{- define "ai-optimizer.server.agentMemory.runtimeEnv" -}}
+{{- $oci := .Values.server.agentMemory.oci | default dict -}}
+{{- if $oci -}}
+{{- $auth := .Values.global.authentication.oidc | default dict -}}
+{{- if or (ne ($auth.issuer | default "") "https://identity.oraclecloud.com/") (empty $auth.discoveryUrl) (ne (include "ai-optimizer.server.database.isADBS" . | trim) "true") -}}
+{{- fail "server.agentMemory.oci requires OCI IAM OIDC discovery and Autonomous Database" -}}
+{{- end -}}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9_.:-]{0,127}$" ($oci.group | default "")) -}}
+{{- fail "server.agentMemory.oci.group must be a supported OCI IAM group name" -}}
+{{- end -}}
+{{- $secret := required "server.agentMemory.oci.runtimeSecret is required" $oci.runtimeSecret -}}
+- name: AIO_MEMORY_OCI_GROUP
+  value: {{ $oci.group | quote }}
+- name: AIO_MEMORY_OCI_DATABASE_SCOPE
+  value: {{ required "server.agentMemory.oci.databaseScope is required" $oci.databaseScope | quote }}
+{{ range $var, $key := dict "AIO_MEMORY_OCI_CLIENT_ID" "clientId" "AIO_MEMORY_OCI_CLIENT_SECRET" "clientSecret" "AIO_MEMORY_RUNTIME_USERNAME" "username" "AIO_MEMORY_RUNTIME_PASSWORD" "password" -}}
+- name: {{ $var }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key }}
+{{ end -}}
+{{- end -}}
+{{- end -}}

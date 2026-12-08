@@ -8,6 +8,8 @@ import sys
 
 import oracledb
 
+from server.app.agent_memory.provisioning import configure_memory_database
+from server.app.agent_memory.security import MemorySecurityConfig
 from server.app.auth.oidc import discover_oidc_jwks_uri
 from server.app.auth.provisioning import (
     LOGIN_DATA_ROLE,
@@ -143,10 +145,26 @@ async def _lock_retired_local_members(conn: oracledb.AsyncConnection) -> None:
         LOGGER.info("Locked %d retired local member account(s)", len(members))
 
 
-async def setup_authentication(wait_seconds: float = 0) -> None:
+async def setup_authentication(wait_seconds: float = 0, *, memory_database_only: bool = False) -> None:
     """Bind the deployment identity and install available member administration."""
     validate_auth_authority_configuration(settings)
+    memory_security = MemorySecurityConfig.from_settings(settings)
     core_config = require_core_database_config()
+    if memory_security is not None and (
+        not core_config.username
+        or memory_security.runtime_username.upper() in {core_config.username.upper(), "ADMIN", "SYS", "SYSTEM"}
+    ):
+        raise RuntimeError("Agent Memory requires a dedicated runtime account")
+    if memory_database_only:
+        if memory_security is None:
+            raise RuntimeError("Agent Memory database setup requires OCI IAM configuration")
+        privileged_conn = await _privileged_setup_connection(core_config)
+        try:
+            await configure_memory_database(privileged_conn, memory_security)
+        finally:
+            if privileged_conn is not None:
+                await privileged_conn.close()
+        return
     await _init_core_database_with_retry(core_config, wait_seconds)
     pool = core_config.pool
     if pool is None:
@@ -155,6 +173,11 @@ async def setup_authentication(wait_seconds: float = 0) -> None:
     try:
         if settings.auth_mode == "oidc":
             await discover_oidc_jwks_uri()
+        if memory_security is not None and any(
+            os.getenv(name)
+            for name in ("AIO_MEMORY_OCI_DB_APP_ID", "AIO_MEMORY_OCI_DB_CLIENT_ID", "AIO_MEMORY_OCI_DB_CLIENT_SECRET")
+        ):
+            await configure_memory_database(privileged_conn, memory_security)
         async with pool.acquire() as conn:
             conn.autocommit = True
             await _lock_retired_local_members(conn)
@@ -178,15 +201,21 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description="Initialize the authentication authority")
     parser.add_argument("--wait-seconds", type=float, default=0, help="Maximum time to wait for CORE initialization")
+    parser.add_argument(
+        "--memory-database-only", action="store_true", help="Provision OCI IAM trust and the runtime user"
+    )
     args = parser.parse_args()
     if args.wait_seconds < 0:
         parser.error("--wait-seconds must be non-negative")
     try:
-        asyncio.run(setup_authentication(args.wait_seconds))
+        asyncio.run(setup_authentication(args.wait_seconds, memory_database_only=args.memory_database_only))
     except Exception as exc:
         LOGGER.error("Authentication setup failed: %s", exc)
         return 1
-    LOGGER.info("Authentication authority initialized for mode=%s", settings.auth_mode)
+    if args.memory_database_only:
+        LOGGER.info("Agent Memory database initialized")
+    else:
+        LOGGER.info("Authentication authority initialized for mode=%s", settings.auth_mode)
     return 0
 
 
