@@ -84,7 +84,6 @@ class Settings(SettingsBase, BaseSettings):
     oidc_admin_subject: Optional[str] = Field(default=None, exclude=True)
     oidc_public_server_url: Optional[str] = Field(default=None, exclude=True)
     oidc_group_diagnostic: Optional[str] = Field(default=None, exclude=True)
-    memory_oci_group: Optional[str] = Field(default=None, exclude=True)
     memory_oci_client_id: Optional[str] = Field(default=None, exclude=True)
     memory_oci_client_secret: Optional[SecretStr] = Field(default=None, exclude=True)
     memory_oci_database_scope: Optional[str] = Field(default=None, exclude=True)

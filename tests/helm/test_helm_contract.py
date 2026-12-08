@@ -381,7 +381,6 @@ def test_oci_memory_credentials_are_scoped_to_server_and_setup():
         "client.oidc.clientId=optimizer-client",
         "client.oidc.clientSecretName=oidc-secret",
         "client.oidc.redirectUri=https://optimizer.example.test/oauth2callback",
-        "server.agentMemory.oci.group=AIO_test_Users",
         "server.agentMemory.oci.databaseScope=optimizer-db.connect",
         "server.agentMemory.oci.runtimeSecret=memory-runtime",
         "server.agentMemory.oci.databaseSecret=memory-setup",
@@ -398,6 +397,7 @@ def test_oci_memory_credentials_are_scoped_to_server_and_setup():
     assert server["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
     assert job["AIO_MEMORY_OCI_DB_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-setup"
     assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in server
+    assert "AIO_MEMORY_OCI_GROUP" not in server
     assert all(not name.startswith("AIO_MEMORY_") for name in client)
     assert client["WEBSOCKETS_MAX_LINE_LENGTH"]["value"] == "16384"
 

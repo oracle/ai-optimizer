@@ -6,7 +6,6 @@ locals {
   memory_db_audience = "${local.oidc_audience}agent-memory/"
   memory_db_scope    = "${local.memory_db_audience}connect"
   memory_oci = local.uses_oci_memory ? {
-    group            = oci_identity_domains_group.optimizer_users[0].display_name
     scope            = local.memory_db_scope
     client_id        = oci_identity_domains_app.memory_server[0].name
     client_secret    = oci_identity_domains_app.memory_server[0].client_secret

@@ -41,11 +41,11 @@ A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_D
 :::
 
 For Agent Memory protected by OCI IAM on Autonomous Database, configure the Server with
-`AIO_MEMORY_OCI_GROUP`, `AIO_MEMORY_OCI_DATABASE_SCOPE`, `AIO_MEMORY_OCI_CLIENT_ID`,
+`AIO_MEMORY_OCI_DATABASE_SCOPE`, `AIO_MEMORY_OCI_CLIENT_ID`,
 `AIO_MEMORY_OCI_CLIENT_SECRET`, `AIO_MEMORY_RUNTIME_USERNAME` and `AIO_MEMORY_RUNTIME_PASSWORD`.
 Use the Server confidential client and the dedicated runtime database account. The
 Server derives the token endpoint from the OCI IAM discovery URL. See the
-[access control guide](/guides/access-control#agent-memory-with-oci-iam-and-autonomous-database) for the group claim and Helm configuration.
+[access control guide](/guides/access-control#agent-memory-with-oci-iam-and-autonomous-database) for the database authorization model and Helm configuration.
 
 ### Common Starting Configurations
 

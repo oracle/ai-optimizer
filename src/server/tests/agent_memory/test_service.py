@@ -17,6 +17,7 @@ from server.app.agent_memory.lifecycle import (
 )
 from server.app.agent_memory.repository import ActiveMemoryThread
 from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, default_memory_store
+from server.app.agent_memory.security import memory_end_user_name
 from server.app.agent_memory.service import (
     AGENT_ID,
     AgentMemoryForbiddenError,
@@ -127,14 +128,16 @@ async def test_own_row_policy_fails_closed_without_database_context():
 
 
 @pytest.mark.unit
-async def test_protected_scope_uses_oidc_subject_only_for_sdk_rows(monkeypatch):
+async def test_protected_scope_uses_passwordless_database_user_for_sdk_rows(monkeypatch):
     context = _auth_context()
+    username = memory_end_user_name(context.principal.user_id)
     conn = MagicMock()
-    thread = SimpleNamespace(user_id=context.principal.subject, agent_id=AGENT_ID)
+    thread = SimpleNamespace(user_id=username, agent_id=AGENT_ID)
     client = MagicMock()
     client.get_thread_async = AsyncMock(side_effect=KeyError)
     client.create_thread_async = AsyncMock(return_value=thread)
     lifecycle = _lifecycle(conn, client)
+    lifecycle.ensure_end_user = AsyncMock()
     token_context = object()
     in_operation = False
 
@@ -164,11 +167,10 @@ async def test_protected_scope_uses_oidc_subject_only_for_sdk_rows(monkeypatch):
         scope = await service.resolve_scope(context)
 
     resolve.assert_awaited_once_with(conn, context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
-    client.create_thread_async.assert_awaited_once_with(
-        thread_id=active.thread_id, user_id=context.principal.subject, agent_id=AGENT_ID
-    )
+    lifecycle.ensure_end_user.assert_awaited_once_with(context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
+    client.create_thread_async.assert_awaited_once_with(thread_id=active.thread_id, user_id=username, agent_id=AGENT_ID)
     lifecycle.get_client.assert_not_called()
-    assert scope.memory_user_id == context.principal.subject
+    assert scope.memory_user_id == username
     assert not in_operation
 
 

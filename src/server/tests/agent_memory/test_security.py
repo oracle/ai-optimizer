@@ -11,14 +11,13 @@ import pytest
 from pydantic import SecretStr
 
 from server.app.agent_memory import security
-from server.app.agent_memory.security import MemorySecurityConfig, MemorySecurityContextResolver
+from server.app.agent_memory.security import MemorySecurityConfig, MemorySecurityContextResolver, memory_end_user_name
 from server.app.auth.models import AuthContext, Principal, RequestCredential
 from server.app.core.settings import Settings
 
 
 def _config() -> MemorySecurityConfig:
     return MemorySecurityConfig(
-        group="AIO_Test_Users",
         token_endpoint="https://domain.example.test/oauth2/v1/token",
         client_id="server-client",
         client_secret=SecretStr("server-secret"),
@@ -50,7 +49,7 @@ def test_local_configuration_needs_no_memory_settings():
 
 
 def test_partial_protected_configuration_fails():
-    settings = Settings.model_construct(memory_oci_group="AIO_Test_Users")
+    settings = Settings.model_construct(memory_oci_client_id="server-client")
     with pytest.raises(ValueError, match="complete OCI IAM"):
         MemorySecurityConfig.from_settings(settings)
 
@@ -75,13 +74,14 @@ async def test_database_token_is_reused_and_refreshed_per_request(monkeypatch):
 
     assert await resolver(_context(auth_source="database_end_user")) is None
     assert post.await_count == 0
-    assert await asyncio.gather(resolver(_context(token="first")), resolver(_context(token="second"))) == [
-        ("database-token-1", "first"),
-        ("database-token-1", "second"),
+    first, second = _context(token="first"), _context(token="second")
+    assert await asyncio.gather(resolver(first), resolver(second)) == [
+        ("database-token-1", (memory_end_user_name(first.principal.user_id), None)),
+        ("database-token-1", (memory_end_user_name(second.principal.user_id), None)),
     ]
     assert post.await_count == 1
     clock[0] = 241
-    assert await resolver(_context(token="third")) == ("database-token-2", "third")
+    assert await resolver(first) == ("database-token-2", (memory_end_user_name(first.principal.user_id), None))
     assert post.await_count == 2
     assert post.await_args is not None
     assert post.await_args.kwargs["data"] == {"grant_type": "client_credentials", "scope": "db-scope"}

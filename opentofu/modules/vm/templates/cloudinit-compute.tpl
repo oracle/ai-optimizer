@@ -132,7 +132,6 @@ write_files:
       AIO_OIDC_PUBLIC_SERVER_URL=${oidc_public_server_url}
       %{~ endif }
       %{~ if length(memory_oci) > 0 }
-      AIO_MEMORY_OCI_GROUP=${jsonencode(memory_oci.group)}
       AIO_MEMORY_OCI_DATABASE_SCOPE=${jsonencode(memory_oci.scope)}
       AIO_MEMORY_OCI_CLIENT_ID=${jsonencode(memory_oci.client_id)}
       AIO_MEMORY_OCI_CLIENT_SECRET=${jsonencode(memory_oci.client_secret)}

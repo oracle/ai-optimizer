@@ -131,6 +131,29 @@ async def test_store_preparation_can_create_but_cannot_upgrade_the_schema():
 
 
 @pytest.mark.unit
+async def test_end_user_grant_retries_failures_and_caches_success_per_store():
+    pool = MagicMock()
+    lifecycle = AgentMemoryLifecycle(MagicMock(), pool, owner="APP_OWNER", security=MagicMock())
+    lifecycle._accepting = True
+    user_id = uuid4()
+
+    with patch(
+        "server.app.agent_memory.lifecycle._grant_end_user", side_effect=[RuntimeError("unavailable"), None, None]
+    ) as grant:
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await lifecycle.ensure_end_user(user_id, DEFAULT_MEMORY_STORE_ID)
+        await lifecycle.ensure_end_user(user_id, DEFAULT_MEMORY_STORE_ID)
+        await lifecycle.ensure_end_user(user_id, DEFAULT_MEMORY_STORE_ID)
+        await lifecycle.ensure_end_user(user_id, "SECOND_STORE")
+
+    assert [call.args for call in grant.call_args_list] == [
+        (pool, "APP_OWNER", DEFAULT_MEMORY_STORE_ID, user_id),
+        (pool, "APP_OWNER", DEFAULT_MEMORY_STORE_ID, user_id),
+        (pool, "APP_OWNER", "SECOND_STORE", user_id),
+    ]
+
+
+@pytest.mark.unit
 async def test_initialize_and_close_own_dedicated_sync_pool():
     core = DatabaseConfig(alias="CORE")
     core.pool = MagicMock()

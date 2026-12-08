@@ -2,14 +2,16 @@
 
 import asyncio
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import oracledb
 from oracleagentmemory.core.dbschemapolicy import SchemaPolicy
 from oracleagentmemory.core.dbsearch import SearchStrategy
 from oracleagentmemory.core.deepsec.admin import (
-    OciGroupPrincipal,
+    LocalEndUserPrincipal,
     add_deep_data_security_policies,
     grant_agent_memory_policies,
 )
@@ -33,13 +35,14 @@ from .capabilities import inspect_vector_capability
 from .models import MemoryStoreModelUnavailableError, resolve_store_embedding_model
 from .repository import RetentionReadiness, inspect_retention_readiness, list_memory_stores, register_memory_store
 from .schemas import MemoryStoreConfig, default_memory_store
-from .security import MemorySecurityConfig
+from .security import MemorySecurityConfig, memory_end_user_name
 
 LOGGER = logging.getLogger(__name__)
 _OCI_CUSTOM_ENDPOINT_PREFIX = "ocid1.generativeaiendpoint"
 _SHUTDOWN_TIMEOUT_SECONDS = 30.0
 _RETENTION = MemoryRetentionConfig(default_ttl_days=None, max_ttl_days=None)
 _EXTRACTION = MemoryExtractionConfig(extract_memories=False)
+_END_USER_GRANT_CACHE_SIZE = 256
 
 
 @dataclass(frozen=True)
@@ -105,11 +108,21 @@ def _construct_client(
     )
 
 
-def _protect_store(pool: oracledb.ConnectionPool, owner: str, store_id: str, group: str) -> None:
-    policies = [UserOwnRowsDeepDataSecurityPolicy()]
+def _protect_store(pool: oracledb.ConnectionPool, owner: str, store_id: str) -> None:
     with pool.acquire() as conn:
-        add_deep_data_security_policies(conn, owner, store_id, policies)
-        grant_agent_memory_policies(conn, store_id, owner, [OciGroupPrincipal(group)], policies)
+        add_deep_data_security_policies(conn, owner, store_id, [UserOwnRowsDeepDataSecurityPolicy()])
+
+
+def _grant_end_user(pool: oracledb.ConnectionPool, owner: str, store_id: str, user_id: UUID) -> None:
+    name = memory_end_user_name(user_id)
+    with pool.acquire() as conn, conn.cursor() as cursor:
+        cursor.execute(f"CREATE END USER IF NOT EXISTS {oracledb.enquote_name(name)}")
+        cursor.execute("SELECT authentication_type FROM sys.dba_end_users WHERE username = :name", name=name)
+        if cursor.fetchone() != ("NONE",):
+            raise RuntimeError("Agent Memory requires a passwordless database end user")
+        grant_agent_memory_policies(
+            conn, store_id, owner, [LocalEndUserPrincipal(name)], [UserOwnRowsDeepDataSecurityPolicy()]
+        )
 
 
 class AgentMemoryLifecycle:
@@ -132,6 +145,7 @@ class AgentMemoryLifecycle:
         self._clients: dict[str, OracleAgentMemory] = {}
         self._protected_embedders: dict[str, Embedder | None] = {}
         self._states: dict[str, MemoryStoreRuntimeState] = {}
+        self._end_user_grants: OrderedDict[tuple[UUID, str], None] = OrderedDict()
         self._accepting = False
         self._lock = asyncio.Lock()
         self.retention_readiness = RetentionReadiness(True, False)
@@ -174,6 +188,20 @@ class AgentMemoryLifecycle:
                 self._clients[memory_store_id] = client
             return client
 
+    async def ensure_end_user(self, user_id: UUID, memory_store_id: str) -> None:
+        """Provision the mapped end user and the selected store's own-row grant."""
+        if self.security is None or not self._owner or not self._accepting:
+            raise RuntimeError("Agent Memory end-user provisioning is unavailable")
+        key = (user_id, memory_store_id)
+        async with self._lock:
+            if key in self._end_user_grants:
+                self._end_user_grants.move_to_end(key)
+                return
+            await asyncio.to_thread(_grant_end_user, self._memory_pool, self._owner, memory_store_id, user_id)
+            self._end_user_grants[key] = None
+            if len(self._end_user_grants) > _END_USER_GRANT_CACHE_SIZE:
+                self._end_user_grants.popitem(last=False)
+
     async def _prepare_store(
         self,
         store: MemoryStoreConfig,
@@ -204,9 +232,7 @@ class AgentMemoryLifecycle:
         if self.security is not None:
             if not self._owner:
                 raise RuntimeError("Agent Memory requires a schema owner")
-            await asyncio.to_thread(
-                _protect_store, self._memory_pool, self._owner, store.memory_store_id, self.security.group
-            )
+            await asyncio.to_thread(_protect_store, self._memory_pool, self._owner, store.memory_store_id)
             self._protected_embedders[store.memory_store_id] = embedder
             return None
         return await asyncio.to_thread(

@@ -3,6 +3,9 @@ from oracleagentmemory.core.deepsec.policies import UserOwnRowsDeepDataSecurityP
 class OciGroupPrincipal:
     def __init__(self, group_name: str) -> None: ...
 
+class LocalEndUserPrincipal:
+    def __init__(self, username: str) -> None: ...
+
 def add_deep_data_security_policies(
     connection: object,
     owner_schema: str,
@@ -13,6 +16,6 @@ def grant_agent_memory_policies(
     connection: object,
     memory_store_id: str,
     owner_schema: str,
-    principals: list[OciGroupPrincipal],
+    principals: list[OciGroupPrincipal | LocalEndUserPrincipal],
     policies: list[UserOwnRowsDeepDataSecurityPolicy],
 ) -> None: ...

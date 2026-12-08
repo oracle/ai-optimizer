@@ -161,7 +161,7 @@ To use this infrastructure in another project:
 
 With the default `oci_oidc` selection, the apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user becomes AI Optimizer Admin and is the initial member of the stack's `AIO_<label>_Users` group. The group has access to the application. Manage additional members in OCI IAM.
 
-With a new Autonomous Database, the stack also provisions the database OAuth resource, Server confidential client, and runtime account for Agent Memory. Configure the identity domain to add the `group` claim to access tokens requesting this Optimizer application's `invoke` scope. The claim value is `$user.groups.*.display`. Reuse a compatible rule on shared domains. [Configure OCI IAM custom claims](https://docs.oracle.com/en-us/iaas/Content/Identity/api-getstarted/custom-claims-token.htm).
+With a new Autonomous Database, the stack provisions the database OAuth resource, Server confidential client, and runtime account for Agent Memory. On first use, the Server provisions a passwordless Oracle end user for the signed-in OCI IAM user. Oracle applies the store's own-row policy to that database identity. The database owns these end users and data grants and removes them when the stack destroys the database.
 
 ## Testing
 

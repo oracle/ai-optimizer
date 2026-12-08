@@ -2,10 +2,10 @@
 
 import asyncio
 import math
-import re
 from dataclasses import dataclass, field
 from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
 
 import httpx
 import oracledb
@@ -15,14 +15,17 @@ from server.app.auth.models import AuthContext
 from server.app.core.settings import Settings
 
 OCI_IAM_ISSUER = "https://identity.oraclecloud.com/"
-_GROUP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}", re.ASCII)
+
+
+def memory_end_user_name(user_id: UUID) -> str:
+    """Map the verified application user to a passwordless Oracle end-user name."""
+    return f"AIO_MEM_{user_id.hex.upper()}"
 
 
 @dataclass(frozen=True)
 class MemorySecurityConfig:
     """The Server confidential client and password-authenticated runtime account."""
 
-    group: str
     token_endpoint: str
     client_id: str
     client_secret: SecretStr = field(repr=False)
@@ -32,22 +35,19 @@ class MemorySecurityConfig:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "MemorySecurityConfig | None":
-        group = settings.memory_oci_group
         client_id = settings.memory_oci_client_id
         client_secret = settings.memory_oci_client_secret
         scope = settings.memory_oci_database_scope
         runtime_username = settings.memory_runtime_username
         runtime_password = settings.memory_runtime_password
-        if not any((group, client_id, client_secret, scope, runtime_username, runtime_password)):
+        if not any((client_id, client_secret, scope, runtime_username, runtime_password)):
             return None
         if not (
-            group
-            and client_id
+            client_id
             and client_secret
             and scope
             and runtime_username
             and runtime_password
-            and _GROUP_NAME.fullmatch(group)
             and settings.oidc_issuer == OCI_IAM_ISSUER
             and settings.oidc_discovery_url
         ):
@@ -64,11 +64,11 @@ class MemorySecurityConfig:
         ):
             raise ValueError("Protected Agent Memory requires an HTTPS identity domain discovery URL")
         token_endpoint = urlunsplit(("https", discovery.netloc, "/oauth2/v1/token", "", ""))
-        return cls(group, token_endpoint, client_id, client_secret, scope, runtime_username, runtime_password)
+        return cls(token_endpoint, client_id, client_secret, scope, runtime_username, runtime_password)
 
 
 class MemorySecurityContextResolver:
-    """Refresh one database token per process and bind each request's user token."""
+    """Refresh the Server's database token and bind the verified user's database identity."""
 
     def __init__(self, config: MemorySecurityConfig) -> None:
         self._config = config
@@ -106,5 +106,5 @@ class MemorySecurityContextResolver:
         if context.principal.auth_source != "oidc" or not context.principal.subject or not context.credential.value:
             return None
         return oracledb.create_end_user_security_context(
-            await self._database_token(), end_user_identity=context.credential.value
+            await self._database_token(), end_user_identity=(memory_end_user_name(context.principal.user_id), None)
         )

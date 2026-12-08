@@ -68,7 +68,6 @@ def _render(
     forwarded as ocir_url."""
     is_obs_hcl = "true" if is_obs else "false"
     oidc_enabled_hcl = "true" if oidc_enabled else "false"
-    memory_group = "AIO_test_Users" if memory_oci else ""
     memory_scope = "https://optimizer.example.test/agent-memory/connect" if memory_oci else ""
     main_tf = tmp_path / "main.tf"
     main_tf.write_text(
@@ -99,7 +98,6 @@ def _render(
                 oidc_redirect_uri        = "https://optimizer.example.test/oauth2callback"
                 oidc_admin_subject       = "admin-subject"
                 oidc_public_server_url   = "https://optimizer.example.test"
-                memory_oci_group         = "{memory_group}"
                 memory_oci_scope         = "{memory_scope}"
                 ssl_hostname             = "{ssl_hostname}"
                 lb_certificate_ocid      = "ocid1.certificate.oc1..test"
@@ -452,7 +450,6 @@ def test_self_signed_render_uses_managed_certificate_without_hostname(tmp_path):
 def test_generated_oke_values_reference_separate_memory_secrets(tmp_path):
     rendered = _render(tmp_path, is_obs=False, byo_url="", memory_oci=True)
     assert yaml.safe_load(rendered)["server"]["agentMemory"]["oci"] == {
-        "group": "AIO_test_Users",
         "databaseScope": "https://optimizer.example.test/agent-memory/connect",
         "runtimeSecret": "ai-optimizer-memory-runtime-test",
         "databaseSecret": "ai-optimizer-memory-setup-test",

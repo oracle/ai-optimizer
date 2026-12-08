@@ -21,10 +21,9 @@ global:
 
 # -- API Server configuration
 server:
-%{ if memory_oci_group != "" ~}
+%{ if memory_oci_scope != "" ~}
   agentMemory:
     oci:
-      group: ${jsonencode(memory_oci_group)}
       databaseScope: ${jsonencode(memory_oci_scope)}
       runtimeSecret: ai-optimizer-memory-runtime-${label}
       databaseSecret: ai-optimizer-memory-setup-${label}

@@ -157,7 +157,6 @@ server:
 #      mode: Terminate
 #      certificateRefs:
 #        - kind: Secret
-#          group: ""
 #          name: default-cert
 
   # ingress: controls the Ingress resource to expose the service.
@@ -577,7 +576,6 @@ client:
   #      mode: Terminate
   #      certificateRefs:
   #        - kind: Secret
-  #          group: ""
   #          name: default-cert
 
   # ingress: controls the Ingress resource to expose the service.

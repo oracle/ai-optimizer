@@ -160,7 +160,7 @@ async def setup_authentication(wait_seconds: float = 0, *, memory_database_only:
             raise RuntimeError("Agent Memory database setup requires OCI IAM configuration")
         privileged_conn = await _privileged_setup_connection(core_config)
         try:
-            await configure_memory_database(privileged_conn, memory_security)
+            await configure_memory_database(privileged_conn, memory_security, core_config.username)
         finally:
             if privileged_conn is not None:
                 await privileged_conn.close()
@@ -177,7 +177,7 @@ async def setup_authentication(wait_seconds: float = 0, *, memory_database_only:
             os.getenv(name)
             for name in ("AIO_MEMORY_OCI_DB_APP_ID", "AIO_MEMORY_OCI_DB_CLIENT_ID", "AIO_MEMORY_OCI_DB_CLIENT_SECRET")
         ):
-            await configure_memory_database(privileged_conn, memory_security)
+            await configure_memory_database(privileged_conn, memory_security, core_config.username)
         async with pool.acquire() as conn:
             conn.autocommit = True
             await _lock_retired_local_members(conn)

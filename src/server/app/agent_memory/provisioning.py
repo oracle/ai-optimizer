@@ -25,10 +25,14 @@ async def _identity_settings(conn: oracledb.AsyncConnection) -> tuple[str, dict]
     )
 
 
-async def configure_memory_database(conn: oracledb.AsyncConnection | None, security: MemorySecurityConfig) -> None:
+async def configure_memory_database(
+    conn: oracledb.AsyncConnection | None, security: MemorySecurityConfig, schema_owner: str | None
+) -> None:
     """Reconcile an explicitly configured ADB without replacing another provider."""
     if conn is None:
         raise RuntimeError("Agent Memory database setup requires an ADMIN connection")
+    if not schema_owner:
+        raise RuntimeError("Agent Memory requires a schema owner")
     app_id = os.environ.pop("AIO_MEMORY_OCI_DB_APP_ID", "")
     client_id = os.environ.pop("AIO_MEMORY_OCI_DB_CLIENT_ID", "")
     client_secret = os.environ.pop("AIO_MEMORY_OCI_DB_CLIENT_SECRET", "")
@@ -96,6 +100,10 @@ async def configure_memory_database(conn: oracledb.AsyncConnection | None, secur
             privileges = await cursor.fetchone()
             if privileges is None or privileges[0]:
                 raise RuntimeError("Agent Memory requires a runtime account without extra database privileges")
+            if conn.username.upper() != schema_owner.upper():
+                owner = oracledb.enquote_name(schema_owner.upper())
+                await cursor.execute(f"GRANT CREATE END USER TO {owner}")
+                await cursor.execute(f"GRANT SELECT ON SYS.DBA_END_USERS TO {owner}")
     except oracledb.Error as exc:
         code = getattr(exc.args[0], "full_code", "database error") if exc.args else "database error"
         raise RuntimeError(f"Agent Memory database setup failed ({code})") from None

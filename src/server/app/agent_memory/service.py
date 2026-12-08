@@ -35,7 +35,7 @@ from .schemas import (
     MemorySearchResult,
     MemoryStoreConfig,
 )
-from .security import MemorySecurityContextResolver
+from .security import MemorySecurityContextResolver, memory_end_user_name
 
 AGENT_ID = "AI_OPTIMIZER"
 _TURN_ID_NAMESPACE = UUID("1694e15c-ab7c-44c7-936a-7b819bd3bb18")
@@ -248,6 +248,8 @@ class AgentMemoryService:
         if self._own_row_policy_enabled and end_user_context is None:
             raise AgentMemoryForbiddenError("A database end-user security context is required")
         try:
+            if self._own_row_policy_enabled:
+                await self._lifecycle.ensure_end_user(context.principal.user_id, memory_store_id)
             async with self._lifecycle.metadata_pool.acquire() as conn:
                 active = await get_or_create_active_thread(conn, context.principal.user_id, memory_store_id)
         except Exception as exc:
@@ -258,7 +260,7 @@ class AgentMemoryService:
             active_thread=active,
             seal=self._scope_seal,
             end_user_security_context=end_user_context,
-            memory_user_id=context.principal.subject if self._own_row_policy_enabled else None,
+            memory_user_id=memory_end_user_name(context.principal.user_id) if self._own_row_policy_enabled else None,
         )
         async with self._operation(scope):
             await self._thread(scope)
@@ -438,14 +440,12 @@ class AgentMemoryService:
             await client.delete_user_async(scope.memory_user_id, cascade=True)
 
         try:
+            store_ids = [state.config.memory_store_id for state in self._lifecycle.stores if state.available]
+            if self._own_row_policy_enabled:
+                for store_id in store_ids:
+                    await self._lifecycle.ensure_end_user(scope.user_id, store_id)
             async with self._operation(scope):
-                await asyncio.gather(
-                    *(
-                        delete_from_store(state.config.memory_store_id)
-                        for state in self._lifecycle.stores
-                        if state.available
-                    )
-                )
+                await asyncio.gather(*(delete_from_store(store_id) for store_id in store_ids))
             async with self._lifecycle.metadata_pool.acquire() as conn:
                 await delete_active_threads_for_user(conn, scope.user_id)
         except Exception as exc:
