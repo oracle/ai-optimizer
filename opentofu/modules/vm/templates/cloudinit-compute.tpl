@@ -10,10 +10,8 @@ users:
     homedir: /app
 
 package_update: false
-# Packages are installed via /tmp/install_packages.sh in runcmd (with DNS wait
-# and dnf retries). The cloud-config `packages:` module fires before the OCI
-# VCN resolver is reliably ready, causing intermittent metadata-download
-# failures against yum.<region>.oci.oraclecloud.com.
+# Install packages in runcmd so dnf can retry if the OCI resolver is still
+# coming up.
 
 write_files:
   - path: /etc/systemd/system/ai-optimizer.service
@@ -49,23 +47,10 @@ write_files:
     permissions: '0755'
     content: |
       #!/bin/bash
-      # Wait for DNS to be ready, then dnf install with retries.
-      # Works around an OCI cloud-init race where the VCN resolver isn't
-      # serving queries by the time dnf hits the regional yum mirror.
       set -u
-      PKGS="$@"
-      RESOLVE_HOST="yum.oracle.com"
-      REGION=$(curl -fsS -m 5 -H "Authorization: Bearer Oracle" \
-        http://169.254.169.254/opc/v2/instance/region 2>/dev/null || true)
-      if [ -n "$REGION" ]; then
-        RESOLVE_HOST="yum.$REGION.oci.oraclecloud.com"
-      fi
-      for i in $(seq 1 60); do
-        getent hosts "$RESOLVE_HOST" >/dev/null 2>&1 && break
-        sleep 2
-      done
+      echo "Installing packages: $*"
       for attempt in 1 2 3 4 5; do
-        dnf install -y $PKGS && exit 0
+        dnf install -y "$@" && exit 0
         echo "dnf install attempt $attempt failed; cleaning and retrying"
         dnf clean all || true
         sleep 10

@@ -350,14 +350,16 @@ def test_vm_installs_app_then_prepares_database_before_binding_authentication():
     assert parts.index("51-custom-database-init.sh") < parts.index("52-custom-compute-start.sh")
 
     install = VM_COMPUTE_TEMPLATE_PATH.read_text().split("\nruncmd:", 1)[1]
-    database = VM_DATABASE_TEMPLATE_PATH.read_text().split("\nruncmd:", 1)[1]
+    database_scripts, database = VM_DATABASE_TEMPLATE_PATH.read_text().split("\nruncmd:", 1)
     start = (vm_module / "templates" / "cloudinit-compute-start.tpl").read_text()
     assert "/tmp/app_setup.sh" in install
     assert "server.app.auth.setup" not in install
     assert "systemctl start" not in install
     wallet_and_schema = "su - oracleai -c '/tmp/db_setup.sh && /tmp/db_priv_sql.sh' || exit 1"
+    assert "oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid}" in database_scripts
+    assert "oci db autonomous-database get" not in database_scripts
     assert database.index(wallet_and_schema) < database.index("/run/aio-memory-db-setup.sh")
-    assert "--memory-database-only" in VM_DATABASE_TEMPLATE_PATH.read_text()
+    assert "--memory-database-only" in database_scripts
     assert start.index("-m server.app.auth.setup") < start.index("systemctl start ai-optimizer.service")
 
 
