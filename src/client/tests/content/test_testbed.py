@@ -731,15 +731,6 @@ class TestEvaluationReport:
         markdown_calls = [str(c) for c in mock_st.markdown.call_args_list]
         assert any("Unspecified" in c for c in markdown_calls)
 
-    def test_similarity_drops_extra_columns(self):
-        """Similarity search type renders without error."""
-        mock_st = MagicMock()
-        report = _deep_copy_report()
-        report["settings"]["vector_search"]["search_type"] = "Similarity"
-        with patch(f"{MODULE}.api_get"):
-            self._call(mock_st, report=report)
-        # No assertion beyond "no exception raised"
-
     def test_string_correctness_is_rendered_as_percentage(self):
         """Numeric strings are converted before percentage calculation."""
         mock_st = MagicMock()

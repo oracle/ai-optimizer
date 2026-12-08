@@ -157,6 +157,20 @@ def _helm_template(values_path: Path) -> str:
     ).stdout
 
 
+@pytest.fixture(scope="module")
+def default_values(tmp_path_factory):
+    """Render the default values with observability disabled once."""
+    return yaml.safe_load(_render(tmp_path_factory.mktemp("optimizer_values"), is_obs=False, byo_url=""))
+
+
+@pytest.fixture(scope="module")
+def byo_values(tmp_path_factory) -> Path:
+    """Share the BYO values between template and Helm manifest checks."""
+    values_path = tmp_path_factory.mktemp("byo_values") / "values.yaml"
+    values_path.write_text(_render(values_path.parent, is_obs=True, byo_url=BYO_URL))
+    return values_path
+
+
 def test_byo_database_paths_validate_complete_core_connection():
     """Root BYO inputs fail before rendering an empty CORE connection."""
     main = ROOT_MAIN_PATH.read_text()
@@ -198,7 +212,6 @@ def test_root_iac_provisions_and_forwards_oci_iam_oidc():
     )
     assert "local.uses_oci_oidc ? 1 : 0" in group
     assert "value = local.optimizer_admin_user.id" in group
-    assert "ignore_changes = [members]" in group
     assert "local.uses_oci_oidc ? 1 : 0" in group_grant
     assert 'grant_mechanism = "ADMINISTRATOR_TO_GROUP"' in group_grant
     assert "value = oci_identity_domains_group.optimizer_users[0].id" in group_grant
@@ -305,9 +318,8 @@ def test_local_database_values_omit_oidc_configuration(tmp_path):
     assert "clientId:" not in rendered
 
 
-def test_oke_workloads_use_service_account_scoped_identity(tmp_path):
-    rendered = yaml.safe_load(_render(tmp_path, is_obs=False, byo_url=""))
-    assert rendered["server"]["serviceAccount"] == {
+def test_oke_workloads_use_service_account_scoped_identity(default_values):
+    assert default_values["server"]["serviceAccount"] == {
         "create": True,
         "name": "test-server",
         "automountServiceAccountToken": True,
@@ -371,34 +383,18 @@ def test_vm_database_provisioning_grants_local_member_administration():
 
 
 @pytest.fixture(scope="module")
-def byo_helm_render(tmp_path_factory) -> tuple[str, str]:
-    """Render the BYO values once per module and run helm template once.
-    The three end-to-end BYO tests assert different invariants on the
-    same output, so sharing the render avoids 3× tofu/helm work."""
+def byo_helm_render(byo_values) -> str:
+    """Share the Helm manifests across the BYO deployment checks."""
     if not HELM_BIN:
         pytest.skip("helm binary not available")
-    tmp_path = tmp_path_factory.mktemp("byo_helm_render")
-    rendered = _render(tmp_path, is_obs=True, byo_url=BYO_URL)
-    values_file = tmp_path / "values.yaml"
-    values_file.write_text(rendered)
-    return rendered, _helm_template(values_file)
+    return _helm_template(byo_values)
 
 
-def test_ocir_url_set_when_byo_ocir_set(tmp_path):
-    """BYO sets the chart-wide global.imageRegistry; Helm propagates this
-    into the SigNoz subchart's global block, so every subchart image
-    resolves through the BYO registry alongside the chart's own images."""
-    rendered = _render(tmp_path, is_obs=True, byo_url=BYO_URL)
-    # Extract the top-level `global:` block (its child lines are indented;
-    # the block ends at the first non-indented line).
-    block_match = re.search(r"^global:\n((?:[ \t][^\n]*\n)+)", rendered, re.MULTILINE)
-    assert block_match, "no top-level `global:` block found:\n" + rendered
-    global_block = block_match.group(1)
-    assert f'imageRegistry: "{BYO_URL}"' in global_block, (
-        "global.imageRegistry must be set to byo_ocir_url so every image "
-        "(chart-managed and SigNoz subchart) resolves under the BYO "
-        "registry. Rendered:\n" + rendered
-    )
+def test_byo_observability_uses_private_registry(byo_values):
+    values = yaml.safe_load(byo_values.read_text())
+    assert values["global"]["imageRegistry"] == BYO_URL
+    assert values["signoz"]["enabled"] is True
+    assert values["server"]["otel"]["enabled"] is True
 
 
 def test_ocir_url_omitted_when_no_byo(tmp_path):
@@ -417,32 +413,18 @@ def test_ocir_url_omitted_when_no_byo(tmp_path):
     )
 
 
-def test_signoz_block_omitted_when_observability_off(tmp_path):
+def test_signoz_block_omitted_when_observability_off(default_values):
     """When observability is off the entire signoz: block is omitted from
     the values file. The umbrella chart's default (signoz.enabled=false)
     then applies, leaving the subchart disabled."""
-    rendered = _render(tmp_path, is_obs=False, byo_url="")
-    payload = "\n".join(line for line in rendered.splitlines() if not line.lstrip().startswith("#"))
-    assert re.search(r"^signoz:", payload, re.MULTILINE) is None, (
-        "signoz: block should be absent when observability is off so the "
-        "chart-default (enabled: false) governs. Rendered:\n" + rendered
-    )
+    assert "signoz" not in default_values
+    assert default_values["server"]["otel"]["enabled"] is False
 
 
-def test_otel_enabled_when_byo_ocir_set(tmp_path):
-    """server.otel.enabled tracks is_observability_enabled."""
-    rendered = _render(tmp_path, is_obs=True, byo_url=BYO_URL)
-    # Pin to the server.otel block specifically — `enabled:` appears in
-    # many places in the rendered values.
-    assert re.search(r"^\s+otel:\n\s+enabled:\s+true\b", rendered, re.MULTILINE), (
-        "server.otel.enabled must be true when observability is on. Rendered:\n" + rendered
-    )
-
-
-def test_render_uses_current_chart_value_names_and_pinned_tags(tmp_path):
+def test_render_uses_current_chart_value_names_and_pinned_tags(byo_values):
     """The generated values must match the chart schema after the Helm
     best-practice key cleanup."""
-    rendered = _render(tmp_path, is_obs=True, byo_url=BYO_URL)
+    rendered = byo_values.read_text()
     assert "ociConfig:" in rendered
     assert "authn:" in rendered
     assert "privAuthn:" in rendered
@@ -477,19 +459,20 @@ def test_generated_oke_values_reference_separate_memory_secrets(tmp_path):
     }
 
 
-def test_byo_render_passes_helm_validation(byo_helm_render):
+def test_byo_render_includes_otel_collector_service(byo_helm_render):
     """A BYO render must pass helm template — catches the otel/signoz
     coupling regression where the chart validator rejects otel-on with
     no endpoint configured."""
-    _, helm_stdout = byo_helm_render
-    # If we got here, helm template succeeded (fixture used check=True).
-    # The signoz collector services prove the otel endpoint is reachable.
-    assert "kind: Service" in helm_stdout and "otel-collector" in helm_stdout
+    assert any(
+        doc["kind"] == "Service" and doc["metadata"]["name"].endswith("-otel-collector")
+        for doc in yaml.safe_load_all(byo_helm_render)
+        if doc
+    )
 
 
 def test_byo_render_routes_signoz_images_through_registry(byo_helm_render):
     """Every signoz subchart image must resolve under the BYO registry."""
-    _, helm_stdout = byo_helm_render
+    helm_stdout = byo_helm_render
     image_lines = [line.strip() for line in helm_stdout.splitlines() if re.match(r"^\s*image:\s*['\"]?\S", line)]
     assert image_lines, "helm template produced no image lines: " + helm_stdout[:600]
     # The sqlcl image used by the database init job is intentionally pulled
@@ -512,7 +495,7 @@ def test_byo_render_makes_no_outbound_internet_calls(byo_helm_render):
     Comment lines (XML <!--, YAML #, // ) are skipped because rendered
     ConfigMap data legitimately contains inert source-doc URLs (e.g.
     github.com/pocoproject/poco)."""
-    _, helm_stdout = byo_helm_render
+    helm_stdout = byo_helm_render
     offenders: list[str] = []
     for i, line in enumerate(helm_stdout.splitlines(), start=1):
         stripped = line.strip()

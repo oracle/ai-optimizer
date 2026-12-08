@@ -14,31 +14,16 @@ class TestListSpecs:
 
     @pytest.mark.anyio
     async def test_returns_list_of_specs(self, app_client, auth_headers):
-        """Endpoint returns 200 with a list containing name, description, and spec."""
+        """Endpoint returns each expected, serializable spec with its metadata."""
         response = await app_client.get("/v1/agentspec/specs", headers=auth_headers)
         assert response.status_code == 200
         body = response.json()
         assert isinstance(body, list)
-        assert len(body) > 0
+        assert {entry["name"] for entry in body} == {"llm_only", "nl2sql_agent", "vecsearch_flow"}
         for entry in body:
             assert "name" in entry
             assert "description" in entry
             assert "spec" in entry
-
-    @pytest.mark.anyio
-    async def test_contains_expected_spec_names(self, app_client, auth_headers):
-        """Response contains llm_only, nl2sql_agent, and vecsearch_flow specs."""
-        response = await app_client.get("/v1/agentspec/specs", headers=auth_headers)
-        names = [s["name"] for s in response.json()]
-        assert "llm_only" in names
-        assert "nl2sql_agent" in names
-        assert "vecsearch_flow" in names
-
-    @pytest.mark.anyio
-    async def test_each_spec_serializes_without_error(self, app_client, auth_headers):
-        """Every spec must contain a valid serialized agentspec, not an error fallback."""
-        response = await app_client.get("/v1/agentspec/specs", headers=auth_headers)
-        for entry in response.json():
             assert "error" not in entry["spec"], f"spec {entry['name']!r} failed to serialize"
 
     @pytest.mark.anyio

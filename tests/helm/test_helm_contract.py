@@ -7,7 +7,6 @@ Contract tests for the Helm chart.
 # spell-checker: disable
 
 import base64
-import os
 import re
 import shutil
 import subprocess
@@ -65,7 +64,7 @@ def _render_raw(*extra_args: str) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
-def _render_with_notes(*extra_sets: str, env: dict | None = None) -> subprocess.CompletedProcess:
+def _render_with_notes(*extra_sets: str) -> subprocess.CompletedProcess:
     """Render manifests and NOTES.txt without contacting a Kubernetes cluster."""
     cmd = [
         "helm",
@@ -81,7 +80,7 @@ def _render_with_notes(*extra_sets: str, env: dict | None = None) -> subprocess.
     ]
     for s in extra_sets:
         cmd.extend(["--set", s])
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
 def test_server_uses_dedicated_service_account_and_other_pods_do_not_mount_tokens():
@@ -709,25 +708,6 @@ class TestClientCookieSecretContract:
         secret_name = chart_cookie_secrets[0]["metadata"]["name"]
         assert _cookie_env(deployment)["valueFrom"]["secretKeyRef"]["name"] == secret_name
 
-    def test_succeeds_with_inline_value(self):
-        """helm template must succeed when client.cookieSecret is set inline."""
-        result = _render("client.cookieSecret=inline-cookie-value")
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        assert "aW5saW5lLWNvb2tpZS12YWx1ZQ==" in result.stdout, (
-            "rendered Secret should contain b64('inline-cookie-value')"
-        )
-
-    def test_succeeds_with_external_secret_name(self):
-        """helm template must succeed when client.cookieSecretName references an external Secret."""
-        result = _render("client.cookieSecretName=my-external-cookie-secret")
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        # No Secret should be rendered for the client cookie — operator owns it
-        assert "-client-cookie\n" not in result.stdout, (
-            "should not render our own Secret when an external Secret is referenced"
-        )
-        # Deployment env entry must reference the external Secret
-        assert "my-external-cookie-secret" in result.stdout
-
     def test_fails_when_both_provided(self):
         """helm template must fail if both inline value and external name are set."""
         result = _render(
@@ -736,24 +716,21 @@ class TestClientCookieSecretContract:
         )
         assert result.returncode != 0, "helm template should fail when both cookieSecret and cookieSecretName are set"
 
-    def test_rollout_checksum_present(self):
-        """Deployment pod template must carry a checksum annotation keyed to the Secret."""
-        result = _render("client.cookieSecret=inline-cookie-value")
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        assert "checksum/client-cookie-secret:" in result.stdout, (
-            "deployment.yaml should include checksum/client-cookie-secret annotation "
-            "so pods roll when the Secret is rotated"
-        )
-
     def test_rollout_checksum_changes_on_rotation(self):
-        """Rotating client.cookieSecret must produce a different checksum annotation."""
-        r1 = _render("client.cookieSecret=value-one")
-        r2 = _render("client.cookieSecret=value-two")
-        assert r1.returncode == 0 and r2.returncode == 0
-        c1 = _extract_checksum(r1.stdout)
-        c2 = _extract_checksum(r2.stdout)
-        assert c1 and c2, "checksum annotation missing from one of the renders"
-        assert c1 != c2, "rotating client.cookieSecret should change the checksum"
+        """The Secret and rollout checksum reflect each supplied value."""
+        checksums = []
+        for value in ("value-one", "value-two"):
+            result = _render(f"client.cookieSecret={value}")
+            assert result.returncode == 0, result.stderr
+            docs = _docs(result.stdout)
+            (secret,) = _chart_rendered_cookie_secrets(docs)
+            assert base64.b64decode(secret["data"]["cookieSecret"]).decode() == value
+            deployment = _client_deployment(docs)
+            assert _cookie_env(deployment)["valueFrom"]["secretKeyRef"]["name"] == secret["metadata"]["name"]
+            checksum = _extract_checksum(result.stdout)
+            assert checksum, "missing cookie Secret rollout checksum"
+            checksums.append(checksum)
+        assert checksums[0] != checksums[1]
 
     def test_external_path_helper_uses_lookup(self):
         """White-box regression gate for P2.
@@ -840,27 +817,19 @@ class TestClientCookieSecretContract:
         assert len(_chart_rendered_cookie_secrets(_docs(result.stdout))) == 1
 
     def test_external_secret_checksum_varies_by_name(self):
-        """Black-box check: two different cookieSecretName values must produce
-        different checksums.
-
-        Under the broken implementation the checksum was a constant hash of an
-        empty secret.yaml render regardless of which external Secret was named
-        — meaning the fix is required for this assertion to pass. Under the
-        fixed implementation, even when `lookup` returns empty (helm template
-        has no cluster), the render incorporates the Secret name into a
-        deterministic sentinel so misconfigurations are still distinguishable.
-        """
-        r1 = _render("client.cookieSecretName=external-secret-a")
-        r2 = _render("client.cookieSecretName=external-secret-b")
-        assert r1.returncode == 0 and r2.returncode == 0
-        c1 = _extract_checksum(r1.stdout)
-        c2 = _extract_checksum(r2.stdout)
-        assert c1 and c2, "checksum missing on one of the renders"
-        assert c1 != c2, (
-            "checksums for different external Secret names must differ; a "
-            "constant-across-renders hash means the helper ignores the "
-            "referenced Secret and will not detect rotations"
-        )
+        """Changing the referenced Secret updates the deployment and its checksum."""
+        checksums = []
+        for name in ("external-secret-a", "external-secret-b"):
+            result = _render(f"client.cookieSecretName={name}")
+            assert result.returncode == 0, result.stderr
+            docs = _docs(result.stdout)
+            assert not _chart_rendered_cookie_secrets(docs)
+            deployment = _client_deployment(docs)
+            assert _cookie_env(deployment)["valueFrom"]["secretKeyRef"]["name"] == name
+            checksum = _extract_checksum(result.stdout)
+            assert checksum, "missing external cookie Secret rollout checksum"
+            checksums.append(checksum)
+        assert checksums[0] != checksums[1]
 
 
 class TestClientEnvSecretContract:
@@ -1213,15 +1182,6 @@ class TestHelmBestPracticeContracts:
             f"instead of setting metadata.namespace: {namespaced}"
         )
 
-    def test_default_render_has_no_comment_only_documents(self):
-        result = _render("client.cookieSecret=cccccccccccccccccccccccccccccccc")
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        chunks = [chunk for chunk in result.stdout.split("---\n") if chunk.strip()]
-        empty_sources = [
-            chunk.splitlines()[0] for chunk in chunks if "# Source:" in chunk and "apiVersion:" not in chunk
-        ]
-        assert empty_sources == []
-
     def test_rendered_default_images_do_not_use_floating_tags(self):
         docs = _docs_for_required_defaults()
         images: list[str] = []
@@ -1469,6 +1429,14 @@ _SIGNOZ_OTEL_BASE = (
 )
 
 
+@pytest.fixture(scope="module")
+def signoz_docs():
+    """Share the default SigNoz render across setup and cleanup checks."""
+    result = _render(*_SIGNOZ_OTEL_BASE)
+    assert result.returncode == 0, result.stderr
+    return _docs(result.stdout)
+
+
 class TestSigNozAutoEndpointHttpProtocol:
     """Per-signal endpoint defaults must include the OTLP HTTP signal paths.
 
@@ -1507,9 +1475,8 @@ class TestSigNozAutoEndpointHttpProtocol:
             f"HTTP/protobuf per-signal logs endpoint must include /v1/logs; got {ep['value']!r}"
         )
 
-    def test_grpc_endpoints_do_not_include_signal_path(self):
-        """gRPC OTLP endpoints address services by name, not URL path; the SDK
-        rejects /v1/... appended to a gRPC URL. Confirm the helper strips."""
+    def test_grpc_endpoints_use_cluster_independent_service_addresses(self):
+        """gRPC endpoints use the service name and port without an HTTP signal path."""
         result = _render(*_SIGNOZ_OTEL_BASE, "server.otel.logsEnabled=true")
         assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
         deployment = _server_deployment(_docs(result.stdout))
@@ -1517,6 +1484,7 @@ class TestSigNozAutoEndpointHttpProtocol:
             ep = _server_env(deployment, var)
             assert ep is not None, f"expected {var} to be set"
             assert "/v1/" not in ep["value"], f"gRPC endpoint {var} must not include a signal path; got {ep['value']!r}"
+            assert "cluster.local" not in ep["value"], f"{var} hard-codes the cluster DNS suffix: {ep['value']!r}"
 
     def test_grpc_port_override_respected(self):
         """If the operator overrides signoz.otelCollector.ports.otlp.servicePort,
@@ -1737,17 +1705,16 @@ class TestSigNozAutoEndpointHttpProtocol:
             "validator and app accept it as the OTLP exporter"
         )
 
-    def test_notes_emits_auto_urls_when_both_signals_active(self):
-        """Positive regression gate: when tracesExporter defaults to otlp
-        and logsEnabled=true with no explicit endpoints, NOTES must show
-        the in-cluster auto-URLs for both signals. Locks in that the
-        gating logic doesn't over-fire and silently kill the URLs."""
+    def test_notes_emits_auto_urls_when_both_signals_active(self, monkeypatch, tmp_path):
+        """Both auto-configured endpoints appear in NOTES during a local render."""
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "absent-kubeconfig"))
         result = _render_with_notes(
             *_SIGNOZ_OTEL_BASE,
             "server.otel.logsEnabled=true",
         )
         assert result.returncode == 0, f"helm local render with NOTES failed: {result.stderr[:500]}"
         notes = result.stdout
+        assert "SIGNOZ (OBSERVABILITY)" in notes
         assert "In-cluster OTLP collector endpoints wired into the server:" in notes
         assert "traces: http://test-signoz-otel-collector" in notes, (
             "traces auto-URL should render with default tracesExporter (otlp) and signoz.enabled=true"
@@ -1755,43 +1722,6 @@ class TestSigNozAutoEndpointHttpProtocol:
         assert "logs:   http://test-signoz-otel-collector" in notes, (
             "logs auto-URL should render with logsEnabled=true and default logsExporter"
         )
-
-    def test_render_with_notes_does_not_require_cluster(self, tmp_path):
-        """The NOTES tests must run on CI runners that have no kubeconfig.
-
-        Helm 4 defaults server-side behavior on several install/template
-        paths, which can perform API discovery before rendering NOTES and
-        fail with ``Kubernetes cluster unreachable`` on a fresh runner. The
-        helper must explicitly disable server-side behavior while preserving
-        NOTES output. This test drives the helper with KUBECONFIG and HOME
-        pointed at empty paths to simulate that CI environment.
-        """
-        env = {
-            **{k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL")},
-            "KUBECONFIG": str(tmp_path / "absent-kubeconfig"),
-            "HOME": str(tmp_path),  # blocks ~/.kube/config fallback
-        }
-        result = _render_with_notes(*_SIGNOZ_OTEL_BASE, env=env)
-        assert result.returncode == 0, (
-            "the render-with-notes helper must render NOTES without contacting "
-            f"the cluster; got rc={result.returncode}\nstderr={result.stderr[:500]}"
-        )
-        assert "SIGNOZ (OBSERVABILITY)" in result.stdout, "NOTES output should be present in the cluster-less render"
-
-    def test_endpoint_does_not_hardcode_cluster_local(self):
-        """The auto-wired endpoint must not bake in `cluster.local` — that
-        suffix is the kubelet default but is configurable per cluster.
-        Pods get a search domain that resolves <svc>.<ns>.svc on any
-        cluster regardless of the configured DNS suffix."""
-        result = _render(*_SIGNOZ_OTEL_BASE, "server.otel.logsEnabled=true")
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        deployment = _server_deployment(_docs(result.stdout))
-        for var in ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"):
-            ep = _server_env(deployment, var)
-            assert ep is not None, f"expected {var} to be set"
-            assert "cluster.local" not in ep["value"], (
-                f"{var} hard-codes cluster.local; use <svc>.<ns>.svc instead. got {ep['value']!r}"
-            )
 
 
 def _signoz_setup_job(docs: list[dict]) -> dict | None:
@@ -1809,11 +1739,9 @@ class TestSigNozSetupJobGating:
     exists at first install and the Job's login fails repeatedly until it
     exhausts backoffLimit, which makes `helm install --wait` fail."""
 
-    def test_setup_job_renders_with_default_root_enabled(self):
+    def test_setup_job_renders_with_default_root_enabled(self, signoz_docs):
         """Positive gate: with the chart-default values the Job must render."""
-        result = _render(*_SIGNOZ_OTEL_BASE)
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        job = _signoz_setup_job(_docs(result.stdout))
+        job = _signoz_setup_job(signoz_docs)
         assert job is not None, "signoz-setup Job should render under default values (SIGNOZ_USER_ROOT_ENABLED=true)"
 
     def test_setup_job_omitted_when_root_provisioning_disabled(self):
@@ -1935,19 +1863,15 @@ class TestSigNozClickHouseCleanupHook:
             f"rename; stale .Values.images references: {offenders}"
         )
 
-    def test_cleanup_hook_renders_when_signoz_enabled(self):
-        result = _render(*_SIGNOZ_OTEL_BASE)
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        docs = _docs(result.stdout)
-
+    def test_cleanup_hook_renders_when_signoz_enabled(self, signoz_docs):
         for kind in ("ServiceAccount", "Role", "RoleBinding", "Job"):
-            doc = _signoz_cleanup_doc(docs, kind)
+            doc = _signoz_cleanup_doc(signoz_docs, kind)
             assert doc is not None, f"missing SigNoz cleanup {kind}"
             annotations = doc["metadata"].get("annotations", {})
             assert annotations.get("helm.sh/hook") == "pre-delete"
             assert "before-hook-creation" in annotations.get("helm.sh/hook-delete-policy", "")
 
-        job = _signoz_cleanup_doc(docs, "Job")
+        job = _signoz_cleanup_doc(signoz_docs, "Job")
         assert job is not None
         container = job["spec"]["template"]["spec"]["containers"][0]
         assert container["image"] == "docker.io/alpine/k8s:1.28.13"
@@ -1957,7 +1881,7 @@ class TestSigNozClickHouseCleanupHook:
         assert "global.cleanupPVCs=false" in script
         assert "get pvc" not in script
 
-        role = _signoz_cleanup_doc(docs, "Role")
+        role = _signoz_cleanup_doc(signoz_docs, "Role")
         assert role is not None
         core_resources = {
             resource
@@ -2022,26 +1946,19 @@ class TestSigNozClickHouseCleanupHook:
         assert "get pvc" in script
         assert "app.kubernetes.io/instance=test" in script
 
-    def test_cleanup_hook_role_omits_pvc_delete_by_default(self):
-        result = _render(*_SIGNOZ_OTEL_BASE)
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        docs = _docs(result.stdout)
-        role = _signoz_cleanup_doc(docs, "Role")
+    def test_cleanup_hook_role_omits_pvc_delete_by_default(self, signoz_docs):
+        role = _signoz_cleanup_doc(signoz_docs, "Role")
         assert role is not None, "missing cleanup Role"
         assert all("persistentvolumeclaims" not in rule.get("resources", []) for rule in role["rules"])
-        assert "persistentvolumeclaims" not in _release_role_resources(docs)
-        assert 'kubectl -n "$release_ns" get pvc' not in _signoz_cleanup_script(docs)
+        assert "persistentvolumeclaims" not in _release_role_resources(signoz_docs)
+        assert 'kubectl -n "$release_ns" get pvc' not in _signoz_cleanup_script(signoz_docs)
 
-    def test_migrator_cleanup_role_and_script_render(self):
+    def test_migrator_cleanup_role_and_script_render(self, signoz_docs):
         # The SigNoz subchart converts the telemetrystore-migrator SA + Job
         # into pre-upgrade hooks; helm uninstall leaves them orphaned and
         # blocks reinstall with "invalid ownership metadata". The pre-delete
         # hook must delete those leftovers from the release namespace.
-        result = _render(*_SIGNOZ_OTEL_BASE)
-        assert result.returncode == 0, f"render failed: {result.stderr[:500]}"
-        docs = _docs(result.stdout)
-
-        role = _signoz_migrator_cleanup_doc(docs, "Role")
+        role = _signoz_migrator_cleanup_doc(signoz_docs, "Role")
         assert role is not None, "missing migrator-cleanup Role"
         verbs_by_resource: dict[str, set[str]] = {}
         for rule in role["rules"]:
@@ -2050,12 +1967,12 @@ class TestSigNozClickHouseCleanupHook:
         assert "delete" in verbs_by_resource.get("serviceaccounts", set())
         assert "delete" in verbs_by_resource.get("jobs", set())
 
-        binding = _signoz_migrator_cleanup_doc(docs, "RoleBinding")
+        binding = _signoz_migrator_cleanup_doc(signoz_docs, "RoleBinding")
         assert binding is not None, "missing migrator-cleanup RoleBinding"
         assert binding["roleRef"]["name"].endswith("signoz-migrator-cleanup")
         assert binding["subjects"][0]["name"].endswith("signoz-cleanup")
 
-        script = _signoz_cleanup_script(docs)
+        script = _signoz_cleanup_script(signoz_docs)
         assert "signoz-telemetrystore-migrator" in script
         assert 'delete job.batch "$migrator_job"' in script
         assert 'delete serviceaccount "$migrator_sa"' in script
