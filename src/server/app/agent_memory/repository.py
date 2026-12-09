@@ -179,14 +179,34 @@ async def get_or_create_active_thread(
     return _active_thread_from_row(rows[0])
 
 
+async def lock_active_thread(conn: oracledb.AsyncConnection, active: ActiveMemoryThread) -> None:
+    """Lock the selected pointer during a write and reject a concurrent rotation."""
+    try:
+        rows = await execute_sql(
+            conn,
+            "SELECT thread_id, version FROM aio_memory_active_threads "
+            "WHERE user_id = :user_id AND memory_store_id = :memory_store_id FOR UPDATE NOWAIT",
+            {"user_id": active.user_id.bytes, "memory_store_id": active.memory_store_id},
+            max_rows=1,
+            ignored_error_codes=frozenset(),
+        )
+    except oracledb.DatabaseError as exc:
+        if exc.args and getattr(exc.args[0], "code", None) == 54:
+            raise ActiveThreadConflictError("Conversation changed; retry with current history") from None
+        raise
+    if not rows or rows[0] != (active.thread_id, active.version):
+        raise ActiveThreadConflictError("Conversation changed; retry with current history")
+
+
 async def rotate_active_thread(
     conn: oracledb.AsyncConnection,
     user_id: UUID,
     memory_store_id: str,
     *,
     expected_version: int | None = None,
+    resume_thread_id: str | None = None,
 ) -> ActiveMemoryThread:
-    """Atomically replace an active pointer while holding its database row lock."""
+    """Atomically point to a new or previously verified thread."""
     binds = {"user_id": user_id.bytes, "memory_store_id": memory_store_id}
     rows = await execute_sql(
         conn,
@@ -197,6 +217,8 @@ async def rotate_active_thread(
         max_rows=1,
     )
     if not rows:
+        if expected_version is not None:
+            raise ActiveThreadConflictError("Active conversation is no longer available")
         return await get_or_create_active_thread(conn, user_id, memory_store_id)
 
     current = _active_thread_from_row(rows[0])
@@ -204,7 +226,7 @@ async def rotate_active_thread(
         await conn.rollback()
         raise ActiveThreadConflictError("Active memory thread changed; retry with the current version")
 
-    thread_id = str(uuid4())
+    thread_id = resume_thread_id or str(uuid4())
     await execute_sql(
         conn,
         "UPDATE aio_memory_active_threads "
@@ -212,7 +234,6 @@ async def rotate_active_thread(
         "WHERE user_id = :user_id AND memory_store_id = :memory_store_id",
         {**binds, "thread_id": thread_id},
     )
-    await conn.commit()
     updated_rows = await execute_sql(
         conn,
         "SELECT user_id, memory_store_id, thread_id, version, created, updated "
@@ -222,6 +243,7 @@ async def rotate_active_thread(
     )
     if not updated_rows:
         raise RuntimeError("Rotated active memory thread could not be resolved")
+    await conn.commit()
     return _active_thread_from_row(updated_rows[0])
 
 

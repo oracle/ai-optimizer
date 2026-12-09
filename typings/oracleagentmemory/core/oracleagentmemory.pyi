@@ -11,6 +11,7 @@ from oracleagentmemory.core.retention import MemoryRetentionConfig
 class _Thread:
     user_id: str
     agent_id: str
+    metadata: dict[str, Any] | None
 
     async def get_messages_async(
         self,
@@ -25,6 +26,13 @@ class _Thread:
         metadata: dict[str, Any] | None | list[dict[str, Any] | None] = ...,
         **store_kwargs: Any,
     ) -> list[str]: ...
+
+class _ThreadRecord:
+    thread_id: str | None
+    user_id: str | None
+    agent_id: str | None
+    timestamp: str | None
+    metadata: dict[str, Any] | None
 
 class OracleAgentMemory:
     def __init__(
@@ -41,6 +49,10 @@ class OracleAgentMemory:
     ) -> None: ...
     async def close_async(self, timeout: float | None = ...) -> None: ...
     async def get_thread_async(self, thread_id: str) -> _Thread: ...
+    async def list_threads_async(
+        self, user_id: str, agent_id: str, *, limit: int | None = ...
+    ) -> list[_ThreadRecord]: ...
+    async def update_thread_async(self, thread_id: str, *, metadata: dict[str, Any]) -> _Thread: ...
     async def create_thread_async(
         self,
         *,

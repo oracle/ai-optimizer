@@ -22,6 +22,9 @@ from server.app.mcp.prompts.registry import require_factory_text
 LOGGER = logging.getLogger(__name__)
 
 
+INCOMPLETE_FINISH_REASONS = frozenset({"length", "max_tokens", "content_filter", "error"})
+
+
 class LLMConfigurationError(Exception):
     """Raised when the LLM provider or model ID is not configured."""
 
@@ -74,28 +77,6 @@ def llm_error_detail(exc: BaseException, *, fallback: str | None = None) -> str:
     message = clean_llm_error(exc)
     prefix = f"{type(exc).__name__}:"
     return message if message.startswith(prefix) else f"{prefix} {message}"
-
-
-class HistoryStore:
-    """Per-client in-memory conversation message store."""
-
-    def __init__(self) -> None:
-        self._store: Dict[str, List[Dict[str, Any]]] = {}
-
-    def get(self, client: str) -> List[Dict[str, Any]]:
-        """Return stored conversation messages (copy)."""
-        return list(self._store.get(client, []))
-
-    def append(self, client: str, role: str, content: str, **kwargs: Any) -> None:
-        """Append a message to the conversation store."""
-        entry: Dict[str, Any] = {"role": role, "content": content}
-        if kwargs:
-            entry.update(kwargs)
-        self._store.setdefault(client, []).append(entry)
-
-    def clear(self, client: str) -> None:
-        """Clear all messages for *client*."""
-        self._store.pop(client, None)
 
 
 class Route(str, Enum):
@@ -270,6 +251,7 @@ class SessionMetadata(BaseModel):
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
     grade_relevant: str = "yes"
+    persistable: bool = True
 
 
 # ---------------------------------------------------------------------------

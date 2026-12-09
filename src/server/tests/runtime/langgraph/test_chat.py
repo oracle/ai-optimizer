@@ -713,20 +713,19 @@ class TestHistoryFeed:
     """Sessions are stateless w.r.t. history; the orchestrator feeds it in."""
 
     @pytest.mark.anyio
-    async def test_agent_session_receives_history_messages_from_store(self):
+    async def test_agent_session_receives_history_messages_from_snapshot(self):
         from langchain_core.messages import AIMessage, HumanMessage
 
         cs = mock_client_settings(chat_history=True)
         orch = _make_orchestrator(cs=cs)
-        orch.history.append("c1", "user", "I am Driver 1.")
-        orch.history.append("c1", "assistant", "Acknowledged.")
+        history = [{"role": "user", "content": "I am Driver 1."}, {"role": "assistant", "content": "Acknowledged."}]
 
         mock_session = MagicMock(spec=AgentGraphSession)
         mock_session.chat = AsyncMock(return_value="team apex")
         mock_session.last_metadata = SessionMetadata()
 
         with patch.object(orch, "_build_session", AsyncMock(return_value=mock_session)):
-            await orch.execute_chat("Which team?", "c1")
+            await orch.execute_chat("Which team?", "c1", history=history)
 
         passed = mock_session.chat.call_args.kwargs["history_messages"]
         assert isinstance(passed[0], HumanMessage)
@@ -734,37 +733,20 @@ class TestHistoryFeed:
         assert [m.content for m in passed] == ["I am Driver 1.", "Acknowledged."]
 
     @pytest.mark.anyio
-    async def test_flow_session_receives_history_text_from_store(self):
+    async def test_flow_session_receives_history_text_from_snapshot(self):
         cs = mock_client_settings(chat_history=True, tools_enabled=["Vector Search"])
         orch = _make_orchestrator(cs=cs)
-        orch.history.append("c1", "user", "what is X?")
-        orch.history.append("c1", "assistant", "X is foo.")
+        history = [{"role": "user", "content": "what is X?"}, {"role": "assistant", "content": "X is foo."}]
 
         mock_session = MagicMock(spec=GraphFlowSession)
         mock_session.execute = AsyncMock(return_value="answer")
         mock_session.last_metadata = SessionMetadata()
 
         with patch.object(orch, "_build_session", AsyncMock(return_value=mock_session)):
-            await orch.execute_chat("and Y?", "c1")
+            await orch.execute_chat("and Y?", "c1", history=history)
 
         history_text = mock_session.execute.call_args.kwargs["history_text"]
         assert history_text == "User: what is X?\nAssistant: X is foo.\n"
-
-    @pytest.mark.anyio
-    async def test_history_disabled_passes_empty_collections(self):
-        cs = mock_client_settings(chat_history=False)
-        orch = _make_orchestrator(cs=cs)
-        orch.history.append("c1", "user", "prior")
-        orch.history.append("c1", "assistant", "prior reply")
-
-        mock_session = MagicMock(spec=AgentGraphSession)
-        mock_session.chat = AsyncMock(return_value="answer")
-        mock_session.last_metadata = SessionMetadata()
-
-        with patch.object(orch, "_build_session", AsyncMock(return_value=mock_session)):
-            await orch.execute_chat("new turn", "c1")
-
-        assert mock_session.chat.call_args.kwargs["history_messages"] == []
 
     @pytest.mark.anyio
     async def test_route_switch_sees_full_history_without_migration(self):
@@ -790,53 +772,27 @@ class TestHistoryFeed:
             await orch.execute_chat("I am Driver 1.", "c1")
             cs.tools_enabled = ["NL2SQL"]
             cs.model_dump.return_value = {**cs.model_dump(), "tools_enabled": ["NL2SQL"]}
-            await orch.execute_chat("Which team?", "c1")
+            history = [
+                {"role": "user", "content": "I am Driver 1."},
+                {"role": "assistant", "content": "ack driver 1"},
+            ]
+            await orch.execute_chat("Which team?", "c1", history=history)
 
         passed = nl2sql_session.chat.call_args.kwargs["history_messages"]
         assert [m.content for m in passed] == ["I am Driver 1.", "ack driver 1"]
 
     @pytest.mark.anyio
-    async def test_turns_captured_while_disabled_are_not_replayed(self):
-        """Toggling chat_history off then on must not resurface the off-turn
-        as LLM context — the pre-refactor `AgentGraphSession.chat` skipped
-        appending to its conversation buffer when chat_history was False,
-        and the new orchestrator-owned feed must match that.
-        """
-        cs = mock_client_settings(chat_history=False)
-        orch = _make_orchestrator(cs=cs)
-
-        mock_session = MagicMock(spec=AgentGraphSession)
-        mock_session.chat = AsyncMock(return_value="ack private")
-        mock_session.last_metadata = SessionMetadata()
-
-        with patch.object(orch, "_build_session", AsyncMock(return_value=mock_session)):
-            await orch.execute_chat("private turn", "c1")
-
-            cs.ll_model.chat_history = True
-            cs.model_dump.return_value = {
-                **cs.model_dump(),
-                "ll_model": {**cs.model_dump()["ll_model"], "chat_history": True},
-            }
-            await orch.execute_chat("new turn", "c1")
-
-        passed = mock_session.chat.call_args.kwargs["history_messages"]
-        contents = [m.content for m in passed]
-        assert "private turn" not in contents, contents
-        assert "ack private" not in contents, contents
-
-    @pytest.mark.anyio
     async def test_combined_session_receives_both_history_forms(self):
         cs = mock_client_settings(chat_history=True, tools_enabled=["NL2SQL", "Vector Search"])
         orch = _make_orchestrator(cs=cs)
-        orch.history.append("c1", "user", "earlier")
-        orch.history.append("c1", "assistant", "earlier reply")
+        history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "earlier reply"}]
 
         mock_session = MagicMock(spec=CombinedSession)
         mock_session.execute = AsyncMock(return_value="answer")
         mock_session.last_metadata = SessionMetadata()
 
         with patch.object(orch, "_build_session", AsyncMock(return_value=mock_session)):
-            await orch.execute_chat("now", "c1")
+            await orch.execute_chat("now", "c1", history=history)
 
         kwargs = mock_session.execute.call_args.kwargs
         assert kwargs["history_text"] == "User: earlier\nAssistant: earlier reply\n"

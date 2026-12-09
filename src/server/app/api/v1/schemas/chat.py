@@ -5,9 +5,16 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 Request / response models for chat endpoints — no LangChain dependency.
 """
 
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
+from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+from server.app.agent_memory.schemas import (
+    DEFAULT_MEMORY_STORE_ID,
+    MAX_CONVERSATION_TITLE_LENGTH,
+    MAX_MEMORY_STORE_ID_LENGTH,
+)
 
 # ---------------------------------------------------------------------------
 # Shared typed models
@@ -41,6 +48,26 @@ class SqlMetadata(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+MemoryStoreId = Annotated[str, Field(min_length=1, max_length=MAX_MEMORY_STORE_ID_LENGTH)]
+MAX_PRIVATE_HISTORY_CHARS = 65_536
+MAX_PRIVATE_HISTORY_MESSAGES = 41
+
+
+class ChatConversation(BaseModel):
+    """The durable thread selected by a chat caller."""
+
+    memory_store_id: MemoryStoreId = DEFAULT_MEMORY_STORE_ID
+    thread_id: UUID | None = None
+
+
+class ConversationRename(BaseModel):
+    """A user-supplied name for an existing saved conversation."""
+
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_CONVERSATION_TITLE_LENGTH)
+    ]
+
+
 class ChatMessage(BaseModel):
     """A single chat message."""
 
@@ -48,7 +75,7 @@ class ChatMessage(BaseModel):
     content: str
 
 
-class ChatRequest(BaseModel):
+class ChatRequest(ChatConversation):
     """Request body for chat completions."""
 
     model_config = {
@@ -65,6 +92,27 @@ class ChatRequest(BaseModel):
 
     model: Optional[str] = None
     messages: list[ChatMessage]
+    persist: bool = True
+
+    @model_validator(mode="after")
+    def _validate_conversation(self) -> "ChatRequest":
+        if self.persist:
+            if self.memory_store_id != DEFAULT_MEMORY_STORE_ID and self.thread_id is None:
+                raise ValueError("Start a conversation in the selected memory store first")
+        else:
+            if self.thread_id is not None or self.memory_store_id != DEFAULT_MEMORY_STORE_ID:
+                raise ValueError("A non-persistent conversation cannot select a memory thread or store")
+            if (
+                len(self.messages) > MAX_PRIVATE_HISTORY_MESSAGES
+                or sum(len(message.content) for message in self.messages) > MAX_PRIVATE_HISTORY_CHARS
+            ):
+                raise ValueError("Non-persistent conversation exceeds the message or character limit")
+            if len(self.messages) % 2 != 1 or any(
+                message.role != ("assistant" if index % 2 else "user") or not message.content.strip()
+                for index, message in enumerate(self.messages)
+            ):
+                raise ValueError("Supply complete user and assistant pairs followed by the current user message")
+        return self
 
 
 class ChatResponse(BaseModel):
@@ -76,6 +124,7 @@ class ChatResponse(BaseModel):
     vs_metadata: Optional[VsMetadata] = None
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
+    persisted: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +151,7 @@ class StreamErrorEvent(BaseModel):
 
     type: Literal["error"] = "error"
     content: str
+    code: str | None = None
 
 
 class StreamCompletionEvent(BaseModel):
@@ -109,10 +159,12 @@ class StreamCompletionEvent(BaseModel):
 
     type: Literal["completion"] = "completion"
     content: str
+    complete: bool = False
     route: Optional[str] = None
     vs_metadata: Optional[VsMetadata] = None
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
+    persisted: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -132,3 +184,5 @@ class ChatHistoryResponse(BaseModel):
     client: str
     messages: list[dict] = []
     cleared: Optional[bool] = None
+    memory_store_id: str = DEFAULT_MEMORY_STORE_ID
+    thread_id: str | None = None

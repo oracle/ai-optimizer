@@ -8,14 +8,15 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime
 
 import httpx
 import streamlit as st
 from streamlit import session_state as state
 
 from client.app.core import sidebar
-from client.app.core.api import _base_url, _headers
-from client.app.core.helpers import format_error, load_chat_history
+from client.app.core.api import _base_url, _headers, api_delete, api_get, api_patch
+from client.app.core.helpers import format_error
 from net_addressing import verify_for_url
 
 LOGGER = logging.getLogger("content.chatbot")
@@ -148,7 +149,123 @@ def show_sql_details(sql_metadata: dict) -> None:
             st.markdown("```sql\n" + sql + "\n```")
 
 
-async def _stream_chat(messages: list[dict], metadata: dict):
+def _start_conversation(*, persist: bool = True) -> None:
+    """Start a fresh saved or incognito conversation."""
+    if persist:
+        try:
+            api_patch("chat/history")
+        except httpx.HTTPError:
+            st.toast("Unable to start a persisted conversation. Please retry.", icon="⚠️")
+            return
+    state.pop("private_chat_messages", None)
+    state["persist_chat"] = persist
+    _close_conversation_editor()
+
+
+def _choose_conversation(selection_key: str, current_thread_id: str | None) -> None:
+    choice = state.get(selection_key)
+    # New and Incognito are repeatable actions. The displayed label comes from the active chat.
+    state[selection_key] = None
+    if choice in {"new", "incognito"}:
+        _start_conversation(persist=choice == "new")
+    elif choice and choice != current_thread_id:
+        _resume_conversation(choice)
+
+
+def _resume_conversation(thread_id: str) -> None:
+    try:
+        api_patch(f"chat/conversations/{thread_id}/resume")
+    except httpx.HTTPError as exc:
+        st.toast(format_error(exc), icon="⚠️")
+        return
+    state.pop("private_chat_messages", None)
+    state["persist_chat"] = True
+    _close_conversation_editor()
+
+
+def _close_conversation_editor() -> None:
+    state.pop("editing_conversation", None)
+
+
+@st.dialog("Edit conversation", on_dismiss=_close_conversation_editor)
+def _edit_conversation(thread_id: str, title: str) -> None:
+    with st.form("conversation_title"):
+        name = st.text_input("Conversation name", value=title, max_chars=100)
+        save = st.form_submit_button("Save name")
+    if save:
+        name = name.strip()
+        if not name:
+            st.error("Enter a conversation name.")
+            return
+        try:
+            api_patch(f"chat/conversations/{thread_id}", json={"title": name})
+        except httpx.HTTPError as exc:
+            st.error(format_error(exc))
+        else:
+            _close_conversation_editor()
+            st.rerun()
+        return
+
+    st.divider()
+    confirm = st.checkbox("Permanently delete this conversation")
+    if st.button("Delete conversation", type="primary", disabled=not confirm) and confirm:
+        try:
+            api_delete(f"chat/conversations/{thread_id}", timeout=60)
+        except httpx.HTTPError as exc:
+            st.error(format_error(exc))
+        else:
+            _close_conversation_editor()
+            st.rerun()
+
+
+def _conversation_controls(persist: bool, thread_id: str | None) -> None:
+    """Choose a chat and edit its title or delete it from a single toolbar."""
+    labels = {"new": "New", "incognito": "Incognito"}
+    title = ""
+    placeholder = "Choose a conversation" if persist else "Incognito"
+    try:
+        conversations = api_get("chat/conversations")
+    except httpx.HTTPError:
+        conversations = []
+        if persist:
+            placeholder = "Saved conversations unavailable"
+
+    for conversation in conversations:
+        saved_id = conversation["thread_id"]
+        name = conversation["title"]
+        created_at = conversation["created_at"]
+        date = datetime.fromisoformat(created_at).strftime("%d %b %Y %H:%M") if created_at else ""
+        labels[saved_id] = name or (f"Conversation from {date}" if date else "Untitled conversation")
+        if saved_id == thread_id:
+            title = name or ""
+            placeholder = labels[saved_id]
+
+    selection_key = "conversation_picker"
+    row = st.container(horizontal=True, vertical_alignment="center")
+    row.selectbox(
+        "Conversation",
+        list(labels),
+        index=None,
+        format_func=labels.__getitem__,
+        key=selection_key,
+        on_change=_choose_conversation,
+        args=(selection_key, thread_id),
+        label_visibility="collapsed",
+        placeholder=placeholder,
+        help=state.get("optimizer_help", {}).get("conversation_picker"),
+        width=260,
+    )
+    if row.button("Edit", disabled=thread_id is None):
+        state["editing_conversation"] = thread_id
+    if thread_id is not None and state.get("editing_conversation") == thread_id:
+        _edit_conversation(thread_id, title)
+    if persist:
+        st.caption("This chat will be persisted and can be resumed.")
+    else:
+        st.caption("Incognito is active. This chat disappears when you refresh or sign out.")
+
+
+async def _stream_chat(body: dict, metadata: dict):
     """Async generator that streams SSE chunks from the chat/streams endpoint.
 
     The *metadata* dict is populated with ``token_usage`` from the completion
@@ -156,7 +273,6 @@ async def _stream_chat(messages: list[dict], metadata: dict):
     """
     url = f"{_base_url()}/chat/streams"
     headers = _headers()
-    body = {"messages": messages}
 
     async with httpx.AsyncClient(timeout=120, verify=verify_for_url(url)) as client:  # noqa: SIM117
         async with client.stream("POST", url, json=body, headers=headers) as resp:
@@ -184,6 +300,9 @@ async def _stream_chat(messages: list[dict], metadata: dict):
                         if data.get("type") == "error":
                             raise RuntimeError(data.get("content", "An error occurred"))
                         if data.get("type") == "completion":
+                            metadata["answer"] = data["content"]
+                            metadata["persisted"] = data.get("persisted", False)
+                            metadata["complete"] = data.get("complete", False)
                             token_usage = data.get("token_usage")
                             if token_usage:
                                 metadata["token_usage"] = token_usage
@@ -197,7 +316,55 @@ async def _stream_chat(messages: list[dict], metadata: dict):
                             yield data.get("content", "")
 
 
-async def _handle_chat(user_input: str) -> None:
+def _private_history() -> list[dict]:
+    """Fit complete, history-eligible pairs within the request budget."""
+    messages = state.get("private_chat_messages", [])
+    history = []
+    remaining = 32_768
+    for index in range(len(messages) - 2, -1, -2):
+        user, assistant = messages[index : index + 2]
+        if not user["history_enabled"]:
+            continue
+        remaining -= len(user["content"]) + len(assistant["content"])
+        if remaining < 0:
+            break
+        history[0:0] = [{"role": item["role"], "content": item["content"]} for item in (user, assistant)]
+    return history
+
+
+def _save_private_turn(user_input: str, answer: str, metadata: dict) -> None:
+    history_enabled = state["settings"]["client_settings"].get("ll_model", {}).get("chat_history", True)
+    visible = state.get("private_chat_messages", [])
+    visible.extend(
+        [
+            {"role": "user", "content": user_input, "history_enabled": history_enabled},
+            {
+                "role": "assistant",
+                "content": answer,
+                **{k: metadata[k] for k in ("token_usage", "sql_metadata", "vs_metadata") if k in metadata},
+            },
+        ]
+    )
+    state["private_chat_messages"] = visible[-40:]
+
+
+def _show_turn_metadata(metadata: dict) -> None:
+    token_usage = metadata.get("token_usage")
+    if token_usage:
+        st.caption(
+            f"Token usage: {token_usage['prompt_tokens']} prompt"
+            f" + {token_usage['completion_tokens']} completion"
+            f" = {token_usage['total_tokens']} total"
+        )
+    resp_vs_meta = metadata.get("vs_metadata")
+    if resp_vs_meta:
+        show_vector_search_refs(resp_vs_meta)
+    resp_sql_meta = metadata.get("sql_metadata")
+    if resp_sql_meta:
+        show_sql_details(resp_sql_meta)
+
+
+async def _handle_chat(user_input: str, *, persist: bool, thread_id: str | None) -> bool:
     """Handle chat input with animated thinking indicator and streaming response."""
     with st.chat_message("assistant"):
         try:
@@ -216,7 +383,10 @@ async def _handle_chat(user_input: str) -> None:
             thinking_task = asyncio.create_task(animate_thinking())
 
             try:
-                async for chunk in _stream_chat([{"role": "user", "content": user_input}], metadata):
+                messages = [] if persist else _private_history()
+                messages.append({"role": "user", "content": user_input})
+                body = {"messages": messages, "persist": persist, "thread_id": thread_id}
+                async for chunk in _stream_chat(body, metadata):
                     if thinking_task and not thinking_task.done():
                         thinking_task.cancel()
                         thinking_task = None
@@ -226,19 +396,17 @@ async def _handle_chat(user_input: str) -> None:
                 if thinking_task and not thinking_task.done():
                     thinking_task.cancel()
 
-            token_usage = metadata.get("token_usage")
-            if token_usage:
-                st.caption(
-                    f"Token usage: {token_usage['prompt_tokens']} prompt"
-                    f" + {token_usage['completion_tokens']} completion"
-                    f" = {token_usage['total_tokens']} total"
-                )
-            resp_vs_meta = metadata.get("vs_metadata")
-            if resp_vs_meta:
-                show_vector_search_refs(resp_vs_meta)
-            resp_sql_meta = metadata.get("sql_metadata")
-            if resp_sql_meta:
-                show_sql_details(resp_sql_meta)
+            if "answer" not in metadata:
+                raise RuntimeError("The response ended before chat completed.")
+            answer = metadata.pop("answer")
+            placeholder.markdown(escape_markdown_latex(answer))
+            if persist and answer and not metadata["persisted"]:
+                st.warning("This reply was not saved to conversation history.")
+            if not persist and metadata["complete"]:
+                _save_private_turn(user_input, answer, metadata)
+
+            _show_turn_metadata(metadata)
+            return metadata["persisted"]
         except httpx.HTTPStatusError as exc:
             st.error(format_error(exc), icon="🚨")
         except httpx.ReadTimeout:
@@ -248,6 +416,7 @@ async def _handle_chat(user_input: str) -> None:
             st.error("Unable to connect to the server. Please check that the server is running.")
         except RuntimeError as exc:
             st.error(format_error(str(exc)), icon="🚨")
+    return False
 
 
 #####################################################
@@ -267,8 +436,21 @@ if not model_options:
 if not state.get("enable_client", True):
     st.stop()
 
-chat_messages = load_chat_history(state.optimizer_client)
+persist_chat = state.get("persist_chat", True)
+thread_id = None
+if persist_chat:
+    try:
+        conversation = api_get("chat/history")
+        chat_messages = conversation["messages"]
+        thread_id = conversation["thread_id"]
+    except httpx.HTTPError:
+        _conversation_controls(persist_chat, None)
+        st.error("Conversation history is unavailable. Refresh the page or choose Incognito to keep chatting.")
+        st.stop()
+else:
+    chat_messages = state.get("private_chat_messages", [])
 
+_conversation_controls(persist_chat, thread_id)
 st.chat_message("assistant").write("Hello, how can I help you?")
 
 for msg in chat_messages:
@@ -288,8 +470,10 @@ for msg in chat_messages:
         if sql_meta:
             show_sql_details(sql_meta)
 
-if prompt := st.chat_input("Ask a question...", disabled=not model_options):
+if prompt := st.chat_input("Ask a question...", disabled=not model_options, max_chars=None if persist_chat else 32_768):
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    asyncio.run(_handle_chat(prompt))
+    saved = asyncio.run(_handle_chat(prompt, persist=persist_chat, thread_id=thread_id))
+    if saved and not chat_messages:
+        st.rerun()

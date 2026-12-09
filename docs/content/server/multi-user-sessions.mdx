@@ -34,4 +34,10 @@ curl -X POST https://localhost:8000/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+Chat completions and streams save completed turns to the authenticated account's active conversation in the CORE database by default. Read it with `GET /v1/chat/history` and start a fresh thread with `PATCH /v1/chat/history`. The previous thread remains stored. Include the returned `thread_id` in subsequent requests to detect when another client has started a fresh conversation. To start a thread in another available Agent Memory store, pass its `memory_store_id` to the PATCH request and send both the returned store and thread IDs with each turn.
+
+For a non-persistent conversation, set `persist` to `false` and send recent user/assistant pairs followed by the current user message. Send at most 41 messages and 65,536 content characters. The Server uses this history for the current request according to the account's chat history setting. Keep session-only history in the calling client.
+
+A memory outage returns HTTP 503 before a persisted turn starts. An overlapping write or thread rotation can return HTTP 409 or a `conversation_conflict` error event after streaming starts. Read the active history before retrying. For a successful persisted turn, the completion response or final stream event sets `persisted` to `true`.
+
 See [Access Control](../guides/access-control) for authorization.

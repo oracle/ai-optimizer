@@ -12,6 +12,7 @@ from server.app.models.schemas import ModelIdentity
 
 MEMORY_STORE_ID_PREFIX = "AIO_MEMORY_"
 DEFAULT_MEMORY_STORE_ID = f"{MEMORY_STORE_ID_PREFIX}DEF"
+MAX_CONVERSATION_TITLE_LENGTH = 100
 MAX_MEMORY_STORE_ID_LENGTH = 16
 MemorySearchStrategy = Literal["keyword", "vector"]
 
@@ -106,6 +107,14 @@ class MemoryStoreConfig(BaseModel):
         return "vector" if self.embedding_model is not None else "keyword"
 
 
+class SavedConversation(BaseModel):
+    """A saved thread available to its owner."""
+
+    thread_id: UUID
+    title: str | None = None
+    created_at: datetime | None = None
+
+
 class MemoryMessage(BaseModel):
     """Application representation of one durable conversation message."""
 
@@ -115,6 +124,8 @@ class MemoryMessage(BaseModel):
     role: str
     content: str
     timestamp: datetime | None = None
+    history_enabled: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class MemorySearchResult(BaseModel):

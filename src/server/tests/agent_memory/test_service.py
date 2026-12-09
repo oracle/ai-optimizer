@@ -1,25 +1,30 @@
 """Tests for the authenticated Agent Memory application adapter."""
 
+import asyncio
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import oracledb
 import pytest
 from starlette.requests import Request
 
 from server.app.agent_memory.lifecycle import (
+    AgentMemoryLifecycle,
     MemoryStoreRuntimeState,
     close_agent_memory,
     initialize_agent_memory,
 )
 from server.app.agent_memory.repository import ActiveMemoryThread
-from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, default_memory_store
+from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryStoreConfig, default_memory_store
 from server.app.agent_memory.security import memory_end_user_name
 from server.app.agent_memory.service import (
     AGENT_ID,
+    AgentMemoryConflictError,
+    AgentMemoryConversationNotFoundError,
+    AgentMemoryDeletionError,
     AgentMemoryForbiddenError,
     AgentMemoryService,
     MemoryScope,
@@ -31,8 +36,9 @@ from server.app.auth.provisioning import install_provisioning_package
 from server.app.auth.service import AUTHENTICATORS, request_auth_context
 from server.app.auth.setup import _ensure_connect_role, _ensure_login_data_role
 from server.app.core.settings import settings
-from server.app.database.config import close_pool
+from server.app.database.config import close_pool, create_sync_pool
 from server.app.database.registry import init_core_database
+from server.app.database.schemas import DatabaseConfig
 from server.app.database.sql import execute_sql
 from server.tests.conftest import make_core_db_config
 
@@ -161,9 +167,12 @@ async def test_protected_scope_uses_passwordless_database_user_for_sdk_rows(monk
         lifecycle, own_row_policy_enabled=True, security_context_resolver=AsyncMock(return_value=token_context)
     )
     active = _active_thread(context.principal.user_id)
-    with patch(
-        "server.app.agent_memory.service.get_or_create_active_thread", new_callable=AsyncMock, return_value=active
-    ) as resolve:
+    with (
+        patch(
+            "server.app.agent_memory.service.get_or_create_active_thread", new_callable=AsyncMock, return_value=active
+        ) as resolve,
+        patch("server.app.agent_memory.service.lock_active_thread", new_callable=AsyncMock),
+    ):
         scope = await service.resolve_scope(context)
 
     resolve.assert_awaited_once_with(conn, context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
@@ -233,7 +242,7 @@ async def test_append_completed_turn_is_deterministic_and_idempotent():
 
     async def add_messages(messages):
         stored.extend(messages)
-        return [message.id for message in messages]
+        raise TimeoutError("The write completed before its acknowledgement")
 
     thread.add_messages_async = AsyncMock(side_effect=add_messages)
     client = MagicMock()
@@ -302,6 +311,125 @@ async def test_load_visible_history_normalizes_sdk_messages():
     assert history[0].timestamp is not None
 
 
+@pytest.mark.unit
+async def test_failed_conversation_delete_does_not_rotate_active_thread():
+    context = _auth_context()
+    client = MagicMock()
+    client.get_thread_async = AsyncMock(
+        return_value=SimpleNamespace(user_id=str(context.principal.user_id), agent_id=AGENT_ID)
+    )
+    client.delete_thread_async = AsyncMock(side_effect=TimeoutError)
+    service = AgentMemoryService(_lifecycle(MagicMock(), client))
+    scope = MemoryScope.create(
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        active_thread=_active_thread(context.principal.user_id),
+        seal=service._scope_seal,
+        end_user_security_context=None,
+    )
+    with (
+        patch("server.app.agent_memory.service.lock_active_thread", new_callable=AsyncMock),
+        patch("server.app.agent_memory.service.rotate_active_thread", new_callable=AsyncMock) as rotate,
+        pytest.raises(AgentMemoryDeletionError),
+    ):
+        await service.delete_thread(scope)
+
+    client.delete_thread_async.assert_awaited_once_with(scope.active_thread.thread_id)
+    rotate.assert_not_awaited()
+
+
+async def _verify_durable_chat_history(
+    service: AgentMemoryService,
+    replica: AgentMemoryService,
+    context: AuthContext,
+    store_id: str,
+) -> None:
+    scope = await service.resolve_scope(context)
+    other_scope = await replica.resolve_scope(context)
+    empty_history = await service.load_recent_history(scope)
+    assert empty_history == ()
+    assert await replica.load_recent_history(other_scope) == ()
+    turn_id = uuid4()
+    turn = {
+        "turn_id": turn_id,
+        "user_content": "Disabled history question",
+        "assistant_content": "Disabled history reply",
+        "history_enabled": False,
+        "assistant_metadata": {"token_usage": {"total_tokens": 10}},
+        "history": empty_history,
+    }
+
+    first_ids = await service.append_completed_turn(scope, **turn)
+    assert await replica.append_completed_turn(other_scope, **turn) == first_ids
+    durable_history = await replica.load_recent_history(other_scope)
+    assert [message.id for message in durable_history] == list(first_ids)
+    assert [message.history_enabled for message in durable_history] == [False, False]
+    assert durable_history[-1].metadata["token_usage"] == {"total_tokens": 10}
+    with pytest.raises(AgentMemoryConflictError):
+        await replica.append_completed_turn(other_scope, **{**turn, "turn_id": uuid4()})
+
+    selected_scope = await replica.resolve_scope(context, store_id)
+    selected_scope = await replica.rotate_thread(selected_scope)
+    await replica.append_completed_turn(
+        selected_scope,
+        turn_id=uuid4(),
+        user_content="Other store",
+        assistant_content="Separate reply",
+        history=(),
+    )
+    assert await service.load_visible_history(scope) == durable_history
+    assert [message.content for message in await replica.load_visible_history(selected_scope)] == [
+        "Other store",
+        "Separate reply",
+    ]
+
+    rotated = await replica.rotate_thread(other_scope)
+    assert (await service.resolve_scope(context)).active_thread == rotated.active_thread
+    assert await replica.load_visible_history(rotated) == ()
+    with pytest.raises(AgentMemoryConflictError):
+        await service.append_completed_turn(scope, **{**turn, "turn_id": uuid4(), "history": durable_history})
+
+    thread_id = UUID(scope.active_thread.thread_id)
+    await replica.set_conversation_title(rotated, thread_id, "My database chat")
+    await replica.set_conversation_title(rotated, thread_id, "Generated title", only_if_untitled=True)
+    listed = {
+        conversation.thread_id: conversation
+        for conversation in await replica.list_conversations(context, DEFAULT_MEMORY_STORE_ID)
+    }
+    assert listed[thread_id].title == "My database chat"
+    assert listed[thread_id].created_at is not None
+
+    resumed = await replica.resume_thread(rotated, thread_id)
+    current = await service.resolve_scope(context)
+    assert current.active_thread == resumed.active_thread
+    assert resumed.active_thread.version > scope.active_thread.version
+    assert await service.load_visible_history(current) == durable_history
+    with pytest.raises(AgentMemoryConflictError):
+        await service.append_completed_turn(scope, **{**turn, "turn_id": uuid4(), "history": durable_history})
+    await replica.rotate_thread(resumed)
+
+
+async def _verify_on_second_lifecycle(
+    core: DatabaseConfig,
+    lifecycle: AgentMemoryLifecycle,
+    service: AgentMemoryService,
+    context: AuthContext,
+) -> None:
+    new_store = await lifecycle.create_store(MemoryStoreConfig(alias=f"Chat {uuid4()}"), [], [])
+    replica_pool = await asyncio.to_thread(create_sync_pool, core)
+    replica = AgentMemoryLifecycle(lifecycle.metadata_pool, replica_pool)
+    try:
+        await replica.start([], [])
+        await _verify_durable_chat_history(
+            service,
+            AgentMemoryService(replica),
+            context,
+            new_store.config.memory_store_id,
+        )
+    finally:
+        await replica.close()
+
+
 @pytest.mark.integration
 @pytest.mark.db
 async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, monkeypatch):
@@ -333,6 +461,7 @@ async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, m
         lifecycle = await initialize_agent_memory(core, [], [])
         service = get_agent_memory_service()
         first_context, second_context = contexts
+        await _verify_on_second_lifecycle(core, lifecycle, service, first_context)
         first_scope = await service.resolve_scope(first_context)
         second_scope = await service.resolve_scope(second_context)
         await service.append_completed_turn(
@@ -360,6 +489,15 @@ async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, m
         ]
         assert first_scope.active_thread.thread_id != second_scope.active_thread.thread_id
 
+        first_thread_id = UUID(first_scope.active_thread.thread_id)
+        assert first_thread_id not in {
+            item.thread_id for item in await service.list_conversations(second_context, DEFAULT_MEMORY_STORE_ID)
+        }
+        with pytest.raises(AgentMemoryConversationNotFoundError):
+            await service.resume_thread(second_scope, first_thread_id)
+        with pytest.raises(AgentMemoryConversationNotFoundError):
+            await service.set_conversation_title(second_scope, first_thread_id, "Other user's chat")
+
         client = lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
         await client.add_memory_async(
             "first user's private preference",
@@ -375,8 +513,15 @@ async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, m
         assert "first user's private preference" in first_memory.content
         assert "second user's private preference" not in first_memory.content
 
+        deleted_thread_id = UUID(first_scope.active_thread.thread_id)
         first_scope = await service.delete_thread(first_scope)
+        assert (await service.resolve_scope(first_context)).active_thread == first_scope.active_thread
         assert await service.load_visible_history(first_scope) == ()
+        assert deleted_thread_id not in {
+            item.thread_id for item in await service.list_conversations(first_context, DEFAULT_MEMORY_STORE_ID)
+        }
+        with pytest.raises(AgentMemoryConversationNotFoundError):
+            await service.resume_thread(first_scope, deleted_thread_id)
         assert [message.content for message in await service.load_visible_history(second_scope)] == [
             "second user's question",
             "second user's answer",

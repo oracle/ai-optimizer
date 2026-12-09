@@ -10,15 +10,21 @@ import asyncio
 import logging
 import uuid
 from functools import reduce
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, override
 
 from langchain_core.callbacks import UsageMetadataCallbackHandler
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.ai import add_usage
+from langchain_core.outputs import ChatGeneration, LLMResult
 
 from server.app.api.v1.schemas.chat import SqlMetadata, TokenUsage
 from server.app.core.schemas import ClientSettings
-from server.app.runtime.common import SessionMetadata, parse_grade_relevant, parse_vs_metadata
+from server.app.runtime.common import (
+    INCOMPLETE_FINISH_REASONS,
+    SessionMetadata,
+    parse_grade_relevant,
+    parse_vs_metadata,
+)
 from server.app.runtime.langgraph.adapters.litellm import extract_response_text
 
 LOGGER = logging.getLogger(__name__)
@@ -45,6 +51,44 @@ def _chunk_text(chunk: Any) -> str:
     if chunk is None:
         return ""
     return extract_response_text(getattr(chunk, "content", None))
+
+
+def _execution_failed(message: Any) -> bool:
+    if isinstance(message, ToolMessage):
+        return message.status == "error"
+    return (
+        isinstance(message, AIMessage) and message.response_metadata.get("finish_reason") in INCOMPLETE_FINISH_REASONS
+    )
+
+
+class _TurnCallbacks(UsageMetadataCallbackHandler):
+    """Collect usage and detect failures even when a graph recovers and returns text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    @override
+    def on_llm_end(self, response: LLMResult, **kwargs: Any) -> None:
+        super().on_llm_end(response, **kwargs)
+        self.failed |= any(
+            (generation.generation_info or {}).get("finish_reason") in INCOMPLETE_FINISH_REASONS
+            or (isinstance(generation, ChatGeneration) and _execution_failed(generation.message))
+            for batch in response.generations
+            for generation in batch
+        )
+
+    @override
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
+        self.failed = True
+
+    @override
+    def on_tool_error(self, error: BaseException, **kwargs: Any) -> None:
+        self.failed = True
+
+    @override
+    def on_tool_end(self, output: Any, **kwargs: Any) -> None:
+        self.failed |= _execution_failed(output)
 
 
 async def _run_graph_with_streaming(
@@ -144,7 +188,7 @@ class GraphFlowSession:
         """
         inputs = self.build_inputs(query, thread_id, history_text=history_text)
         self.last_metadata = SessionMetadata()
-        usage_cb = UsageMetadataCallbackHandler()
+        usage_cb = _TurnCallbacks()
         # LangGraph flow from AgentSpec uses FlowInputSchema:
         # {"inputs": {start_node_id: {input_values}}, "messages": []}
         flow_inputs = {"inputs": inputs, "messages": []}
@@ -179,9 +223,12 @@ class GraphFlowSession:
         if token_usage:
             self.last_metadata.token_usage = token_usage
 
+        messages = (result or {}).get("messages", [])
+        self.last_metadata.persistable = (
+            bool(result) and not usage_cb.failed and not any(map(_execution_failed, messages))
+        )
         if not answer:
             # Fall back to last AI message
-            messages = (result or {}).get("messages", [])
             for msg in reversed(messages):
                 if isinstance(msg, AIMessage):
                     answer = str(msg.content) if msg.content else ""
@@ -215,7 +262,7 @@ class AgentGraphSession:
         ``stream`` event.
         """
         self.last_metadata = SessionMetadata()
-        usage_cb = UsageMetadataCallbackHandler()
+        usage_cb = _TurnCallbacks()
 
         # Fresh thread per turn — orchestrator-supplied history_messages is
         # the source of truth; the checkpointer only serves in-turn
@@ -248,11 +295,15 @@ class AgentGraphSession:
 
         messages = (result or {}).get("messages", [])
         self.last_metadata.sql_metadata = _extract_sql_metadata(messages)
+        final_message = messages[-1] if messages else None
         answer = ""
-        for msg in reversed(messages):
-            if isinstance(msg, AIMessage) and not msg.tool_calls:
-                answer = str(msg.content) if msg.content else ""
-                break
+        if (
+            isinstance(final_message, AIMessage)
+            and not final_message.tool_calls
+            and all(final_message is not item for item in (history_messages or []))
+        ):
+            answer = extract_response_text(final_message.content)
+        self.last_metadata.persistable = not usage_cb.failed and not any(map(_execution_failed, messages))
 
         token_usage = _aggregate_usage_callback(usage_cb)
         if token_usage:

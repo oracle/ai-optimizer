@@ -120,33 +120,6 @@ class TestOnChatHistoryChange:
         mock_update.assert_called_once_with({"ll_model": {"chat_history": False}})
 
 
-class TestClearServerHistory:
-    """Tests for _clear_server_history."""
-
-    def test_calls_api_patch(self):
-        """Verify API patch is called to clear server history."""
-        state = _make_state()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.api_patch") as mock_patch,
-        ):
-            from client.app.core.sidebar import _clear_server_history
-
-            _clear_server_history()
-        mock_patch.assert_called_once()
-
-    def test_swallows_exception(self):
-        """Verify API exceptions are swallowed without propagating."""
-        state = _make_state()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.api_patch", side_effect=Exception("fail")),
-        ):
-            from client.app.core.sidebar import _clear_server_history
-
-            _clear_server_history()  # Should not raise
-
-
 class TestOnLlModelParamChange:
     """Tests for _on_ll_model_param_change."""
 
@@ -879,6 +852,8 @@ class TestHistorySidebar:
 
             history_sidebar()
         mock_st.sidebar.subheader.assert_called_once()
+        assert mock_st.sidebar.checkbox.call_args.args == ("Enable?",)
+        mock_st.sidebar.container.assert_not_called()
 
 
 class TestLmSidebar:

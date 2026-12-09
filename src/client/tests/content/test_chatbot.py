@@ -7,6 +7,7 @@ Unit tests for client.app.content.chatbot (functions only — not module-level p
 # spell-checker: disable
 
 import sys
+from inspect import unwrap
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -67,12 +68,106 @@ def _ensure_chatbot_loaded():
         patch(f"{SIDEBAR}.vector_search_sidebar"),
         patch(f"{SIDEBAR}.state", state),
         patch(f"{HELPERS}.state", state),
-        patch(f"{HELPERS}.api_get", return_value={"messages": []}),
+        patch(
+            "client.app.core.api.api_get",
+            side_effect=lambda path: [] if path == "chat/conversations" else {"messages": [], "thread_id": "thread"},
+        ),
     ):
         import client.app.content.chatbot  # noqa: F401
 
 
 _ensure_chatbot_loaded()
+
+
+class TestStartConversation:
+    """Tests for _start_conversation."""
+
+    def test_calls_api_patch(self):
+        """Verify API patch is called to clear server history."""
+        state = _make_state()
+        with (
+            patch(f"{MODULE}.state", state),
+            patch(f"{MODULE}.api_patch") as mock_patch,
+        ):
+            from client.app.content.chatbot import _start_conversation
+
+            _start_conversation()
+        mock_patch.assert_called_once()
+
+    def test_failed_rotation_preserves_private_conversation(self, mock_st):
+        """Preserve the active mode when Server rotation fails."""
+        state = _make_state()
+        state["persist_chat"] = False
+        with (
+            patch(f"{MODULE}.state", state),
+            patch(f"{MODULE}.st", mock_st),
+            patch(f"{MODULE}.api_patch", side_effect=httpx.ConnectError("fail")),
+        ):
+            from client.app.content.chatbot import _start_conversation
+
+            _start_conversation()
+        assert state["persist_chat"] is False
+        mock_st.toast.assert_called_once()
+
+    def test_private_conversation_starts_without_server_rotation(self):
+        state = _make_state()
+        state["private_chat_messages"] = [{"role": "user", "content": "prior turn"}]
+        with patch(f"{MODULE}.state", state), patch(f"{MODULE}.api_patch") as api_patch:
+            from client.app.content.chatbot import _start_conversation
+
+            _start_conversation(persist=False)
+
+        api_patch.assert_not_called()
+        assert state["persist_chat"] is False
+        assert "private_chat_messages" not in state
+
+
+@pytest.mark.parametrize(
+    "persist,thread_id,created_at,expected_label",
+    [
+        (True, "current", None, "Untitled conversation"),
+        (True, "current", "2026-12-09T14:30:00Z", "Conversation from 09 Dec 2026 14:30"),
+        (False, None, None, "Incognito"),
+    ],
+)
+def test_conversation_controls(mock_st, persist, thread_id, created_at, expected_label):
+    from client.app.content.chatbot import _conversation_controls
+
+    row = mock_st.container.return_value
+    row.button.return_value = False
+    conversations = [
+        {"thread_id": "current", "title": None, "created_at": created_at},
+        {"thread_id": "earlier", "title": "Earlier chat", "created_at": None},
+    ]
+    with (
+        patch(f"{MODULE}.st", mock_st),
+        patch(f"{MODULE}.state", _make_state()),
+        patch(f"{MODULE}.api_get", return_value=conversations),
+    ):
+        _conversation_controls(persist, thread_id)
+
+    assert row.selectbox.call_args.args == ("Conversation", ["new", "incognito", "current", "earlier"])
+    assert row.selectbox.call_args.kwargs["format_func"]("earlier") == "Earlier chat"
+    assert row.selectbox.call_args.kwargs["placeholder"] == expected_label
+    if thread_id:
+        assert row.selectbox.call_args.kwargs["format_func"](thread_id) == expected_label
+    row.button.assert_called_once_with("Edit", disabled=not persist)
+
+
+def test_edit_opens_modal_for_saved_conversation(mock_st):
+    from client.app.content.chatbot import _conversation_controls
+
+    mock_st.container.return_value.button.return_value = True
+    conversations = [{"thread_id": "current", "title": "Current chat", "created_at": None}]
+    with (
+        patch(f"{MODULE}.st", mock_st),
+        patch(f"{MODULE}.state", _make_state()),
+        patch(f"{MODULE}.api_get", return_value=conversations),
+        patch(f"{MODULE}._edit_conversation") as dialog,
+    ):
+        _conversation_controls(True, "current")
+
+    dialog.assert_called_once_with("current", "Current chat")
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +389,7 @@ class TestStreamChat:
             patch(f"{MODULE}.state", _make_state()),
             pytest.raises(httpx.HTTPStatusError) as caught,
         ):
-            async for _ in _stream_chat([{"role": "user", "content": "Hello"}], {}):
+            async for _ in _stream_chat({"messages": [{"role": "user", "content": "Hello"}]}, {}):
                 pass
 
         assert format_error(caught.value) == "**AuthenticationError**\n\nIncorrect API key provided"
@@ -319,7 +414,7 @@ class TestStreamChat:
 
             metadata: dict = {}
             result = []
-            async for chunk in _stream_chat([{"role": "user", "content": "hi"}], metadata):
+            async for chunk in _stream_chat({"messages": [{"role": "user", "content": "hi"}]}, metadata):
                 result.append(chunk)
         assert result == ["Hello", " world"]
 
@@ -337,7 +432,7 @@ class TestStreamChat:
         ):
             from client.app.content.chatbot import _stream_chat
 
-            async for _ in _stream_chat([{"role": "user", "content": "hi"}], {}):
+            async for _ in _stream_chat({"messages": [{"role": "user", "content": "hi"}]}, {}):
                 pass
 
         mock_client.assert_called_once_with(timeout=120, verify=False)
@@ -347,7 +442,7 @@ class TestStreamChat:
         state = _make_state()
         chunks = [
             (
-                'data: {"type": "completion", "token_usage":'
+                'data: {"type": "completion", "content": "answer", "token_usage":'
                 ' {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}}\n\n'
             ),
             "data: [DONE]\n\n",
@@ -363,7 +458,7 @@ class TestStreamChat:
             from client.app.content.chatbot import _stream_chat
 
             metadata: dict = {}
-            async for _ in _stream_chat([], metadata):
+            async for _ in _stream_chat({"messages": []}, metadata):
                 pass
         assert metadata["token_usage"]["total_tokens"] == 30
 
@@ -371,7 +466,10 @@ class TestStreamChat:
         """Completion event with vs_metadata populates metadata dict."""
         state = _make_state()
         chunks = [
-            ('data: {"type": "completion", "vs_metadata": {"documents": [{"page_content": "x"}]}}\n\n'),
+            (
+                'data: {"type": "completion", "content": "answer", '
+                '"vs_metadata": {"documents": [{"page_content": "x"}]}}\n\n'
+            ),
             "data: [DONE]\n\n",
         ]
         client_ctx = self._setup_async_client(chunks)
@@ -385,7 +483,7 @@ class TestStreamChat:
             from client.app.content.chatbot import _stream_chat
 
             metadata: dict = {}
-            async for _ in _stream_chat([], metadata):
+            async for _ in _stream_chat({"messages": []}, metadata):
                 pass
         assert "vs_metadata" in metadata
 
@@ -393,7 +491,10 @@ class TestStreamChat:
         """Completion event with sql_metadata populates metadata dict."""
         state = _make_state()
         chunks = [
-            ('data: {"type": "completion", "sql_metadata": {"executed_sql": ["SELECT * FROM drivers"]}}\n\n'),
+            (
+                'data: {"type": "completion", "content": "answer", '
+                '"sql_metadata": {"executed_sql": ["SELECT * FROM drivers"]}}\n\n'
+            ),
             "data: [DONE]\n\n",
         ]
         client_ctx = self._setup_async_client(chunks)
@@ -407,7 +508,7 @@ class TestStreamChat:
             from client.app.content.chatbot import _stream_chat
 
             metadata: dict = {}
-            async for _ in _stream_chat([], metadata):
+            async for _ in _stream_chat({"messages": []}, metadata):
                 pass
         assert metadata["sql_metadata"]["executed_sql"] == ["SELECT * FROM drivers"]
 
@@ -428,7 +529,7 @@ class TestStreamChat:
             from client.app.content.chatbot import _stream_chat
 
             with pytest.raises(RuntimeError, match="Something failed"):
-                async for _ in _stream_chat([], {}):
+                async for _ in _stream_chat({"messages": []}, {}):
                     pass
 
     async def test_malformed_json_skipped(self):
@@ -450,7 +551,7 @@ class TestStreamChat:
             from client.app.content.chatbot import _stream_chat
 
             result = []
-            async for chunk in _stream_chat([], {}):
+            async for chunk in _stream_chat({"messages": []}, {}):
                 result.append(chunk)
         assert result == ["ok"]
 
@@ -468,6 +569,7 @@ class TestHandleChat:
         async def _mock_stream(_messages, _metadata):
             yield "Hello"
             yield " world"
+            _metadata.update(answer="Hello world", persisted=True)
 
         with (
             patch(f"{MODULE}.st", mock_st),
@@ -476,7 +578,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test input")
+            await _handle_chat("test input", persist=True, thread_id=None)
         # Streamed chunks are rendered via placeholder.markdown
         placeholder = mock_st.empty.return_value
         placeholder.markdown.assert_called_with("Hello world")
@@ -487,6 +589,7 @@ class TestHandleChat:
 
         async def _mock_stream(_messages, metadata):
             metadata["token_usage"] = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            metadata.update(answer="response", persisted=True)
             yield "response"
 
         with (
@@ -496,7 +599,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_st.caption.assert_called_once()
 
     async def test_vs_refs_rendered(self, mock_st):
@@ -505,6 +608,7 @@ class TestHandleChat:
 
         async def _mock_stream(_messages, metadata):
             metadata["vs_metadata"] = {"documents": [{"page_content": "ref"}]}
+            metadata.update(answer="answer", persisted=True)
             yield "answer"
 
         with (
@@ -515,7 +619,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_refs.assert_called_once()
 
     async def test_sql_metadata_rendered(self, mock_st):
@@ -524,6 +628,7 @@ class TestHandleChat:
 
         async def _mock_stream(_messages, metadata):
             metadata["sql_metadata"] = {"executed_sql": ["SELECT * FROM drivers"]}
+            metadata.update(answer="answer", persisted=True)
             yield "answer"
 
         with (
@@ -534,7 +639,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_sql.assert_called_once_with({"executed_sql": ["SELECT * FROM drivers"]})
 
     async def test_http_status_error(self, mock_st):
@@ -552,7 +657,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_st.error.assert_called_once()
 
     async def test_read_timeout(self, mock_st):
@@ -570,7 +675,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_st.error.assert_called_once()
         assert "timed out" in mock_st.error.call_args[0][0]
 
@@ -590,7 +695,7 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_st.error.assert_called_once()
         assert "Unable to connect" in mock_st.error.call_args[0][0]
 
@@ -609,6 +714,60 @@ class TestHandleChat:
         ):
             from client.app.content.chatbot import _handle_chat
 
-            await _handle_chat("test")
+            await _handle_chat("test", persist=True, thread_id=None)
         mock_st.error.assert_called_once()
         assert "Something broke" in mock_st.error.call_args[0][0]
+
+
+def test_resume_saved_conversation_leaves_incognito():
+    from client.app.content.chatbot import _resume_conversation
+
+    state = _make_state({"persist_chat": False, "private_chat_messages": [{}]})
+    with patch(f"{MODULE}.state", state), patch(f"{MODULE}.api_patch") as api_patch:
+        _resume_conversation("previous-thread")
+
+    api_patch.assert_called_once_with("chat/conversations/previous-thread/resume")
+    assert state["persist_chat"] is True
+    assert "private_chat_messages" not in state
+
+
+@pytest.mark.parametrize(("choice", "persist"), [("new", True), ("incognito", False)])
+def test_conversation_picker_actions_can_be_repeated(choice, persist):
+    from client.app.content.chatbot import _choose_conversation
+
+    state = _make_state({"conversation_picker": choice})
+    with patch(f"{MODULE}.state", state), patch(f"{MODULE}._start_conversation") as start:
+        _choose_conversation("conversation_picker", None)
+
+    start.assert_called_once_with(persist=persist)
+    assert state["conversation_picker"] is None
+
+
+def test_edit_renames_saved_conversation(mock_st):
+    from client.app.content.chatbot import _edit_conversation
+
+    mock_st.form_submit_button.return_value = True
+    mock_st.text_input.return_value = "  Troubleshooting  "
+    with patch(f"{MODULE}.st", mock_st), patch(f"{MODULE}.api_patch") as api_patch:
+        unwrap(_edit_conversation)("previous-thread", "Old name")
+
+    api_patch.assert_called_once_with("chat/conversations/previous-thread", json={"title": "Troubleshooting"})
+    mock_st.rerun.assert_called_once()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_edit_requires_confirmation_to_delete(mock_st, confirmed):
+    from client.app.content.chatbot import _edit_conversation
+
+    mock_st.form_submit_button.return_value = False
+    mock_st.checkbox.return_value = confirmed
+    mock_st.button.return_value = True
+    with patch(f"{MODULE}.st", mock_st), patch(f"{MODULE}.api_delete") as api_delete:
+        unwrap(_edit_conversation)("previous-thread", "Old name")
+
+    if confirmed:
+        api_delete.assert_called_once_with("chat/conversations/previous-thread", timeout=60)
+        mock_st.rerun.assert_called_once()
+    else:
+        api_delete.assert_not_called()
+        mock_st.rerun.assert_not_called()

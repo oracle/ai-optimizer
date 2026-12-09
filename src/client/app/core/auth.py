@@ -33,6 +33,9 @@ def _clear_session() -> None:
     state.pop(_TOKEN_KEY, None)
     state.pop(_PRINCIPAL_KEY, None)
     state.pop("settings", None)
+    state.pop("private_chat_messages", None)
+    state.pop("persist_chat", None)
+    state.pop("editing_conversation", None)
 
 
 def _validate_session() -> bool:

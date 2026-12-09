@@ -9,6 +9,9 @@ from server.app.core.constants import SUPPORTED_EXTENSIONS
 _SUPPORTED_TYPES_DISPLAY = ", ".join(sorted(ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS))
 
 help_dict = {
+    "conversation_picker": """
+        Choose a saved conversation, start a new one, or use Incognito until you refresh or sign out.
+        """,
     "max_input_tokens": """
         Maximum number of tokens (words, sub-words, or characters) the model can consider
         at once when generating a response.   It defines how much prior conversation or text
