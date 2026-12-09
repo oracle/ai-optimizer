@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from oracleagentmemory.apis.message import Message
+from oracleagentmemory.apis.ttl import TimeToLiveAnchor
 from oracleagentmemory.core.dbschemapolicy import SchemaPolicy
 from oracleagentmemory.core.dbsearch import SearchStrategy
 from oracleagentmemory.core.embedders.embedder import Embedder
@@ -48,6 +49,7 @@ class OracleAgentMemory:
         schema_owner: str = ...,
     ) -> None: ...
     async def close_async(self, timeout: float | None = ...) -> None: ...
+    async def wait_for_memory_extraction_async(self, timeout: float | None = ...) -> None: ...
     async def get_thread_async(self, thread_id: str) -> _Thread: ...
     async def list_threads_async(
         self, user_id: str, agent_id: str, *, limit: int | None = ...
@@ -87,6 +89,7 @@ class OracleAgentMemory:
         metadata: dict[str, Any] | None = ...,
         timestamp: str | None = ...,
         ttl_days: int | None = ...,
+        ttl_anchor: TimeToLiveAnchor = ...,
         **store_kwargs: Any,
     ) -> str: ...
     async def delete_thread_async(self, thread_id: str) -> int: ...

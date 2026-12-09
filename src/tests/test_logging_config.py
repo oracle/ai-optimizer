@@ -159,6 +159,15 @@ class TestConfigureLogging:
         assert LOGGER.propagate is False
         assert LOGGER.handlers == logging.getLogger().handlers
 
+    def test_agent_memory_logger_uses_application_configuration(self):
+        """Agent Memory SDK logs should use the production application threshold."""
+        logging_config.configure_logging(log_level="INFO")
+
+        logger = logging.getLogger("oracleagentmemory")
+        assert logger.level == logging.INFO
+        assert logger.propagate is False
+        assert logger.handlers == logging.getLogger().handlers
+
     def test_transformers_helper_keeps_error_threshold(self, monkeypatch):
         """Transformers helper should not lower configured verbosity."""
         calls = []

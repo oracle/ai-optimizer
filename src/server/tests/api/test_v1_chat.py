@@ -15,6 +15,7 @@ import pytest
 from server.app.agent_memory.lifecycle import MemoryStoreRuntimeState
 from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
+    MAX_MEMORY_MESSAGE_CHARS,
     MemoryContext,
     MemoryEmbeddingModel,
     MemoryMessage,
@@ -33,6 +34,14 @@ from server.app.core.settings import _client_store, settings
 from server.tests.conftest import make_test_model_config
 from server.tests.constants import TEST_OLLAMA_MODEL_ID
 from server.tests.runtime.shared_helpers import ollama_available
+
+
+@pytest.mark.unit
+def test_chat_request_rejects_oversized_persisted_message():
+    with pytest.raises(ValueError, match="at most"):
+        chat_endpoint.ChatRequest.model_validate(
+            {"messages": [{"role": "user", "content": "x" * (MAX_MEMORY_MESSAGE_CHARS + 1)}]}
+        )
 
 
 @pytest.fixture

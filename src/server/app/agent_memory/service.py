@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any, NoReturn
 from uuid import UUID, uuid5
 
@@ -24,6 +25,12 @@ from server.app.models.schemas import ModelIdentity
 
 from .lifecycle import AgentMemoryLifecycle, MemoryStoreRuntimeState, _select_oci_profile, get_agent_memory_lifecycle
 from .models import resolve_store_embedding_model
+from .operations import (
+    EXTRACTION_WAIT_TIMEOUT_SECONDS,
+    record_memory_failure,
+    record_memory_measurement,
+    run_memory_operation,
+)
 from .repository import (
     ActiveMemoryThread,
     ActiveThreadConflictError,
@@ -44,6 +51,8 @@ from .repository import (
 from .schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_CONVERSATION_TITLE_LENGTH,
+    MAX_MEMORY_MESSAGE_CHARS,
+    MAX_SAVED_CONVERSATIONS,
     MemoryContext,
     MemoryEmbeddingModel,
     MemoryMessage,
@@ -59,6 +68,7 @@ LOGGER = logging.getLogger(__name__)
 _TURN_ID_NAMESPACE = UUID("1694e15c-ab7c-44c7-936a-7b819bd3bb18")
 _CONTEXT_MAX_RESULTS = 5
 _CONTEXT_TOKEN_BUDGET = 2_000
+_CONTEXT_QUERY_MAX_CHARS = 16_384
 _LONG_TERM_RECORD_TYPES = ["memory", "guideline", "fact", "preference"]
 _TITLE_KEY = "aio_conversation_title"
 
@@ -176,6 +186,11 @@ def _search_result_model(result: Any) -> MemorySearchResult:
         content=str(getattr(result, "content", "") or ""),
         status=getattr(status, "value", None) or (str(status) if status is not None else None),
     )
+
+
+def _require_bounded_message(content: str) -> None:
+    if not content.strip() or len(content) > MAX_MEMORY_MESSAGE_CHARS:
+        raise AgentMemoryConfigurationError("The memory message exceeds the supported size")
 
 
 class AgentMemoryService:
@@ -318,7 +333,7 @@ class AgentMemoryService:
             memory_user_id=self._memory_user_id(context.principal.user_id),
         )
         async with self._operation(scope):
-            await self._thread(scope, ensure_exists=True)
+            await run_memory_operation("history_read", lambda: self._thread(scope, ensure_exists=True))
         return scope
 
     async def list_stores(self, context: AuthContext) -> tuple[MemoryStoreSummary, ...]:
@@ -398,7 +413,11 @@ class AgentMemoryService:
         """Load the authenticated user's current durable conversation in order."""
         try:
             async with self._operation(scope):
-                messages = await (await self._thread(scope)).get_messages_async(start=0, end=None)
+
+                async def load_messages():
+                    return await (await self._thread(scope)).get_messages_async()
+
+                messages = await run_memory_operation("history_read", load_messages)
             return tuple(_message_model(message) for message in messages)
         except Exception as exc:
             self._raise_stable(exc)
@@ -409,8 +428,18 @@ class AgentMemoryService:
         memory_user_id = self._memory_user_id(context.principal.user_id)
         try:
             async with self._end_user_operation(end_user_context):
-                records = await (await self._store_client(memory_store_id)).list_threads_async(
-                    user_id=memory_user_id, agent_id=AGENT_ID, limit=None
+
+                async def load_conversations():
+                    client = await self._store_client(memory_store_id)
+                    return await client.list_threads_async(
+                        user_id=memory_user_id,
+                        agent_id=AGENT_ID,
+                        limit=MAX_SAVED_CONVERSATIONS,
+                    )
+
+                records = await run_memory_operation(
+                    "conversation_list",
+                    load_conversations,
                 )
             conversations = []
             for record in records:
@@ -467,7 +496,11 @@ class AgentMemoryService:
         """Load the SDK's bounded recent window and preserve its durable order."""
         try:
             async with self._operation(scope):
-                messages = await (await self._thread(scope)).get_messages_async()
+
+                async def load_messages():
+                    return await (await self._thread(scope)).get_messages_async()
+
+                messages = await run_memory_operation("history_read", load_messages)
             return tuple(_message_model(message) for message in messages)
         except Exception as exc:
             self._raise_stable(exc)
@@ -482,25 +515,41 @@ class AgentMemoryService:
         eligible_messages = tuple(
             message for message in recent_messages if message.history_enabled and message.role in ("user", "assistant")
         )
+        if len(query) > _CONTEXT_QUERY_MAX_CHARS:
+            raise AgentMemoryConfigurationError("The memory search query exceeds the supported size")
         if not query.strip():
             return MemoryContext(content="", recent_messages=eligible_messages)
         try:
             async with self._operation(scope):
-                results = await (await self._client(scope)).search_async(
-                    query,
-                    user_id=scope.memory_user_id,
-                    agent_id=scope.agent_id,
-                    thread_id=None,
-                    exact_user_match=True,
-                    exact_agent_match=True,
-                    exact_thread_match=False,
-                    record_types=_LONG_TERM_RECORD_TYPES,
-                    max_results=_CONTEXT_MAX_RESULTS,
-                    token_budget=_CONTEXT_TOKEN_BUDGET,
-                    include_invalid_results=False,
+
+                async def search():
+                    client = await self._client(scope)
+                    return await client.search_async(
+                        query,
+                        user_id=scope.memory_user_id,
+                        agent_id=scope.agent_id,
+                        thread_id=None,
+                        exact_user_match=True,
+                        exact_agent_match=True,
+                        exact_thread_match=False,
+                        record_types=_LONG_TERM_RECORD_TYPES,
+                        max_results=_CONTEXT_MAX_RESULTS,
+                        token_budget=_CONTEXT_TOKEN_BUDGET,
+                        include_invalid_results=False,
+                    )
+
+                results = await run_memory_operation(
+                    "search",
+                    search,
                 )
-            normalized = tuple(_search_result_model(result) for result in results)
-            content = OracleContextCard(summary="", relevant_results=results).content
+            started = monotonic()
+            try:
+                normalized = tuple(_search_result_model(result) for result in results)
+                content = OracleContextCard(summary="", relevant_results=results).content
+            except BaseException as exc:
+                record_memory_failure("context_generation", error=exc, started=started)
+                raise
+            record_memory_measurement("context_generation", result_count=len(normalized), started=started)
             return MemoryContext(
                 content=content,
                 recent_messages=eligible_messages,
@@ -522,6 +571,8 @@ class AgentMemoryService:
         history: tuple[MemoryMessage, ...] | None = None,
     ) -> tuple[str, str]:
         """Append one successful user/assistant pair with deterministic identifiers."""
+        _require_bounded_message(user_content)
+        _require_bounded_message(assistant_content)
         user_message_id = str(uuid5(_TURN_ID_NAMESPACE, f"{scope.active_thread.thread_id}:{turn_id}:user"))
         assistant_message_id = str(uuid5(_TURN_ID_NAMESPACE, f"{scope.active_thread.thread_id}:{turn_id}:assistant"))
         expected = {
@@ -582,12 +633,12 @@ class AgentMemoryService:
 
         try:
             if history is None:
-                await append()
+                await run_memory_operation("turn_write", append)
             else:
                 self._require_scope(scope)
                 async with self._lifecycle.metadata_pool.acquire() as conn:
                     await lock_active_thread(conn, scope.active_thread)
-                    await append()
+                    await run_memory_operation("turn_write", append)
             return user_message_id, assistant_message_id
         except Exception as exc:
             self._raise_stable(exc)
@@ -700,7 +751,16 @@ class AgentMemoryService:
                         await self._saved_thread(scope, resume_thread_id or scope.active_thread.thread_id)
                         if delete_current:
                             client = await self._client(scope)
-                            if not await client.delete_thread_async(scope.active_thread.thread_id):
+                            await run_memory_operation(
+                                "extraction_wait",
+                                lambda: client.wait_for_memory_extraction_async(EXTRACTION_WAIT_TIMEOUT_SECONDS),
+                                timeout=EXTRACTION_WAIT_TIMEOUT_SECONDS + 1,
+                            )
+                            deleted = await run_memory_operation(
+                                "deletion",
+                                lambda: client.delete_thread_async(scope.active_thread.thread_id),
+                            )
+                            if not deleted:
                                 raise AgentMemoryDeletionError("The conversation could not be deleted")
                             await delete_pending_turns_for_thread(
                                 conn,
@@ -740,9 +800,15 @@ class AgentMemoryService:
 
         async def delete_from_store(store_id: str) -> None:
             async with self._lifecycle.deletion_client(store_id) as client:
-                # The SDK waits for earlier extraction accepted by this client
-                # and raises TimeoutError before deleting when that wait expires.
-                await client.delete_user_async(scope.memory_user_id, cascade=True)
+                await run_memory_operation(
+                    "extraction_wait",
+                    lambda: client.wait_for_memory_extraction_async(EXTRACTION_WAIT_TIMEOUT_SECONDS),
+                    timeout=EXTRACTION_WAIT_TIMEOUT_SECONDS + 1,
+                )
+                await run_memory_operation(
+                    "deletion",
+                    lambda: client.delete_user_async(scope.memory_user_id, cascade=True),
+                )
 
         try:
             store_ids = [state.config.memory_store_id for state in self._lifecycle.stores]

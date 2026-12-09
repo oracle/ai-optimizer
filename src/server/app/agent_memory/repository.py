@@ -47,6 +47,14 @@ class RetentionReadiness:
 
 
 @dataclass(frozen=True)
+class MemoryStorageUsage:
+    """Aggregate Agent Memory schema footprint without record contents."""
+
+    segment_count: int
+    bytes_allocated: int
+
+
+@dataclass(frozen=True)
 class PendingMemoryTurn:
     """A completed turn awaiting idempotent Agent Memory persistence."""
 
@@ -155,6 +163,41 @@ async def inspect_retention_readiness(conn: oracledb.AsyncConnection) -> Retenti
         logical_expiry_available=True,
         physical_purge_available=any(str(row[0]).upper() == "TRUE" for row in rows or []),
     )
+
+
+async def inspect_memory_storage_usage(conn: oracledb.AsyncConnection) -> MemoryStorageUsage:
+    """Return aggregate bytes for Agent Memory-managed and application metadata segments."""
+    rows = await execute_sql(
+        conn,
+        "WITH memory_prefixes AS ("
+        "  SELECT SUBSTR(table_name, 1, LENGTH(table_name) - LENGTH('MEMORY')) AS prefix "
+        "  FROM user_tab_columns GROUP BY table_name HAVING "
+        "    COUNT(DISTINCT CASE WHEN column_name IN ('RECORD_ID', 'MEMORY_TYPE', 'EXPIRES_AT') "
+        "      THEN column_name END) = 3"
+        "), memory_tables AS ("
+        "  SELECT tables.table_name FROM user_tables tables JOIN memory_prefixes prefixes ON "
+        "    tables.table_name IN ("
+        "      prefixes.prefix || 'ORACLEAGENTMEMORY_SCHEMA_META', prefixes.prefix || 'THREAD', "
+        "      prefixes.prefix || 'ACTOR_PROFILE', prefixes.prefix || 'MESSAGE', "
+        "      prefixes.prefix || 'DOCUMENT', prefixes.prefix || 'MEMORY', "
+        "      prefixes.prefix || 'THREAD_SUMMARY', prefixes.prefix || 'MEMORY_LINK', "
+        "      prefixes.prefix || 'RECORD_CHUNKS'"
+        "    )"
+        "  UNION SELECT table_name FROM user_tables "
+        "    WHERE SUBSTR(table_name, 1, 11) = 'AIO_MEMORY_' "
+        "       OR SUBSTR(table_name, 1, 13) = 'AGENT_MEMORY_'"
+        "), memory_segments AS ("
+        "  SELECT table_name AS segment_name FROM memory_tables "
+        "  UNION SELECT index_name FROM user_indexes JOIN memory_tables USING (table_name) "
+        "  UNION SELECT segment_name FROM user_lobs JOIN memory_tables USING (table_name) "
+        "  UNION SELECT index_name FROM user_lobs JOIN memory_tables USING (table_name)"
+        ") SELECT COUNT(DISTINCT segments.segment_name), COALESCE(SUM(segments.bytes), 0) "
+        "FROM user_segments segments JOIN memory_segments memory "
+        "ON memory.segment_name = segments.segment_name",
+        max_rows=1,
+    )
+    count, allocated = rows[0] if rows else (0, 0)
+    return MemoryStorageUsage(segment_count=int(count), bytes_allocated=int(allocated))
 
 
 def _active_thread_from_row(row: tuple) -> ActiveMemoryThread:

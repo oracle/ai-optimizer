@@ -22,10 +22,16 @@ from server.app.agent_memory.repository import (
     MemoryStoreMetadataConflictError,
     PendingMemoryTurn,
 )
-from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryStoreConfig, default_memory_store
+from server.app.agent_memory.schemas import (
+    DEFAULT_MEMORY_STORE_ID,
+    MAX_MEMORY_MESSAGE_CHARS,
+    MemoryStoreConfig,
+    default_memory_store,
+)
 from server.app.agent_memory.security import memory_end_user_name
 from server.app.agent_memory.service import (
     AGENT_ID,
+    AgentMemoryConfigurationError,
     AgentMemoryConflictError,
     AgentMemoryConversationNotFoundError,
     AgentMemoryDeletionError,
@@ -124,6 +130,30 @@ async def test_scope_from_another_service_is_rejected():
 
     with pytest.raises(AgentMemoryForbiddenError, match="scope"):
         await second.load_visible_history(scope)
+
+
+@pytest.mark.unit
+async def test_completed_turn_rejects_oversized_content_before_sdk_work():
+    context = _auth_context()
+    client = MagicMock()
+    service = AgentMemoryService(_lifecycle(MagicMock(), client))
+    scope = MemoryScope.create(
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        active_thread=_active_thread(context.principal.user_id),
+        seal=service._scope_seal,
+        end_user_security_context=None,
+    )
+
+    with pytest.raises(AgentMemoryConfigurationError, match="supported size"):
+        await service.append_completed_turn(
+            scope,
+            turn_id=uuid4(),
+            user_content="x" * (MAX_MEMORY_MESSAGE_CHARS + 1),
+            assistant_content="answer",
+        )
+
+    client.get_thread_async.assert_not_called()
 
 
 @pytest.mark.unit
@@ -433,6 +463,7 @@ async def test_failed_conversation_delete_does_not_rotate_active_thread():
     client.get_thread_async = AsyncMock(
         return_value=SimpleNamespace(user_id=str(context.principal.user_id), agent_id=AGENT_ID)
     )
+    client.wait_for_memory_extraction_async = AsyncMock()
     client.delete_thread_async = AsyncMock(side_effect=TimeoutError)
     service = AgentMemoryService(_lifecycle(MagicMock(), client))
     scope = MemoryScope.create(
@@ -457,6 +488,7 @@ async def test_failed_conversation_delete_does_not_rotate_active_thread():
 async def test_user_delete_timeout_preserves_application_memory_state():
     context = _auth_context()
     client = MagicMock()
+    client.wait_for_memory_extraction_async = AsyncMock()
     client.delete_user_async = AsyncMock(side_effect=TimeoutError)
     lifecycle = _lifecycle(MagicMock(), client)
 

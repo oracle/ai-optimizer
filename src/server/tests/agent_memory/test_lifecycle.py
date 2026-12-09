@@ -1,11 +1,15 @@
 """Tests for Agent Memory managed-schema and client lifecycle."""
 
 import asyncio
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import oracledb
 import pytest
+from oracleagentmemory.apis.ttl import TimeToLiveAnchor
 from pydantic import SecretStr
 
 from server.app.agent_memory.lifecycle import (
@@ -19,8 +23,11 @@ from server.app.agent_memory.lifecycle import (
 )
 from server.app.agent_memory.repository import (
     ActiveThreadConflictError,
+    MemoryStorageUsage,
     RetentionReadiness,
     get_or_create_active_thread,
+    inspect_memory_storage_usage,
+    inspect_retention_readiness,
     rotate_active_thread,
 )
 from server.app.agent_memory.schemas import (
@@ -56,6 +63,7 @@ def test_keyword_client_construction_uses_explicit_strategy_and_policy():
     assert kwargs["embedder"] is None
     assert kwargs["search_strategy"].value == "keyword"
     assert kwargs["memory_extraction_config"].extract_memories is False
+    assert kwargs["memory_extraction_config"].memory_extraction_token_limit == 8192
 
 
 @pytest.mark.unit
@@ -102,6 +110,11 @@ async def test_start_creates_default_store_before_persisting_metadata():
             "server.app.agent_memory.lifecycle.inspect_retention_readiness",
             new_callable=AsyncMock,
             return_value=RetentionReadiness(True, False),
+        ),
+        patch(
+            "server.app.agent_memory.lifecycle.inspect_memory_storage_usage",
+            new_callable=AsyncMock,
+            return_value=MemoryStorageUsage(4, 8192),
         ),
     ):
         await lifecycle.start([], [])
@@ -360,5 +373,129 @@ async def test_default_keyword_store_is_repeatable_and_shared_across_instances(c
         )
         assert any(result.content == phrase for result in results)
     finally:
+        await close_agent_memory()
+        await close_pool(core.pool)
+
+
+@pytest.mark.integration
+@pytest.mark.db
+async def test_real_store_filters_expired_records_and_managed_job_purges_them(configure_db_env):
+    """Logical expiry is immediate and the enabled managed job removes the physical row."""
+    del configure_db_env
+    core = make_core_db_config()
+    memory_user_id = f"retention-{uuid4()}"
+    expired_memory_id = str(uuid4())
+    live_memory_id = str(uuid4())
+    expired_phrase = f"expired retention phrase {uuid4()}"
+    live_phrase = f"live retention phrase {uuid4()}"
+    lifecycle = None
+    try:
+        await init_core_database(core)
+        assert core.pool is not None
+        lifecycle = await initialize_agent_memory(core, [], [])
+        client = lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
+
+        await client.add_memory_async(
+            live_phrase,
+            memory_id=live_memory_id,
+            user_id=memory_user_id,
+            agent_id="AI_OPTIMIZER",
+        )
+        await client.add_memory_async(
+            expired_phrase,
+            memory_id=expired_memory_id,
+            user_id=memory_user_id,
+            agent_id="AI_OPTIMIZER",
+            timestamp=(datetime.now(timezone.utc) - timedelta(days=3)).isoformat(),
+            ttl_days=1,
+            ttl_anchor=TimeToLiveAnchor.TIMESTAMP,
+        )
+
+        live_results = await client.search_async(
+            live_phrase,
+            user_id=memory_user_id,
+            agent_id="AI_OPTIMIZER",
+            exact_user_match=True,
+            exact_agent_match=True,
+            record_types=["memory"],
+            max_results=5,
+        )
+        expired_results = await client.search_async(
+            expired_phrase,
+            user_id=memory_user_id,
+            agent_id="AI_OPTIMIZER",
+            exact_user_match=True,
+            exact_agent_match=True,
+            record_types=["memory"],
+            max_results=5,
+        )
+        assert any(result.id == live_memory_id for result in live_results)
+        assert all(result.id != expired_memory_id for result in expired_results)
+
+        async with core.pool.acquire() as conn:
+            readiness = await inspect_retention_readiness(conn)
+            usage = await inspect_memory_storage_usage(conn)
+            assert readiness.logical_expiry_available is True
+            assert readiness.physical_purge_available is True
+            assert usage.segment_count > 0
+            assert usage.bytes_allocated > 0
+            application_only_usage = await execute_sql(
+                conn,
+                "SELECT COUNT(DISTINCT segment_name), COALESCE(SUM(bytes), 0) FROM user_segments "
+                "WHERE SUBSTR(segment_name, 1, 11) = 'AIO_MEMORY_' "
+                "OR SUBSTR(segment_name, 1, 13) = 'AGENT_MEMORY_'",
+                max_rows=1,
+            )
+            assert application_only_usage is not None
+            assert usage.segment_count > int(application_only_usage[0][0])
+            assert usage.bytes_allocated > int(application_only_usage[0][1])
+
+            memory_table_rows = await execute_sql(
+                conn,
+                "SELECT table_name FROM user_tab_columns GROUP BY table_name HAVING "
+                "COUNT(DISTINCT CASE WHEN column_name IN ('RECORD_ID', 'MEMORY_TYPE', 'EXPIRES_AT') "
+                "THEN column_name END) = 3",
+            )
+            assert memory_table_rows is not None
+            assert len(memory_table_rows) == 1
+            memory_table = oracledb.enquote_name(str(memory_table_rows[0][0]))
+            expiration_rows = await execute_sql(
+                conn,
+                f"SELECT record_id, expires_at FROM {memory_table} "
+                "WHERE record_id IN (:live_memory_id, :expired_memory_id) ORDER BY record_id",
+                {"live_memory_id": live_memory_id, "expired_memory_id": expired_memory_id},
+            )
+            assert expiration_rows is not None
+            expirations = {record_id: expires_at for record_id, expires_at in expiration_rows}
+            assert expirations[live_memory_id] is None
+            assert expirations[expired_memory_id] is not None
+
+            job_rows = await execute_sql(
+                conn,
+                "SELECT job_name, enabled FROM user_scheduler_jobs "
+                "WHERE comments = 'OracleAgentMemory expired-record purge'",
+                max_rows=1,
+            )
+            assert job_rows is not None
+            assert len(job_rows) == 1
+            job_name, enabled = job_rows[0]
+            assert enabled == "TRUE"
+            await execute_sql(
+                conn,
+                "BEGIN DBMS_SCHEDULER.RUN_JOB(job_name => :job_name, use_current_session => TRUE); END;",
+                {"job_name": job_name},
+                ignored_error_codes=frozenset(),
+            )
+            remaining = await execute_sql(
+                conn,
+                f"SELECT COUNT(*) FROM {memory_table} WHERE record_id = :record_id",
+                {"record_id": expired_memory_id},
+                max_rows=1,
+            )
+            assert remaining == [(0,)]
+    finally:
+        if lifecycle is not None:
+            with suppress(Exception):
+                await lifecycle.get_client(DEFAULT_MEMORY_STORE_ID).delete_user_async(memory_user_id, cascade=True)
         await close_agent_memory()
         await close_pool(core.pool)

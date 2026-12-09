@@ -13,6 +13,7 @@ from server.app.agent_memory.repository import (
     delete_pending_turn,
     get_last_active_memory_store,
     get_or_create_active_thread,
+    inspect_memory_storage_usage,
     inspect_retention_readiness,
     list_memory_stores,
     list_pending_turns,
@@ -135,6 +136,21 @@ async def test_retention_readiness_reports_managed_purge_job(rows, available):
 
     assert readiness.logical_expiry_available is True
     assert readiness.physical_purge_available is available
+
+
+@pytest.mark.unit
+async def test_storage_usage_reports_only_aggregate_segment_metrics():
+    with patch(
+        "server.app.agent_memory.repository.execute_sql",
+        new_callable=AsyncMock,
+        return_value=[(7, 16384)],
+    ) as execute:
+        usage = await inspect_memory_storage_usage(MagicMock())
+
+    assert usage.segment_count == 7
+    assert usage.bytes_allocated == 16384
+    assert execute.await_args is not None
+    assert "user_segments" in execute.await_args.args[1]
 
 
 @pytest.mark.unit

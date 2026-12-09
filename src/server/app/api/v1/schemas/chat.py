@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_CONVERSATION_TITLE_LENGTH,
+    MAX_MEMORY_MESSAGE_CHARS,
     MAX_MEMORY_STORE_ID_LENGTH,
 )
 from server.app.models.grading import GradeOutcome
@@ -88,8 +89,8 @@ class MemoryStoreCreate(BaseModel):
 class ChatMessage(BaseModel):
     """A single chat message."""
 
-    role: str
-    content: str
+    role: Annotated[str, StringConstraints(min_length=1, max_length=16)]
+    content: Annotated[str, StringConstraints(min_length=1, max_length=MAX_MEMORY_MESSAGE_CHARS)]
 
 
 class ChatRequest(ChatConversation):
@@ -108,22 +109,19 @@ class ChatRequest(ChatConversation):
     }
 
     model: Optional[str] = None
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(min_length=1, max_length=MAX_PRIVATE_HISTORY_MESSAGES)
     persist: bool = True
 
     @model_validator(mode="after")
     def _validate_conversation(self) -> "ChatRequest":
+        if sum(len(message.content) for message in self.messages) > MAX_PRIVATE_HISTORY_CHARS:
+            raise ValueError("Conversation exceeds the content character limit")
         if self.persist:
             if self.memory_store_id != DEFAULT_MEMORY_STORE_ID and self.thread_id is None:
                 raise ValueError("Start a conversation in the selected memory store first")
         else:
             if self.thread_id is not None or self.memory_store_id != DEFAULT_MEMORY_STORE_ID:
                 raise ValueError("A non-persistent conversation cannot select a memory thread or store")
-            if (
-                len(self.messages) > MAX_PRIVATE_HISTORY_MESSAGES
-                or sum(len(message.content) for message in self.messages) > MAX_PRIVATE_HISTORY_CHARS
-            ):
-                raise ValueError("Non-persistent conversation exceeds the message or character limit")
             if len(self.messages) % 2 != 1 or any(
                 message.role != ("assistant" if index % 2 else "user") or not message.content.strip()
                 for index, message in enumerate(self.messages)

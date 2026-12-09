@@ -36,6 +36,57 @@ AI Optimizer initializes Agent Memory in the required application database durin
 
 The application schema includes `AIO_MEMORY_STORES` for store metadata and `AIO_MEMORY_ACTIVE_THREADS` for active-thread pointers shared across Server instances. Agent Memory creates and maintains the store-specific tables, indexes, procedures, graph, trigger, and cleanup jobs. Managed objects for the built-in store use the internal ID `AIO_MEMORY_DEF`.
 
+### Retention and operations
+
+The initial retention policy keeps Agent Memory records indefinitely. It is a product default, not a user setting, and the API does not accept per-record expiry values. If a future application operation creates an expiring record, Agent Memory excludes it as soon as it expires. The managed purge job then reclaims the physical storage. Startup reports `purge_job_enabled`, the number of Agent Memory schema segments, and their allocated bytes without reading or logging record contents.
+
+Deleting a source message alone would not establish that summaries or memories derived from it were also removed. Use **Forget conversation** to remove a thread and its derived thread data, or **Forget all memory** for the complete authenticated-user cleanup guarantee. Agent Memory is contextual input only; application settings, access decisions, and business data continue to come from their authoritative stores.
+
+Operators can check cleanup readiness and aggregate growth with the application schema owner:
+
+```sql
+SELECT enabled, state, last_start_date, next_run_date
+FROM user_scheduler_jobs
+WHERE comments = 'OracleAgentMemory expired-record purge';
+
+WITH memory_prefixes AS (
+  SELECT SUBSTR(table_name, 1, LENGTH(table_name) - LENGTH('MEMORY')) AS prefix
+  FROM user_tab_columns
+  GROUP BY table_name
+  HAVING COUNT(DISTINCT CASE
+    WHEN column_name IN ('RECORD_ID', 'MEMORY_TYPE', 'EXPIRES_AT') THEN column_name
+  END) = 3
+), memory_tables AS (
+  SELECT tables.table_name
+  FROM user_tables tables
+  JOIN memory_prefixes prefixes ON tables.table_name IN (
+    prefixes.prefix || 'ORACLEAGENTMEMORY_SCHEMA_META', prefixes.prefix || 'THREAD',
+    prefixes.prefix || 'ACTOR_PROFILE', prefixes.prefix || 'MESSAGE',
+    prefixes.prefix || 'DOCUMENT', prefixes.prefix || 'MEMORY',
+    prefixes.prefix || 'THREAD_SUMMARY', prefixes.prefix || 'MEMORY_LINK',
+    prefixes.prefix || 'RECORD_CHUNKS'
+  )
+  UNION
+  SELECT table_name
+  FROM user_tables
+  WHERE SUBSTR(table_name, 1, 11) = 'AIO_MEMORY_'
+     OR SUBSTR(table_name, 1, 13) = 'AGENT_MEMORY_'
+), memory_segments AS (
+  SELECT table_name AS segment_name FROM memory_tables
+  UNION SELECT index_name FROM user_indexes JOIN memory_tables USING (table_name)
+  UNION SELECT segment_name FROM user_lobs JOIN memory_tables USING (table_name)
+  UNION SELECT index_name FROM user_lobs JOIN memory_tables USING (table_name)
+)
+SELECT COUNT(DISTINCT segments.segment_name) AS segment_count,
+       SUM(segments.bytes) AS allocated_bytes
+FROM user_segments segments
+JOIN memory_segments memory ON memory.segment_name = segments.segment_name;
+```
+
+Alert on sustained allocated-byte growth and on a missing, disabled, or failing purge job. When physical purge is unavailable, expired records remain logically excluded but continue to occupy storage. Restore the documented Agent Memory scheduler privileges or job, verify it becomes enabled, and restart the Server to refresh startup diagnostics. Do not edit managed tables or indexes directly. If initialization fails, use the logged `phase` and exception category to identify the operation, restore the schema from a verified backup when needed, and restart; the Server intentionally remains unready rather than switching to another history store.
+
+SDK operations are bounded per Server process: at most 16 run concurrently, ordinary phases time out after 30 seconds, extraction waits time out after 30 seconds, searches return at most five results within 2,000 tokens, and extraction input is capped at 8,192 tokens. Chat requests accept at most 41 messages, 65,536 total content characters, and 65,536 characters in one message. Saved-conversation listings return at most 100 threads. Operational logs identify initialization, history reads, context generation, search, writes, extraction waits, and deletion with outcome, latency, and result count; they do not attach prompts, memory text, user identifiers, credentials, tokens, or database row values.
+
 ## Database Configuration
 
 How you provide the required Oracle AI Database connection depends on how you run the AI Optimizer.

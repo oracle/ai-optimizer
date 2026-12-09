@@ -34,7 +34,15 @@ from server.app.oci.schemas import OciProfileConfig
 
 from .capabilities import inspect_vector_capability
 from .models import MemoryStoreModelUnavailableError, resolve_store_embedding_model
-from .repository import RetentionReadiness, inspect_retention_readiness, list_memory_stores, register_memory_store
+from .operations import INITIALIZATION_TIMEOUT_SECONDS, run_memory_operation
+from .repository import (
+    MemoryStorageUsage,
+    RetentionReadiness,
+    inspect_memory_storage_usage,
+    inspect_retention_readiness,
+    list_memory_stores,
+    register_memory_store,
+)
 from .schemas import MemoryStoreConfig, default_memory_store
 from .security import MemorySecurityConfig, memory_end_user_name
 
@@ -42,7 +50,7 @@ LOGGER = logging.getLogger(__name__)
 _OCI_CUSTOM_ENDPOINT_PREFIX = "ocid1.generativeaiendpoint"
 _SHUTDOWN_TIMEOUT_SECONDS = 30.0
 _RETENTION = MemoryRetentionConfig(default_ttl_days=None, max_ttl_days=None)
-_EXTRACTION = MemoryExtractionConfig(extract_memories=False)
+_EXTRACTION = MemoryExtractionConfig(extract_memories=False, memory_extraction_token_limit=8_192)
 _END_USER_GRANT_CACHE_SIZE = 256
 
 
@@ -150,6 +158,7 @@ class AgentMemoryLifecycle:
         self._accepting = False
         self._lock = asyncio.Lock()
         self.retention_readiness = RetentionReadiness(True, False)
+        self.storage_usage = MemoryStorageUsage(0, 0)
 
     @property
     def stores(self) -> tuple[MemoryStoreRuntimeState, ...]:
@@ -313,8 +322,17 @@ class AgentMemoryLifecycle:
             raise RuntimeError("The default Agent Memory store is unavailable")
         async with self._metadata_pool.acquire() as conn:
             self.retention_readiness = await inspect_retention_readiness(conn)
+            self.storage_usage = await inspect_memory_storage_usage(conn)
         self._accepting = True
-        LOGGER.info("Agent Memory initialized with %d store(s)", len(self._states))
+        LOGGER.info(
+            "Agent Memory initialized stores=%d purge_job_enabled=%s segment_count=%d allocated_bytes=%d",
+            len(self._states),
+            self.retention_readiness.physical_purge_available,
+            self.storage_usage.segment_count,
+            self.storage_usage.bytes_allocated,
+        )
+        if not self.retention_readiness.physical_purge_available:
+            LOGGER.warning("Agent Memory managed purge job is unavailable")
 
     async def create_store(
         self,
@@ -401,7 +419,11 @@ async def initialize_agent_memory(
         core_db.pool, memory_pool, runtime_pool=runtime_pool, owner=core_db.username, security=security
     )
     try:
-        await lifecycle.start(model_configs, oci_profiles)
+        await run_memory_operation(
+            "initialization",
+            lambda: lifecycle.start(model_configs, oci_profiles),
+            timeout=INITIALIZATION_TIMEOUT_SECONDS,
+        )
     except Exception:
         await lifecycle.close()
         raise
