@@ -37,9 +37,16 @@ flowchart TD
 
 ## Grading outcomes
 
-The grading tool accepts only a complete `yes` or `no` model reply, ignoring
-case and surrounding whitespace. Explanations, quoted decisions, JSON, mixed
-decisions and other output are not interpreted as a relevance decision.
+The grading tool accepts a complete `yes` or `no` model reply, ignoring case
+and surrounding whitespace. A decision may have matching single or double quotes
+and at most one terminal punctuation character (`.`, `!`, or `?`), either inside
+the quotes or after the closing quote. For example, `Yes.`, `"yes"`, `no!`,
+`"Yes."` and `"no"!` are accepted and normalized to `yes` or `no`.
+
+The whole reply must match this bounded format. Explanations, JSON, mixed
+decisions, mismatched quotes, repeated punctuation and substrings such as
+`yesterday` are not interpreted as a relevance decision. An invalid reply returns
+`invalid_response`; the grading tool does not make a corrective retry.
 
 `optimizer_vs_grade` returns `status`, a nullable `relevant` value,
 `grading_performed`, document count and `formatted_documents`:

@@ -8,6 +8,7 @@ MCP tool: Document Grading for vector search results.
 
 import json
 import logging
+import re
 from typing import Literal, Union
 
 from server.app.auth.workspace import mcp_workspace_key
@@ -21,6 +22,16 @@ from server.app.runtime.langgraph.adapters.litellm import ainvoke_text_from_spec
 from .schemas import get_oci_profile
 
 LOGGER = logging.getLogger(__name__)
+
+# Match the whole reply and allow at most one punctuation character, inside or outside quotes.
+_GRADE_DECISION = re.compile(
+    r"""(?:
+        (?P<bare>yes|no)[.!?]?
+        | (?P<quote>["'])(?P<quoted>yes|no)
+          (?:[.!?](?P=quote)|(?P=quote)[.!?]?)
+    )""",
+    re.VERBOSE,
+)
 
 
 class GradingFailure(Exception):
@@ -41,7 +52,7 @@ def _format_documents(documents: list[dict]) -> str:
 
 
 async def _grade_documents_with_llm(question: str, documents_str: str, spec: LiteLlmModelSpec) -> Literal["yes", "no"]:
-    """Accept only a complete binary reply, allowing case and surrounding whitespace."""
+    """Accept a complete binary reply with bounded quote and punctuation decoration."""
     prompt_cfg = find_prompt("optimizer_vs-grade")
     if not prompt_cfg:
         raise GradingFailure("missing_prompt")
@@ -53,9 +64,11 @@ async def _grade_documents_with_llm(question: str, documents_str: str, spec: Lit
         reply = await ainvoke_text_from_spec(spec, formatted_prompt, disable_reasoning=True)
     except Exception:
         raise GradingFailure("service_error") from None
-    if not isinstance(reply, str) or reply.strip().lower() not in ("yes", "no"):
+    match = _GRADE_DECISION.fullmatch(reply.strip().lower()) if isinstance(reply, str) else None
+    if match is None:
         raise GradingFailure("invalid_response")
-    return "yes" if reply.strip().lower() == "yes" else "no"
+    decision = match.group("bare") or match.group("quoted")
+    return "yes" if decision == "yes" else "no"
 
 
 async def _vs_grade_impl(

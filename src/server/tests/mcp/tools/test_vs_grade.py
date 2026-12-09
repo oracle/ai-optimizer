@@ -3,7 +3,7 @@
 
 import json
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastmcp.tools.function_tool import FunctionTool
@@ -19,17 +19,15 @@ _SPEC = MagicMock(name="LiteLlmModelSpec")
 
 
 def _response(monkeypatch, value):
-    async def invoke(*args, **kwargs):
-        return value
-
+    invoke = AsyncMock(return_value=value)
     monkeypatch.setattr(vs_grade, "ainvoke_text_from_spec", invoke)
+    return invoke
 
 
 def _error(monkeypatch, error):
-    async def invoke(*args, **kwargs):
-        raise error
-
+    invoke = AsyncMock(side_effect=error)
     monkeypatch.setattr(vs_grade, "ainvoke_text_from_spec", invoke)
+    return invoke
 
 
 def _enabled(configure_ll_model, prompt_config_factory):
@@ -38,11 +36,37 @@ def _enabled(configure_ll_model, prompt_config_factory):
     prompt_config_factory("optimizer_vs-grade", "Question: {question}\nDocs: {documents}")
 
 
-@pytest.mark.parametrize("reply, decision", [("yes", "yes"), (" No \n", "no"), ("YES", "yes")])
-async def test_exact_binary_decisions(reply, decision, configure_ll_model, prompt_config_factory, monkeypatch):
+@pytest.mark.parametrize(
+    "reply, decision",
+    [
+        ("yes", "yes"),
+        (" No \n", "no"),
+        ("YES", "yes"),
+        ("Yes.", "yes"),
+        ("no!", "no"),
+        ("yes?", "yes"),
+        ('"yes"', "yes"),
+        ("'NO'", "no"),
+        ('"Yes."', "yes"),
+        ("'no!'", "no"),
+        ('"yes?"', "yes"),
+        ("'no.'", "no"),
+        ('"yes!"', "yes"),
+        ("'no?'", "no"),
+        ('"yes".', "yes"),
+        ("'no'!", "no"),
+        ('"yes"?', "yes"),
+        ("'no'.", "no"),
+        ('"yes"!', "yes"),
+        ("'no'?", "no"),
+        (' \t"YES."\n', "yes"),
+    ],
+)
+async def test_bounded_binary_decisions(reply, decision, configure_ll_model, prompt_config_factory, monkeypatch):
     _enabled(configure_ll_model, prompt_config_factory)
-    _response(monkeypatch, reply)
+    invoke = _response(monkeypatch, reply)
     result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    invoke.assert_awaited_once()
     assert result.status == "success"
     assert result.relevant == decision
     assert result.grading_performed is True
@@ -58,8 +82,26 @@ async def test_exact_binary_decisions(reply, decision, configure_ll_model, promp
         "not relevant",
         "yes or no",
         "no, yes",
-        "Yes.",
-        '"yes"',
+        "Yes, because the passage answers the question",
+        "The answer is no",
+        "yes/no",
+        "Yes..",
+        "no!?",
+        '"yes."!',
+        "'no!'?",
+        '"yes',
+        'yes"',
+        "'no",
+        "no'",
+        "\"yes'",
+        "'no\"",
+        '""yes""',
+        '" yes "',
+        "yes .",
+        "yes,",
+        "no:",
+        "(yes)",
+        "yeſ",
         '{"relevant":"yes"}',
         "```yes```",
         "",
@@ -77,8 +119,9 @@ async def test_malformed_reply_is_not_a_decision(
     caplog,
 ):
     _enabled(configure_ll_model, prompt_config_factory)
-    _response(monkeypatch, reply)
+    invoke = _response(monkeypatch, reply)
     result = await vs_grade._vs_grade_impl("private question", [{"page_content": "private passage"}])
+    invoke.assert_awaited_once()
     assert result == grade_error("invalid_response", 1)
     assert result.relevant is None and result.grading_performed is False
     assert "private question" not in caplog.text and "private passage" not in caplog.text
@@ -100,8 +143,9 @@ async def test_service_failure_is_not_irrelevance(
     caplog,
 ):
     _enabled(configure_ll_model, prompt_config_factory)
-    _error(monkeypatch, error)
+    invoke = _error(monkeypatch, error)
     result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    invoke.assert_awaited_once()
     assert result == grade_error("service_error", 1)
     assert "private service detail" not in caplog.text
     assert "private service detail" not in result.model_dump_json()
