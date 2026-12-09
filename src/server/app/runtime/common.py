@@ -18,6 +18,7 @@ from server.app.agentspec.adapters.mcp import fetch_mcp_prompt
 from server.app.api.v1.schemas.chat import SqlMetadata, TokenUsage, VsMetadata
 from server.app.core.schemas import TOOL_NL2SQL, TOOL_VECSEARCH
 from server.app.mcp.prompts.registry import require_factory_text
+from server.app.models.grading import GradeOutcome, VectorGradeResponse, grade_error
 
 LOGGER = logging.getLogger(__name__)
 
@@ -192,26 +193,31 @@ def _sum_token_usage(*usages: Optional[TokenUsage]) -> Optional[TokenUsage]:
     return total if found else None
 
 
-def parse_grade_relevant(raw: Any) -> str:
-    """Extract the grading decision from a grade_relevant output value.
+def parse_grade_outcome(raw: Any) -> GradeOutcome:
+    """Read a structured grade result or an exact legacy decision without defaulting yes."""
+    try:
+        if isinstance(raw, str):
+            token = raw.strip().lower()
+            if token in ("yes", "no"):
+                return GradeOutcome(status="success", relevant=token, grading_performed=True)
+            if token == "grading_disabled":
+                return GradeOutcome(status="skipped", skip_reason="grading_disabled")
+            raw = json.loads(raw)
+        if isinstance(raw, list):
+            if len(raw) != 1 or not isinstance(raw[0], dict) or raw[0].get("type") != "text":
+                raise ValueError("Unsupported grading content blocks")
+            raw = json.loads(raw[0]["text"])
+        if isinstance(raw, dict) and raw.get("isError"):
+            raise ValueError("Grading tool returned an error")
+        result = VectorGradeResponse.model_validate(raw)
+        return GradeOutcome.model_validate(result.model_dump())
+    except (ValueError, TypeError, KeyError):
+        return GradeOutcome.model_validate(grade_error("invalid_result").model_dump())
 
-    The value may be a VectorGradeResponse JSON string (when grade is
-    enabled) or a plain default string ``"yes"`` (when grade is disabled).
-    Returns ``"yes"`` or ``"no"``.
-    """
-    if raw is None:
-        return "yes"
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return str(parsed.get("relevant", "yes")).lower()
-        except (json.JSONDecodeError, TypeError):
-            pass
-        stripped = raw.strip().lower()
-        if stripped in ("yes", "no"):
-            return stripped
-    return "yes"
+
+def parse_grade_relevant(raw: Any) -> Optional[str]:
+    """Return yes/no only for a genuine decision; errors and skips have no decision."""
+    return parse_grade_outcome(raw).relevant
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +275,8 @@ class SessionMetadata(BaseModel):
     vs_metadata: Optional[VsMetadata] = None
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
-    grade_relevant: str = "yes"
+    grade_relevant: Optional[str] = None
+    grade_outcome: Optional[GradeOutcome] = None
 
 
 # ---------------------------------------------------------------------------

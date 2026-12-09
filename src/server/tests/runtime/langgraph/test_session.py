@@ -16,7 +16,8 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
 from server.app.api.v1.schemas.chat import SqlMetadata, TokenUsage
-from server.app.runtime.common import SessionMetadata, _sum_token_usage, parse_grade_relevant
+from server.app.models.grading import grade_error
+from server.app.runtime.common import SessionMetadata, _sum_token_usage, parse_grade_outcome, parse_grade_relevant
 from server.app.runtime.langgraph.session import (
     AgentGraphSession,
     GraphFlowSession,
@@ -426,13 +427,21 @@ class TestGraphFlowSessionMetadata:
 class TestParseGradeRelevant:
     """Tests for parse_grade_relevant (common utility)."""
 
-    def test_none_returns_yes(self):
-        """Verify None → 'yes'."""
-        assert parse_grade_relevant(None) == "yes"
+    def test_none_is_not_a_decision(self):
+        """Missing results are distinct from a valid relevance decision."""
+        assert parse_grade_relevant(None) is None
 
     def test_json_dict_extracts_relevant(self):
         """Verify JSON dict → extracts 'relevant' key."""
-        raw = json.dumps({"relevant": "no", "formatted_documents": ""})
+        raw = json.dumps(
+            {
+                "status": "success",
+                "relevant": "no",
+                "grading_performed": True,
+                "num_documents": 1,
+                "formatted_documents": "",
+            }
+        )
         assert parse_grade_relevant(raw) == "no"
 
     def test_plain_yes(self):
@@ -443,9 +452,9 @@ class TestParseGradeRelevant:
         """Verify plain 'no' string."""
         assert parse_grade_relevant("no") == "no"
 
-    def test_unknown_returns_yes(self):
-        """Verify unknown value → 'yes'."""
-        assert parse_grade_relevant("maybe") == "yes"
+    def test_unknown_is_not_a_decision(self):
+        """Malformed results never default to relevant."""
+        assert parse_grade_relevant("maybe") is None
 
     def test_whitespace_stripped(self):
         """Verify whitespace is stripped."""
@@ -783,3 +792,96 @@ class TestNL2SQLGraphSession:
         assert f"model: {TEST_OLLAMA_MODEL_KEY}" in passed[2].content
         assert "new" in passed[2].content
         assert "prior" not in passed[2].content
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "maybe",
+        "{}",
+        '{"relevant":"yes"}',
+        '{"status":"error","relevant":"yes"}',
+        '[{"type":"text","text":"yes"}]',
+        [{"type": "text", "text": "{}"}, {"type": "text", "text": "{}"}],
+    ],
+)
+def test_runtime_rejects_missing_or_malformed_grades(raw):
+    outcome = parse_grade_outcome(raw)
+    assert outcome.status == "error" and outcome.relevant is None
+    assert outcome.error_code == "invalid_result" and not outcome.allows_documents
+
+
+@pytest.mark.parametrize("code", ["invalid_response", "service_error"])
+async def test_runtime_preserves_grade_error_and_clears_sources(code):
+    response = grade_error(code, 1)
+    blocks = [{"type": "text", "text": response.model_dump_json()}]
+    outcome = parse_grade_outcome(blocks)
+    assert outcome.error_code == code and outcome.relevant is None
+    graph = mock_compiled_graph(
+        result={
+            "outputs": {
+                "answer": "No graded evidence available",
+                "grade_relevant": blocks,
+                "vs_metadata": json.dumps({"documents": [{"page_content": "Doc"}], "searched_tables": ["TABLE_A"]}),
+            }
+        }
+    )
+    session = GraphFlowSession(graph, SAMPLE_CLIENT_SETTINGS)
+    await session.execute("Q", "t1")
+    assert session.last_metadata.grade_relevant is None
+    meta = session.last_metadata.vs_metadata
+    assert meta is not None and meta.documents == [] and meta.searched_tables == ["TABLE_A"]
+    assert meta.grading == outcome
+
+
+def test_runtime_disabled_grade_is_not_a_decision():
+    outcome = parse_grade_outcome("grading_disabled")
+    assert outcome.status == "skipped" and outcome.relevant is None and outcome.allows_documents
+
+
+def test_runtime_valid_content_block_decision():
+    response = {
+        "status": "success",
+        "relevant": "no",
+        "grading_performed": True,
+        "formatted_documents": "",
+        "num_documents": 1,
+    }
+    assert parse_grade_relevant([{"type": "text", "text": json.dumps(response)}]) == "no"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "grading_disabled",
+        json.dumps(
+            {
+                "status": "skipped",
+                "skip_reason": "grading_disabled",
+                "relevant": None,
+                "grading_performed": False,
+                "formatted_documents": "Doc",
+                "num_documents": 1,
+            }
+        ),
+    ],
+)
+async def test_enabled_flow_cannot_bypass_a_missing_grade(raw):
+    graph = mock_compiled_graph(
+        result={
+            "outputs": {
+                "answer": "Answer",
+                "grade_relevant": raw,
+                "vs_metadata": json.dumps({"documents": [{"page_content": "Doc"}]}),
+            }
+        }
+    )
+    client = SAMPLE_CLIENT_SETTINGS.model_copy(deep=True)
+    client.vector_search.grade = True
+    session = GraphFlowSession(graph, client)
+    await session.execute("Q", "t1")
+    assert session.last_metadata.grade_outcome is not None
+    assert session.last_metadata.grade_outcome.error_code == "invalid_result"
+    assert session.last_metadata.vs_metadata is not None
+    assert session.last_metadata.vs_metadata.documents == []

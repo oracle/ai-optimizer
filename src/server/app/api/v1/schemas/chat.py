@@ -9,6 +9,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel
 
+from server.app.models.grading import GradeOutcome
+
 # ---------------------------------------------------------------------------
 # Shared typed models
 # ---------------------------------------------------------------------------
@@ -28,6 +30,7 @@ class VsMetadata(BaseModel):
     documents: list[dict] = []
     searched_tables: Optional[list[str]] = None
     context_input: Optional[str] = None
+    grading: Optional[GradeOutcome] = None
 
 
 class SqlMetadata(BaseModel):

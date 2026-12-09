@@ -181,7 +181,7 @@ async def test_call_rephrase_disabled(_register_tools, mcp_client):
 
 
 async def test_call_grade_disabled(_register_tools, mcp_client):
-    """Grade tool skips grading when disabled and returns documents as relevant."""
+    """An intentional grading bypass forwards documents without a relevance decision."""
     settings.client_settings.vector_search.grade = False
 
     result = await mcp_client.call_tool(
@@ -194,8 +194,8 @@ async def test_call_grade_disabled(_register_tools, mcp_client):
     )
 
     data = _parse_tool_result(result)
-    assert data["status"] == "success"
-    assert data["relevant"] == "yes"
+    assert data["status"] == "skipped"
+    assert data["relevant"] is None
     assert data["grading_performed"] is False
     assert data["formatted_documents"] == "X is a database"
     assert data["num_documents"] == 1
@@ -215,8 +215,8 @@ async def test_call_grade_disabled_empty_docs(_register_tools, mcp_client):
     )
 
     data = _parse_tool_result(result)
-    assert data["status"] == "success"
-    assert data["relevant"] == "yes"
+    assert data["status"] == "skipped"
+    assert data["relevant"] is None
     assert data["num_documents"] == 0
     assert data["formatted_documents"] == ""
 
@@ -562,3 +562,36 @@ async def test_call_discovery_with_real_db(
     assert data["status"] == "success"
     table_names = {t["table_name"] for t in data["parsed_tables"]}
     assert "PYTEST_GENAI_TABLE" in table_names
+
+
+@pytest.mark.parametrize("failure, expected_code", [("malformed", "invalid_response"), ("service", "service_error")])
+async def test_grade_error_survives_mcp_protocol(
+    failure,
+    expected_code,
+    _register_tools,
+    mcp_client,
+    configure_ll_model,
+    prompt_config_factory,
+    monkeypatch,
+):
+    from server.app.mcp.tools import vs_grade
+
+    settings.client_settings.vector_search.grade = True
+    configure_ll_model(provider="openai", model_id="gpt-grade")
+    prompt_config_factory("optimizer_vs-grade", "Question {question}, documents {documents}")
+
+    async def invoke(*args, **kwargs):
+        if failure == "service":
+            raise TimeoutError("private provider diagnostic")
+        return "yes or no"
+
+    monkeypatch.setattr(vs_grade, "ainvoke_text_from_spec", invoke)
+    result = await mcp_client.call_tool(
+        "optimizer_vs_grade",
+        {"thread_id": "grade-error-protocol", "question": "Q", "documents": [{"page_content": "Doc"}]},
+    )
+    data = _parse_tool_result(result)
+    assert data["status"] == "error" and data["error_code"] == expected_code
+    assert data["relevant"] is None and data["grading_performed"] is False
+    assert data["formatted_documents"] == "" and data["num_documents"] == 1
+    assert "private provider diagnostic" not in json.dumps(data)
