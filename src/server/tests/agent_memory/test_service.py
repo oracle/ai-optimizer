@@ -17,7 +17,7 @@ from server.app.agent_memory.lifecycle import (
     close_agent_memory,
     initialize_agent_memory,
 )
-from server.app.agent_memory.repository import ActiveMemoryThread
+from server.app.agent_memory.repository import ActiveMemoryThread, PendingMemoryTurn
 from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryStoreConfig, default_memory_store
 from server.app.agent_memory.security import memory_end_user_name
 from server.app.agent_memory.service import (
@@ -224,6 +224,44 @@ async def test_bounded_context_uses_exact_user_and_agent_scope():
 
 
 @pytest.mark.unit
+async def test_retry_pending_turn_uses_original_identity_and_deterministic_id():
+    context = _auth_context()
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    service = AgentMemoryService(lifecycle)
+    scope = MemoryScope.create(
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        active_thread=_active_thread(context.principal.user_id, thread_id="current-thread"),
+        seal=service._scope_seal,
+        end_user_security_context=None,
+    )
+    pending = PendingMemoryTurn(
+        turn_id=uuid4(),
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        thread_id="original-thread",
+        user_content="question",
+        assistant_content="answer",
+        history_enabled=True,
+        assistant_metadata={"memory_degraded": False},
+    )
+
+    with (
+        patch("server.app.agent_memory.service.list_pending_turns", AsyncMock(return_value=[pending])),
+        patch("server.app.agent_memory.service.delete_pending_turn", new_callable=AsyncMock) as delete,
+        patch.object(service, "append_completed_turn", new_callable=AsyncMock) as append,
+    ):
+        assert await service.retry_pending_turns(scope) == 1
+
+    assert append.await_args is not None
+    retry_scope = append.await_args.args[0]
+    assert retry_scope.user_id == scope.user_id
+    assert retry_scope.active_thread.thread_id == "original-thread"
+    assert append.await_args.kwargs["turn_id"] == pending.turn_id
+    delete.assert_awaited_once()
+
+
+@pytest.mark.unit
 async def test_append_completed_turn_is_deterministic_and_idempotent():
     context = _auth_context()
     stored = []
@@ -365,6 +403,19 @@ async def _verify_durable_chat_history(
     assert [message.id for message in durable_history] == list(first_ids)
     assert [message.history_enabled for message in durable_history] == [False, False]
     assert durable_history[-1].metadata["token_usage"] == {"total_tokens": 10}
+
+    queued_turn_id = uuid4()
+    await service.queue_pending_turn(
+        scope,
+        turn_id=queued_turn_id,
+        user_content="Queued question",
+        assistant_content="Queued reply",
+        history_enabled=True,
+        assistant_metadata={"memory_degraded": False},
+    )
+    assert await replica.retry_pending_turns(other_scope) == 1
+    durable_history = await service.load_recent_history(scope)
+    assert [message.content for message in durable_history[-2:]] == ["Queued question", "Queued reply"]
     with pytest.raises(AgentMemoryConflictError):
         await replica.append_completed_turn(other_scope, **{**turn, "turn_id": uuid4()})
 

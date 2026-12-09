@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, NoReturn
 from uuid import UUID, uuid5
 
@@ -24,10 +24,16 @@ from .lifecycle import AgentMemoryLifecycle, MemoryStoreRuntimeState, get_agent_
 from .repository import (
     ActiveMemoryThread,
     ActiveThreadConflictError,
+    PendingMemoryTurn,
     delete_active_threads_for_user,
+    delete_pending_turn,
+    delete_pending_turns_for_thread,
     get_or_create_active_thread,
+    list_pending_turns,
     lock_active_thread,
+    mark_pending_turn_attempt,
     rotate_active_thread,
+    save_pending_turn,
 )
 from .schemas import (
     DEFAULT_MEMORY_STORE_ID,
@@ -415,10 +421,18 @@ class AgentMemoryService:
         except Exception as exc:
             self._raise_stable(exc)
 
-    async def build_bounded_context(self, scope: MemoryScope, query: str) -> MemoryContext:
+    async def build_bounded_context(
+        self,
+        scope: MemoryScope,
+        query: str,
+        recent_messages: tuple[MemoryMessage, ...] = (),
+    ) -> MemoryContext:
         """Retrieve bounded cross-thread memory within the exact user and agent scope."""
+        eligible_messages = tuple(
+            message for message in recent_messages if message.history_enabled and message.role in ("user", "assistant")
+        )
         if not query.strip():
-            return MemoryContext(content="")
+            return MemoryContext(content="", recent_messages=eligible_messages)
         try:
             async with self._operation(scope):
                 results = await (await self._client(scope)).search_async(
@@ -438,6 +452,7 @@ class AgentMemoryService:
             content = OracleContextCard(summary="", relevant_results=results).content
             return MemoryContext(
                 content=content,
+                recent_messages=eligible_messages,
                 results=normalized,
                 metadata={"untrusted": True, "source": "agent_memory"},
             )
@@ -526,6 +541,86 @@ class AgentMemoryService:
         except Exception as exc:
             self._raise_stable(exc)
 
+    async def queue_pending_turn(
+        self,
+        scope: MemoryScope,
+        *,
+        turn_id: UUID,
+        user_content: str,
+        assistant_content: str,
+        history_enabled: bool,
+        assistant_metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Durably record a completed turn until Agent Memory accepts it."""
+        self._require_scope(scope)
+        pending = PendingMemoryTurn(
+            turn_id=turn_id,
+            user_id=scope.user_id,
+            memory_store_id=scope.memory_store_id,
+            thread_id=scope.active_thread.thread_id,
+            user_content=user_content,
+            assistant_content=assistant_content,
+            history_enabled=history_enabled,
+            assistant_metadata=assistant_metadata or {},
+        )
+        try:
+            async with self._lifecycle.metadata_pool.acquire() as conn:
+                await save_pending_turn(conn, pending)
+        except Exception as exc:
+            self._raise_stable(exc)
+
+    async def clear_pending_turn(self, scope: MemoryScope, turn_id: UUID) -> None:
+        """Remove a completed retry record after its Agent Memory write succeeds."""
+        self._require_scope(scope)
+        try:
+            async with self._lifecycle.metadata_pool.acquire() as conn:
+                await delete_pending_turn(conn, turn_id)
+        except Exception as exc:
+            self._raise_stable(exc)
+
+    async def retry_pending_turns(self, scope: MemoryScope) -> int:
+        """Retry a bounded authenticated batch without invoking a model or tool."""
+        self._require_scope(scope)
+        try:
+            async with self._lifecycle.metadata_pool.acquire() as conn:
+                pending = await list_pending_turns(conn, scope.user_id, scope.memory_store_id)
+            completed = 0
+            for turn in pending:
+                replay_scope = MemoryScope.create(
+                    user_id=scope.user_id,
+                    memory_store_id=scope.memory_store_id,
+                    active_thread=ActiveMemoryThread(
+                        user_id=scope.user_id,
+                        memory_store_id=scope.memory_store_id,
+                        thread_id=turn.thread_id,
+                        version=1,
+                        created_at=datetime.now(timezone.utc),
+                        updated_at=datetime.now(timezone.utc),
+                    ),
+                    seal=self._scope_seal,
+                    end_user_security_context=scope.end_user_security_context,
+                    memory_user_id=scope.memory_user_id,
+                )
+                try:
+                    await self.append_completed_turn(
+                        replay_scope,
+                        turn_id=turn.turn_id,
+                        user_content=turn.user_content,
+                        assistant_content=turn.assistant_content,
+                        history_enabled=turn.history_enabled,
+                        assistant_metadata=turn.assistant_metadata,
+                    )
+                except AgentMemoryUnavailableError:
+                    async with self._lifecycle.metadata_pool.acquire() as conn:
+                        await mark_pending_turn_attempt(conn, turn.turn_id)
+                    raise
+                async with self._lifecycle.metadata_pool.acquire() as conn:
+                    await delete_pending_turn(conn, turn.turn_id)
+                completed += 1
+            return completed
+        except Exception as exc:
+            self._raise_stable(exc)
+
     async def rotate_thread(
         self,
         scope: MemoryScope,
@@ -556,6 +651,12 @@ class AgentMemoryService:
                             client = await self._client(scope)
                             if not await client.delete_thread_async(scope.active_thread.thread_id):
                                 raise AgentMemoryDeletionError("The conversation could not be deleted")
+                            await delete_pending_turns_for_thread(
+                                conn,
+                                scope.user_id,
+                                scope.memory_store_id,
+                                scope.active_thread.thread_id,
+                            )
                 active = await rotate_active_thread(
                     conn,
                     scope.user_id,

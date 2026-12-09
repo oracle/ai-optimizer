@@ -156,11 +156,19 @@ class TestBuildVecsearchFlowAllEnabled:
         assert len(llm_nodes) == 1
 
     def test_start_node_inputs(self):
-        """Verify start node accepts query, thread_id, model, and chat_history."""
+        """Verify the start node accepts history and dedicated memory context."""
         start = self.flow.start_node
         assert start.inputs is not None
         input_names = [inp.title for inp in start.inputs]
-        assert set(input_names) == {"query", "thread_id", "model", "chat_history"}
+        assert set(input_names) == {"query", "thread_id", "model", "chat_history", "memory_context"}
+
+    def test_memory_context_only_reaches_answer_node(self):
+        """Remembered context must not affect rephrasing or retrieval inputs."""
+        edges = list(self.flow.data_flow_connections or [])
+        memory_edges = [edge for edge in edges if edge.source_output == "memory_context"]
+        assert [(edge.destination_node.name, edge.destination_input) for edge in memory_edges] == [
+            ("format_answer", "memory_context")
+        ]
 
     def test_end_node_has_answer_output(self):
         """Verify end node outputs the answer."""

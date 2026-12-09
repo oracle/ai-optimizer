@@ -4,15 +4,21 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import oracledb
 import pytest
 
 from server.app.agent_memory.repository import (
     ActiveThreadConflictError,
+    PendingMemoryTurn,
+    delete_pending_turn,
     get_or_create_active_thread,
     inspect_retention_readiness,
     list_memory_stores,
+    list_pending_turns,
+    mark_pending_turn_attempt,
     register_memory_store,
     rotate_active_thread,
+    save_pending_turn,
 )
 from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, default_memory_store
 
@@ -110,3 +116,45 @@ async def test_retention_readiness_reports_managed_purge_job(rows, available):
 
     assert readiness.logical_expiry_available is True
     assert readiness.physical_purge_available is available
+
+
+@pytest.mark.unit
+async def test_pending_turn_round_trip_uses_authenticated_owner_and_json_metadata():
+    turn = PendingMemoryTurn(
+        turn_id=uuid4(),
+        user_id=uuid4(),
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        thread_id="thread-1",
+        user_content="question",
+        assistant_content="answer",
+        history_enabled=True,
+        assistant_metadata={"memory_degraded": False},
+    )
+    row = (
+        turn.turn_id.bytes,
+        turn.user_id.bytes,
+        turn.memory_store_id,
+        turn.thread_id,
+        {
+            "user_content": turn.user_content,
+            "assistant_content": turn.assistant_content,
+            "history_enabled": True,
+            "assistant_metadata": turn.assistant_metadata,
+        },
+        2,
+    )
+    conn = AsyncMock()
+    with patch(
+        "server.app.agent_memory.repository.execute_sql",
+        new_callable=AsyncMock,
+        side_effect=[None, [row], None, None],
+    ) as execute:
+        await save_pending_turn(conn, turn)
+        loaded = await list_pending_turns(conn, turn.user_id, turn.memory_store_id)
+        await mark_pending_turn_attempt(conn, turn.turn_id)
+        await delete_pending_turn(conn, turn.turn_id)
+
+    assert loaded == [PendingMemoryTurn(**{**turn.__dict__, "attempts": 2})]
+    assert execute.await_args_list[0].kwargs["input_sizes"]["payload"] == oracledb.DB_TYPE_JSON
+    assert execute.await_args_list[1].args[2]["user_id"] == turn.user_id.bytes
+    assert conn.commit.await_count == 3

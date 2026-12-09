@@ -12,8 +12,12 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryMessage, SavedConversation
-from server.app.agent_memory.service import AgentMemoryConflictError, AgentMemoryUnavailableError
+from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryContext, MemoryMessage, SavedConversation
+from server.app.agent_memory.service import (
+    AgentMemoryConflictError,
+    AgentMemoryForbiddenError,
+    AgentMemoryUnavailableError,
+)
 from server.app.api.v1.endpoints import chat as chat_endpoint
 from server.app.core.settings import _client_store, settings
 from server.tests.conftest import make_test_model_config
@@ -30,8 +34,14 @@ def memory_service(monkeypatch):
     service = SimpleNamespace(
         resolve_scope=AsyncMock(return_value=scope),
         load_recent_history=AsyncMock(return_value=()),
+        retry_pending_turns=AsyncMock(return_value=0),
+        build_bounded_context=AsyncMock(
+            side_effect=lambda _scope, _query, messages: MemoryContext(content="", recent_messages=messages)
+        ),
         load_visible_history=AsyncMock(return_value=()),
         append_completed_turn=AsyncMock(),
+        queue_pending_turn=AsyncMock(),
+        clear_pending_turn=AsyncMock(),
         rotate_thread=AsyncMock(return_value=scope),
         list_conversations=AsyncMock(return_value=[]),
         resume_thread=AsyncMock(return_value=scope),
@@ -344,6 +354,173 @@ async def test_nonpersistent_completion_uses_request_history_without_memory(
     assert engine.await_args is not None
     assert engine.await_args.kwargs["history"] == prior
     memory_service.resolve_scope.assert_not_awaited()
+    memory_service.build_bounded_context.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_persisted_completion_uses_bounded_memory_context(app_client, auth_headers, monkeypatch, memory_service):
+    memory_service.build_bounded_context.side_effect = None
+    memory_service.build_bounded_context.return_value = MemoryContext(
+        content="<relevant_information>Prefers concise answers</relevant_information>",
+        recent_messages=(),
+    )
+    engine = AsyncMock(return_value={"result": "Answer", "persistable": True})
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat", engine)
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["memory_degraded"] is False
+    assert engine.await_args is not None
+    assert engine.await_args.kwargs["memory_context"] == (
+        "<relevant_information>Prefers concise answers</relevant_information>"
+    )
+    memory_service.build_bounded_context.assert_awaited_once_with(
+        memory_service.resolve_scope.return_value,
+        "Current question",
+        memory_service.load_recent_history.return_value,
+    )
+
+
+@pytest.mark.unit
+async def test_context_outage_is_explicitly_degraded_and_fails_open(
+    app_client, auth_headers, monkeypatch, memory_service
+):
+    memory_service.build_bounded_context.side_effect = AgentMemoryUnavailableError("Agent Memory is unavailable")
+    engine = AsyncMock(return_value={"result": "Answer", "persistable": True})
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat", engine)
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["memory_degraded"] is True
+    assert response.json()["memory_failure"] == "retrieval"
+    assert response.json()["memory_retryable"] is False
+    assert engine.await_args is not None
+    assert engine.await_args.kwargs["memory_context"] == ""
+
+
+@pytest.mark.unit
+async def test_context_authorization_failure_is_fail_closed(app_client, auth_headers, memory_service):
+    memory_service.build_bounded_context.side_effect = AgentMemoryForbiddenError("Memory access is not permitted")
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+    assert response.status_code == 403
+
+
+@pytest.mark.unit
+async def test_pending_write_outage_marks_current_completion_degraded(
+    app_client, auth_headers, monkeypatch, memory_service
+):
+    memory_service.retry_pending_turns.side_effect = AgentMemoryUnavailableError("Agent Memory is unavailable")
+    engine = AsyncMock(return_value={"result": "Answer", "persistable": True})
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat", engine)
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["memory_degraded"] is True
+    assert response.json()["memory_failure"] == "persistence"
+
+
+@pytest.mark.unit
+async def test_post_turn_outage_returns_answer_with_retryable_degraded_state(
+    app_client, auth_headers, monkeypatch, memory_service
+):
+    monkeypatch.setattr(chat_endpoint, "_PERSIST_RETRY_DELAYS", ())
+    memory_service.append_completed_turn.side_effect = AgentMemoryUnavailableError("Agent Memory is unavailable")
+    monkeypatch.setattr(
+        chat_endpoint._orchestrator,
+        "execute_chat",
+        AsyncMock(return_value={"result": "Delivered answer", "persistable": True}),
+    )
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["content"] == "Delivered answer"
+    assert response.json()["persisted"] is False
+    assert response.json()["memory_degraded"] is True
+    assert response.json()["memory_failure"] == "persistence"
+    assert response.json()["memory_retryable"] is True
+    assert UUID(response.json()["memory_turn_id"])
+    memory_service.queue_pending_turn.assert_awaited_once()
+    memory_service.clear_pending_turn.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_post_turn_retry_reuses_deterministic_turn_without_rerunning_model(
+    app_client, auth_headers, monkeypatch, memory_service
+):
+    monkeypatch.setattr(chat_endpoint, "_PERSIST_RETRY_DELAYS", (0.0,))
+    memory_service.append_completed_turn.side_effect = [AgentMemoryUnavailableError("temporary outage"), None]
+    engine = AsyncMock(return_value={"result": "Delivered answer", "persistable": True})
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat", engine)
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["persisted"] is True
+    assert memory_service.append_completed_turn.await_count == 2
+    first, second = memory_service.append_completed_turn.await_args_list
+    assert first.kwargs["turn_id"] == second.kwargs["turn_id"]
+    memory_service.queue_pending_turn.assert_awaited_once()
+    memory_service.clear_pending_turn.assert_awaited_once()
+    engine.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_stream_write_outage_finishes_with_degraded_completion(
+    app_client, auth_headers, monkeypatch, memory_service
+):
+    async def stream(**_kwargs):
+        yield {"type": "stream", "content": "Delivered answer"}
+        yield {"type": "_meta", "result": "Delivered answer", "persistable": True}
+
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat_stream", stream)
+    monkeypatch.setattr(chat_endpoint, "_PERSIST_RETRY_DELAYS", ())
+    memory_service.append_completed_turn.side_effect = AgentMemoryUnavailableError("Agent Memory is unavailable")
+
+    response = await app_client.post(
+        "/v1/chat/streams",
+        headers=auth_headers,
+        json={"messages": [{"role": "user", "content": "Current question"}]},
+    )
+
+    payloads = [_loads(payload) for payload in (await _collect_sse(response))[:-1]]
+    completion = next(payload for payload in payloads if payload["type"] == "completion")
+    assert completion["content"] == "Delivered answer"
+    assert completion["persisted"] is False
+    assert completion["memory_degraded"] is True
+    assert completion["memory_failure"] == "persistence"
+    assert completion["memory_retryable"] is True
+    assert UUID(completion["memory_turn_id"])
+    assert not [payload for payload in payloads if payload["type"] == "error"]
+    memory_service.queue_pending_turn.assert_awaited_once()
+    memory_service.clear_pending_turn.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -384,6 +561,8 @@ async def test_stream_conflict_is_retryable_after_chunks(app_client, auth_header
     payloads = await _collect_sse(response)
     assert _loads(payloads[1])["code"] == "conversation_conflict"
     assert payloads[2:] == ["[DONE]"]
+    memory_service.queue_pending_turn.assert_awaited_once()
+    memory_service.clear_pending_turn.assert_awaited_once()
 
 
 @pytest.mark.unit

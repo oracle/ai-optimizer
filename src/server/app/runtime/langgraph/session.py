@@ -165,13 +165,14 @@ class GraphFlowSession:
         self._model = f"{ll_model.provider}/{ll_model.id}"
         self.last_metadata = SessionMetadata()
 
-    def build_inputs(self, query: str, thread_id: str, history_text: str) -> Dict[str, Any]:
+    def build_inputs(self, query: str, thread_id: str, history_text: str, memory_context: str) -> Dict[str, Any]:
         """Build the flow input dict."""
         return {
             "query": query,
             "thread_id": thread_id,
             "model": self._model,
             "chat_history": history_text,
+            "memory_context": memory_context,
         }
 
     async def execute(
@@ -179,6 +180,7 @@ class GraphFlowSession:
         query: str,
         thread_id: str,
         history_text: str = "",
+        memory_context: str = "",
         queue: Optional[asyncio.Queue] = None,
     ) -> str:
         """Execute the flow graph and extract the answer.
@@ -188,7 +190,7 @@ class GraphFlowSession:
         but a final answer is produced, the full answer is delivered as a single
         ``stream`` event so callers always see the response.
         """
-        inputs = self.build_inputs(query, thread_id, history_text=history_text)
+        inputs = self.build_inputs(query, thread_id, history_text=history_text, memory_context=memory_context)
         self.last_metadata = SessionMetadata()
         usage_cb = _TurnCallbacks()
         # LangGraph flow from AgentSpec uses FlowInputSchema:

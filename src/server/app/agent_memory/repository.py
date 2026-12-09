@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import oracledb
@@ -42,6 +43,21 @@ class RetentionReadiness:
 
     logical_expiry_available: bool
     physical_purge_available: bool
+
+
+@dataclass(frozen=True)
+class PendingMemoryTurn:
+    """A completed turn awaiting idempotent Agent Memory persistence."""
+
+    turn_id: UUID
+    user_id: UUID
+    memory_store_id: str
+    thread_id: str
+    user_content: str
+    assistant_content: str
+    history_enabled: bool
+    assistant_metadata: dict[str, Any]
+    attempts: int = 0
 
 
 def _store_from_row(row: tuple) -> MemoryStoreConfig:
@@ -256,3 +272,98 @@ async def delete_active_threads_for_user(conn: oracledb.AsyncConnection, user_id
         ignored_error_codes=frozenset(),
     )
     await conn.commit()
+
+
+def _pending_turn_from_row(row: tuple) -> PendingMemoryTurn:
+    payload = dict(row[4])
+    return PendingMemoryTurn(
+        turn_id=UUID(bytes=bytes(row[0])),
+        user_id=UUID(bytes=bytes(row[1])),
+        memory_store_id=row[2],
+        thread_id=row[3],
+        user_content=payload["user_content"],
+        assistant_content=payload["assistant_content"],
+        history_enabled=payload["history_enabled"],
+        assistant_metadata=payload.get("assistant_metadata", {}),
+        attempts=int(row[5]),
+    )
+
+
+async def save_pending_turn(conn: oracledb.AsyncConnection, turn: PendingMemoryTurn) -> None:
+    """Persist an idempotent retry record before writing to Agent Memory."""
+    await execute_sql(
+        conn,
+        "BEGIN "
+        "  INSERT INTO aio_memory_pending_turns "
+        "    (turn_id, user_id, memory_store_id, thread_id, payload) "
+        "  VALUES (:turn_id, :user_id, :memory_store_id, :thread_id, :payload); "
+        "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL; END;",
+        {
+            "turn_id": turn.turn_id.bytes,
+            "user_id": turn.user_id.bytes,
+            "memory_store_id": turn.memory_store_id,
+            "thread_id": turn.thread_id,
+            "payload": {
+                "user_content": turn.user_content,
+                "assistant_content": turn.assistant_content,
+                "history_enabled": turn.history_enabled,
+                "assistant_metadata": turn.assistant_metadata,
+            },
+        },
+        input_sizes={"payload": oracledb.DB_TYPE_JSON},
+    )
+    await conn.commit()
+
+
+async def list_pending_turns(
+    conn: oracledb.AsyncConnection,
+    user_id: UUID,
+    memory_store_id: str,
+    *,
+    limit: int = 10,
+) -> list[PendingMemoryTurn]:
+    """Return a bounded batch of retry records for one authenticated store."""
+    rows = await execute_sql(
+        conn,
+        "SELECT turn_id, user_id, memory_store_id, thread_id, payload, attempts "
+        "FROM aio_memory_pending_turns "
+        "WHERE user_id = :user_id AND memory_store_id = :memory_store_id "
+        "ORDER BY created FETCH FIRST :limit ROWS ONLY",
+        {"user_id": user_id.bytes, "memory_store_id": memory_store_id, "limit": limit},
+    )
+    return [_pending_turn_from_row(row) for row in rows or []]
+
+
+async def mark_pending_turn_attempt(conn: oracledb.AsyncConnection, turn_id: UUID) -> None:
+    """Record an unsuccessful retry without storing an exception detail."""
+    await execute_sql(
+        conn,
+        "UPDATE aio_memory_pending_turns SET attempts = attempts + 1, updated = SYSTIMESTAMP WHERE turn_id = :turn_id",
+        {"turn_id": turn_id.bytes},
+    )
+    await conn.commit()
+
+
+async def delete_pending_turn(conn: oracledb.AsyncConnection, turn_id: UUID) -> None:
+    """Remove a retry record after its deterministic write succeeds."""
+    await execute_sql(
+        conn,
+        "DELETE FROM aio_memory_pending_turns WHERE turn_id = :turn_id",
+        {"turn_id": turn_id.bytes},
+    )
+    await conn.commit()
+
+
+async def delete_pending_turns_for_thread(
+    conn: oracledb.AsyncConnection,
+    user_id: UUID,
+    memory_store_id: str,
+    thread_id: str,
+) -> None:
+    """Discard retry records when their owning conversation is forgotten."""
+    await execute_sql(
+        conn,
+        "DELETE FROM aio_memory_pending_turns "
+        "WHERE user_id = :user_id AND memory_store_id = :memory_store_id AND thread_id = :thread_id",
+        {"user_id": user_id.bytes, "memory_store_id": memory_store_id, "thread_id": thread_id},
+    )

@@ -351,6 +351,27 @@ SCHEMA_DDL = [
     CREATE INDEX IF NOT EXISTS aio_memory_active_threads_store_ix
         ON aio_memory_active_threads (memory_store_id)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS aio_memory_pending_turns (
+        turn_id             RAW(16) NOT NULL,
+        user_id             RAW(16) NOT NULL,
+        memory_store_id     VARCHAR2(128) NOT NULL,
+        thread_id           VARCHAR2(64) NOT NULL,
+        payload             JSON NOT NULL,
+        attempts            NUMBER(10) DEFAULT 0 NOT NULL,
+        created             TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        updated             TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+        CONSTRAINT aio_memory_pending_turns_pk PRIMARY KEY (turn_id),
+        CONSTRAINT aio_memory_pending_turns_user_fk FOREIGN KEY (user_id)
+            REFERENCES aio_users(user_id) ON DELETE CASCADE,
+        CONSTRAINT aio_memory_pending_turns_store_fk FOREIGN KEY (memory_store_id)
+            REFERENCES aio_memory_stores(memory_store_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS aio_memory_pending_turns_owner_ix
+        ON aio_memory_pending_turns (user_id, memory_store_id, created)
+    """,
 ]
 
 REQUIRED_SCHEMA_TABLES = frozenset(
@@ -366,6 +387,7 @@ REQUIRED_SCHEMA_TABLES = frozenset(
         "AIO_AUTH_AUDIT",
         "AIO_MEMORY_STORES",
         "AIO_MEMORY_ACTIVE_THREADS",
+        "AIO_MEMORY_PENDING_TURNS",
     }
 )
 
@@ -379,5 +401,6 @@ REQUIRED_SCHEMA_INDEXES = frozenset(
         "AIO_AUTH_AUDIT_USER_IX",
         "AIO_MEMORY_STORES_CREATOR_IX",
         "AIO_MEMORY_ACTIVE_THREADS_STORE_IX",
+        "AIO_MEMORY_PENDING_TURNS_OWNER_IX",
     }
 )

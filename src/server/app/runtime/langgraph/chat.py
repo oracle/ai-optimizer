@@ -13,7 +13,7 @@ from contextlib import suppress
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Union
 from weakref import WeakValueDictionary
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from server.app.agentspec.adapters.mcp import connect_sqlcl_database
@@ -32,6 +32,7 @@ from server.app.runtime.common import (
     fetch_prompt_for_route,
     fetch_prompt_with_fallback,
     format_history_text,
+    format_memory_context,
     llm_error_detail,
     resolve_route,
     validate_classifier_prompt,
@@ -341,11 +342,22 @@ class ChatOrchestrator:
                 self._session_cache[key] = (new_session, cs_dict, new_identity)
 
     @staticmethod
-    def _history_messages(history: Sequence[dict[str, Any]]) -> list[HumanMessage | AIMessage]:
-        return [
+    def _history_messages(
+        history: Sequence[dict[str, Any]], memory_context: str = ""
+    ) -> list[SystemMessage | HumanMessage | AIMessage]:
+        messages: list[SystemMessage | HumanMessage | AIMessage] = [
             HumanMessage(content=entry["content"]) if entry["role"] == "user" else AIMessage(content=entry["content"])
             for entry in history
         ]
+        if memory_context:
+            messages.insert(0, SystemMessage(content=memory_context))
+        return messages
+
+    def _memory_context(self, client: str, content: str) -> str:
+        """Format memory against the active language model's fixed budget."""
+        ll_model = self._resolve_client(client).ll_model
+        model = f"{ll_model.provider}/{ll_model.id}" if ll_model.provider and ll_model.id else None
+        return format_memory_context(content, model=model)
 
     # -- execute_chat (non-streaming) -------------------------------------
 
@@ -356,21 +368,29 @@ class ChatOrchestrator:
         bearer: str | None = None,
         *,
         history: Sequence[dict[str, Any]] = (),
+        memory_context: str = "",
     ) -> Dict[str, Any]:
         """Execute a non-streaming chat and return result with metadata."""
         session, route = await self._get_or_create_session(client, bearer)
+        memory_context = self._memory_context(client, memory_context)
 
         if isinstance(session, CombinedSession):
             answer = await session.execute(
                 question,
                 thread_id=client,
                 history_text=format_history_text(history),
-                history_messages=self._history_messages(history),
+                history_messages=self._history_messages(history, memory_context),
+                memory_context=memory_context,
             )
         elif isinstance(session, AgentGraphSession):
-            answer = await session.chat(question, history_messages=self._history_messages(history))
+            answer = await session.chat(question, history_messages=self._history_messages(history, memory_context))
         else:
-            answer = await session.execute(question, thread_id=client, history_text=format_history_text(history))
+            answer = await session.execute(
+                question,
+                thread_id=client,
+                history_text=format_history_text(history),
+                memory_context=memory_context,
+            )
 
         metadata = session.last_metadata
         return {
@@ -392,10 +412,17 @@ class ChatOrchestrator:
         client: str,
         queue: asyncio.Queue,
         history_text: str = "",
+        memory_context: str = "",
     ) -> str:
         """Run a flow session with token-by-token streaming via ``astream_events``."""
         LOGGER.debug("Token streaming against route: %s", route)
-        answer = await session.execute(question, thread_id=client, history_text=history_text, queue=queue)
+        answer = await session.execute(
+            question,
+            thread_id=client,
+            history_text=history_text,
+            memory_context=memory_context,
+            queue=queue,
+        )
         token_usage = session.last_metadata.token_usage
         if token_usage:
             await queue.put({"type": "_token_usage", **token_usage.model_dump()})
@@ -427,12 +454,18 @@ class ChatOrchestrator:
         queue: asyncio.Queue,
     ) -> str:
         """Run a combined session with streaming, delegating to sub-sessions."""
+        memory_context = (
+            str(history_messages[0].content)
+            if history_messages and isinstance(history_messages[0], SystemMessage)
+            else ""
+        )
         return await session.execute_streaming(
             query=question,
             thread_id=client,
             history_text=history_text,
             history_messages=history_messages,
             queue=queue,
+            memory_context=memory_context,
             stream_flow=self._run_flow_streaming,
             stream_agent=self._run_agent_streaming,
         )
@@ -445,6 +478,7 @@ class ChatOrchestrator:
         question: str,
         client: str,
         queue: asyncio.Queue,
+        memory_context: str,
     ) -> asyncio.Task:
         """Create an asyncio task for the appropriate streaming handler.
 
@@ -456,7 +490,7 @@ class ChatOrchestrator:
                 self._run_combined_streaming(
                     session,
                     format_history_text(history),
-                    self._history_messages(history),
+                    self._history_messages(history, memory_context),
                     question,
                     client,
                     queue,
@@ -464,10 +498,18 @@ class ChatOrchestrator:
             )
         if isinstance(session, AgentGraphSession):
             return asyncio.create_task(
-                self._run_agent_streaming(session, self._history_messages(history), question, queue)
+                self._run_agent_streaming(session, self._history_messages(history, memory_context), question, queue)
             )
         return asyncio.create_task(
-            self._run_flow_streaming(session, route, question, client, queue, history_text=format_history_text(history))
+            self._run_flow_streaming(
+                session,
+                route,
+                question,
+                client,
+                queue,
+                history_text=format_history_text(history),
+                memory_context=memory_context,
+            )
         )
 
     async def execute_chat_stream(
@@ -477,13 +519,15 @@ class ChatOrchestrator:
         bearer: str | None = None,
         *,
         history: Sequence[dict[str, Any]] = (),
+        memory_context: str = "",
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Execute a streaming chat, yielding event dicts as they arrive."""
         session, route = await self._get_or_create_session(client, bearer)
+        memory_context = self._memory_context(client, memory_context)
         queue: asyncio.Queue = asyncio.Queue()
         lock = self._stream_locks.setdefault(client, asyncio.Lock())
         async with lock:
-            task = self._create_streaming_task(session, route, history, question, client, queue)
+            task = self._create_streaming_task(session, route, history, question, client, queue, memory_context)
             loop = asyncio.get_running_loop()
             next_heartbeat = loop.time() + _STREAM_HEARTBEAT_INTERVAL
 

@@ -15,7 +15,6 @@ from server.app.agent_memory.schemas import (
     MAX_CONVERSATION_TITLE_LENGTH,
     MAX_MEMORY_STORE_ID_LENGTH,
 )
-
 from server.app.models.grading import GradeOutcome
 
 # ---------------------------------------------------------------------------
@@ -128,6 +127,10 @@ class ChatResponse(BaseModel):
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
     persisted: bool = False
+    memory_degraded: bool = False
+    memory_failure: Literal["retrieval", "persistence"] | None = None
+    memory_retryable: bool = False
+    memory_turn_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +171,10 @@ class StreamCompletionEvent(BaseModel):
     sql_metadata: Optional[SqlMetadata] = None
     token_usage: Optional[TokenUsage] = None
     persisted: bool = False
+    memory_degraded: bool = False
+    memory_failure: Literal["retrieval", "persistence"] | None = None
+    memory_retryable: bool = False
+    memory_turn_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -145,6 +145,7 @@ class MemoryContext(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     content: str
+    recent_messages: tuple[MemoryMessage, ...] = ()
     results: tuple[MemorySearchResult, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
 

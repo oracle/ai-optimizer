@@ -12,7 +12,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlunparse
 from uuid import UUID, uuid4
 
@@ -64,6 +64,7 @@ from server.app.runtime.langgraph.adapters.litellm import ainvoke_text_from_spec
 from server.app.runtime.langgraph.chat import ChatOrchestrator
 
 LOGGER = logging.getLogger(__name__)
+_PERSIST_RETRY_DELAYS = (0.1, 0.5)
 
 auth = APIRouter(prefix="/chat")
 
@@ -160,6 +161,19 @@ class _DurableTurn:
     history_enabled: bool
     turn_id: UUID
 
+    async def queue(self, question: str, response: ChatResponse | StreamCompletionEvent) -> None:
+        await self.service.queue_pending_turn(
+            self.scope,
+            turn_id=self.turn_id,
+            user_content=question,
+            assistant_content=response.content,
+            history_enabled=self.history_enabled,
+            assistant_metadata=response.model_dump(mode="json", include=_TURN_METADATA_FIELDS, exclude_none=True),
+        )
+
+    async def clear_queue(self) -> None:
+        await self.service.clear_pending_turn(self.scope, self.turn_id)
+
     async def complete(self, client: str, question: str, response: ChatResponse | StreamCompletionEvent) -> None:
         await self.service.append_completed_turn(
             self.scope,
@@ -181,27 +195,90 @@ class _DurableTurn:
                 LOGGER.debug("Automatic conversation naming did not complete")
 
 
+async def _persist_completed_turn(
+    turn: _DurableTurn,
+    client: str,
+    question: str,
+    response: ChatResponse | StreamCompletionEvent,
+) -> None:
+    """Persist a delivered answer or mark its deterministic write as retryable."""
+    queued = False
+    try:
+        await turn.queue(question, response)
+        queued = True
+    except AgentMemoryUnavailableError:
+        LOGGER.warning("Completed turn retry record is unavailable (turn_id=%s)", turn.turn_id)
+    for delay in (0.0, *_PERSIST_RETRY_DELAYS):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await turn.complete(client, question, response)
+            response.persisted = True
+            if queued:
+                try:
+                    await turn.clear_queue()
+                except AgentMemoryUnavailableError:
+                    LOGGER.warning("Completed turn retry record remains queued (turn_id=%s)", turn.turn_id)
+            return
+        except AgentMemoryUnavailableError:
+            continue
+        except AgentMemoryError:
+            if queued:
+                try:
+                    await turn.clear_queue()
+                except AgentMemoryUnavailableError:
+                    LOGGER.warning("Non-retryable turn record could not be cleared (turn_id=%s)", turn.turn_id)
+            raise
+    LOGGER.warning("Completed turn persistence is retryable (turn_id=%s)", turn.turn_id)
+    response.memory_degraded = True
+    response.memory_failure = "persistence"
+    response.memory_retryable = True
+    response.memory_turn_id = turn.turn_id
+
+
 async def _prepare_turn(
     body: ChatRequest, context: WorkspaceContext
-) -> tuple[_DurableTurn | None, list[dict[str, Any]]]:
+) -> tuple[
+    _DurableTurn | None,
+    list[dict[str, Any]],
+    str,
+    Literal["retrieval", "persistence"] | None,
+]:
     history_enabled = resolve_client(context.workspace_key).ll_model.chat_history
     if not body.persist:
         history = [message.model_dump() for message in body.messages[:-1]] if history_enabled else []
-        return None, history
+        return None, history, "", None
 
     service = _memory_service()
     scope = await service.resolve_scope(context, body.memory_store_id)
     _require_thread(scope, body.thread_id)
+    memory_failure: Literal["retrieval", "persistence"] | None = None
+    try:
+        await service.retry_pending_turns(scope)
+    except AgentMemoryUnavailableError:
+        LOGGER.warning("Pending Agent Memory turns remain retryable")
+        memory_failure = "persistence"
     messages = await service.load_recent_history(scope)
+    try:
+        memory_context = await service.build_bounded_context(scope, _last_user_message(body), messages)
+    except AgentMemoryUnavailableError:
+        LOGGER.warning("Agent Memory context retrieval is unavailable; continuing without remembered context")
+        memory_context = None
+        memory_failure = "retrieval"
     replay = [
         {"role": message.role, "content": message.content}
-        for message in messages
+        for message in (memory_context.recent_messages if memory_context is not None else messages)
         if history_enabled and message.history_enabled and message.role in ("user", "assistant")
     ]
     # The recent window may begin with the assistant half of a pair.
     if replay and replay[0]["role"] == "assistant":
         del replay[0]
-    return _DurableTurn(service, scope, messages, history_enabled, uuid4()), replay
+    return (
+        _DurableTurn(service, scope, messages, history_enabled, uuid4()),
+        replay,
+        memory_context.content if memory_context is not None else "",
+        memory_failure,
+    )
 
 
 @auth.post("/completions", response_model=ChatResponse)
@@ -209,12 +286,13 @@ async def chat_completions(body: ChatRequest, context: WorkspaceContext, request
     """Return a chat completion using the authenticated conversation."""
     question = _last_user_message(body)
     try:
-        turn, history = await _prepare_turn(body, context)
+        turn, history, memory_context, memory_failure = await _prepare_turn(body, context)
         result = await _orchestrator.execute_chat(
             question=question,
             client=context.workspace_key,
             bearer=context.credential.value,
             history=history,
+            memory_context=memory_context,
         )
         content = result.get("result", "") or ""
         if isinstance(content, dict):
@@ -226,10 +304,11 @@ async def chat_completions(body: ChatRequest, context: WorkspaceContext, request
             vs_metadata=result.get("vs_metadata"),
             sql_metadata=result.get("sql_metadata"),
             token_usage=result.get("token_usage"),
+            memory_degraded=memory_failure is not None,
+            memory_failure=memory_failure,
         )
         if turn and content.strip() and result["persistable"] and not await request.is_disconnected():
-            await turn.complete(context.workspace_key, question, response)
-            response.persisted = True
+            await _persist_completed_turn(turn, context.workspace_key, question, response)
         return response
     except AgentMemoryError as exc:
         raise _memory_http_error(exc) from exc
@@ -242,7 +321,13 @@ async def chat_completions(body: ChatRequest, context: WorkspaceContext, request
         raise HTTPException(status_code=502, detail=llm_error_detail(exc)) from exc
 
 
-_TURN_METADATA_FIELDS = {"vs_metadata", "sql_metadata", "token_usage"}
+_TURN_METADATA_FIELDS = {
+    "vs_metadata",
+    "sql_metadata",
+    "token_usage",
+    "memory_degraded",
+    "memory_failure",
+}
 
 
 def _event(model: StreamChunkEvent | StreamStatusEvent | StreamErrorEvent | StreamCompletionEvent) -> str:
@@ -254,7 +339,7 @@ async def chat_stream(body: ChatRequest, context: WorkspaceContext, request: Req
     """Stream chat chunks followed by the final result and persistence status."""
     question = _last_user_message(body)
     try:
-        turn, history = await _prepare_turn(body, context)
+        turn, history, memory_context, memory_failure = await _prepare_turn(body, context)
     except AgentMemoryError as exc:
         raise _memory_http_error(exc) from exc
 
@@ -268,6 +353,7 @@ async def chat_stream(body: ChatRequest, context: WorkspaceContext, request: Req
                 client=context.workspace_key,
                 bearer=context.credential.value,
                 history=history,
+                memory_context=memory_context,
             )
             async with aclosing(events):
                 async for event in events:
@@ -301,12 +387,13 @@ async def chat_stream(body: ChatRequest, context: WorkspaceContext, request: Req
                 vs_metadata=VsMetadata.model_validate(final["vs_metadata"]) if final.get("vs_metadata") else None,
                 sql_metadata=SqlMetadata.model_validate(final["sql_metadata"]) if final.get("sql_metadata") else None,
                 token_usage=token_usage,
+                memory_degraded=memory_failure is not None,
+                memory_failure=memory_failure,
             )
             if turn and completion.complete:
                 if await request.is_disconnected():
                     return
-                await turn.complete(context.workspace_key, question, completion)
-                completion.persisted = True
+                await _persist_completed_turn(turn, context.workspace_key, question, completion)
             yield _event(completion)
         except AgentMemoryError as exc:
             _, code = _memory_error(exc)
