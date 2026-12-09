@@ -165,6 +165,20 @@ These variables configure the required database connection. Username, password, 
 | `AIO_DB_WALLET_LOCATION` | Path to the wallet directory for mTLS connections | _(none)_ |
 | `AIO_DB_POOL_SIZE`       | Maximum database connection pool size             | `5`      |
 
+#### Agent Memory with OCI IAM
+
+These variables are required together only when OCI IAM protects Agent Memory on Autonomous Database. They are separate from the Streamlit OIDC client and the privileged database-registration credentials used during setup. Local database authentication does not require Agent Memory-specific variables.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AIO_MEMORY_OCI_DATABASE_SCOPE` | Database OAuth `connect` scope requested by the Server confidential client. | _(none)_ |
+| `AIO_MEMORY_OCI_CLIENT_ID` | Server confidential-client identifier used to obtain database-access tokens. | _(none)_ |
+| `AIO_MEMORY_OCI_CLIENT_SECRET` | Server confidential-client secret used to obtain database-access tokens. | _(none)_ |
+| `AIO_MEMORY_RUNTIME_USERNAME` | Dedicated database runtime account with session and end-user security-context privileges. | _(none)_ |
+| `AIO_MEMORY_RUNTIME_PASSWORD` | Password for the dedicated database runtime account. | _(none)_ |
+
+The privileged setup command additionally consumes `AIO_MEMORY_OCI_DB_APP_ID`, `AIO_MEMORY_OCI_DB_CLIENT_ID`, and `AIO_MEMORY_OCI_DB_CLIENT_SECRET` while establishing database trust. Do not provide those registration credentials to the running Server.
+
 ### OCI CLI
 
 These settings populate the DEFAULT OCI profile. See [OCI Configuration](./oracle-cloud-infra.mdx) for authentication requirements and supported authentication types.

@@ -517,6 +517,7 @@ async def test_user_delete_timeout_preserves_application_memory_state():
 
 
 async def _verify_durable_chat_history(
+    lifecycle: AgentMemoryLifecycle,
     service: AgentMemoryService,
     replica: AgentMemoryService,
     context: AuthContext,
@@ -559,6 +560,14 @@ async def _verify_durable_chat_history(
     with pytest.raises(AgentMemoryConflictError):
         await replica.append_completed_turn(other_scope, **{**turn, "turn_id": uuid4()})
 
+    cross_thread_memory = f"cross-thread memory {uuid4()}"
+    await lifecycle.get_client(DEFAULT_MEMORY_STORE_ID).add_memory_async(
+        cross_thread_memory,
+        user_id=str(context.principal.user_id),
+        agent_id=AGENT_ID,
+        thread_id=scope.active_thread.thread_id,
+    )
+
     selected_scope = await replica.resolve_scope(context, store_id)
     selected_scope = await replica.rotate_thread(selected_scope)
     await replica.append_completed_turn(
@@ -573,10 +582,15 @@ async def _verify_durable_chat_history(
         "Other store",
         "Separate reply",
     ]
+    isolated_context = await replica.build_bounded_context(selected_scope, cross_thread_memory)
+    assert cross_thread_memory not in isolated_context.content
 
     rotated = await replica.rotate_thread(other_scope)
     assert (await service.resolve_scope(context)).active_thread == rotated.active_thread
     assert await replica.load_visible_history(rotated) == ()
+    remembered_context = await replica.build_bounded_context(rotated, cross_thread_memory)
+    assert cross_thread_memory in remembered_context.content
+    assert remembered_context.metadata == {"untrusted": True, "source": "agent_memory"}
     with pytest.raises(AgentMemoryConflictError):
         await service.append_completed_turn(scope, **{**turn, "turn_id": uuid4(), "history": durable_history})
 
@@ -612,6 +626,7 @@ async def _verify_on_second_lifecycle(
     try:
         await replica.start([], [])
         await _verify_durable_chat_history(
+            lifecycle,
             service,
             AgentMemoryService(replica),
             context,

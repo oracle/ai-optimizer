@@ -200,7 +200,7 @@ class AgentMemoryLifecycle:
 
     @asynccontextmanager
     async def deletion_client(self, memory_store_id: str):
-        """Open a store for identity deletion without requiring its embedder."""
+        """Open a store for identity deletion without requiring its configured model."""
         if not self._accepting:
             raise RuntimeError("Agent Memory is not accepting work")
         existing = self._clients.get(memory_store_id)
@@ -214,13 +214,24 @@ class AgentMemoryLifecycle:
         pool = self._runtime_pool if protected else self._memory_pool
         if pool is None:
             raise RuntimeError("Agent Memory deletion is unavailable")
-        deletion_store = state.config.model_copy(update={"embedding_model": None, "embedding_dimension": None})
+        deletion_store = state.config
+        deletion_embedder = None
+        schema_policy = SchemaPolicy.NO_CHECK if protected else SchemaPolicy.REQUIRE_EXISTING
+        if protected:
+            deletion_store = state.config.model_copy(update={"embedding_model": None, "embedding_dimension": None})
+        elif state.config.embedding_model is not None:
+            deletion_embedder = Embedder(
+                model=f"{state.config.embedding_model.provider}/{state.config.embedding_model.id}",
+                embedding_dimension=state.config.embedding_dimension,
+                max_input_tokens=8192,
+                trust_env=True,
+            )
         client = await asyncio.to_thread(
             _construct_client,
             pool,
             deletion_store,
-            SchemaPolicy.NO_CHECK if protected else SchemaPolicy.REQUIRE_EXISTING,
-            None,
+            schema_policy,
+            deletion_embedder,
             self._owner if protected else None,
         )
         try:

@@ -209,7 +209,7 @@ async def test_create_store_persists_only_after_managed_schema_initialization():
 
 
 @pytest.mark.unit
-async def test_unavailable_vector_store_can_open_for_deletion_without_its_embedder():
+async def test_unavailable_vector_store_can_open_for_deletion_without_its_model_configuration():
     lifecycle = AgentMemoryLifecycle(MagicMock(), MagicMock())
     lifecycle._accepting = True
     store = MemoryStoreConfig(
@@ -221,15 +221,24 @@ async def test_unavailable_vector_store_can_open_for_deletion_without_its_embedd
     client = MagicMock()
     client.close_async = AsyncMock()
 
-    with patch("server.app.agent_memory.lifecycle._construct_client", return_value=client) as construct:
+    deletion_embedder = object()
+    with (
+        patch("server.app.agent_memory.lifecycle.Embedder", return_value=deletion_embedder) as embedder,
+        patch("server.app.agent_memory.lifecycle._construct_client", return_value=client) as construct,
+    ):
         async with lifecycle.deletion_client(store.memory_store_id) as opened:
             assert opened is client
 
     deletion_store = construct.call_args.args[1]
-    assert deletion_store.search_strategy == "keyword"
-    assert deletion_store.embedding_model is None
+    assert deletion_store == store
     assert construct.call_args.args[2].name == "REQUIRE_EXISTING"
-    assert construct.call_args.args[3] is None
+    assert construct.call_args.args[3] is deletion_embedder
+    embedder.assert_called_once_with(
+        model="openai/disabled-embed",
+        embedding_dimension=1536,
+        max_input_tokens=8192,
+        trust_env=True,
+    )
     client.close_async.assert_awaited_once()
 
 
@@ -457,8 +466,19 @@ async def test_real_store_filters_expired_records_and_managed_job_purges_them(co
                 "THEN column_name END) = 3",
             )
             assert memory_table_rows is not None
-            assert len(memory_table_rows) == 1
-            memory_table = oracledb.enquote_name(str(memory_table_rows[0][0]))
+            matching_tables = []
+            for (table_name,) in memory_table_rows:
+                candidate = oracledb.enquote_name(str(table_name))
+                matches = await execute_sql(
+                    conn,
+                    f"SELECT COUNT(*) FROM {candidate} WHERE record_id IN (:live_memory_id, :expired_memory_id)",
+                    {"live_memory_id": live_memory_id, "expired_memory_id": expired_memory_id},
+                    max_rows=1,
+                )
+                if matches == [(2,)]:
+                    matching_tables.append(candidate)
+            assert len(matching_tables) == 1
+            memory_table = matching_tables[0]
             expiration_rows = await execute_sql(
                 conn,
                 f"SELECT record_id, expires_at FROM {memory_table} "
@@ -474,18 +494,18 @@ async def test_real_store_filters_expired_records_and_managed_job_purges_them(co
                 conn,
                 "SELECT job_name, enabled FROM user_scheduler_jobs "
                 "WHERE comments = 'OracleAgentMemory expired-record purge'",
-                max_rows=1,
+                max_rows=100,
             )
             assert job_rows is not None
-            assert len(job_rows) == 1
-            job_name, enabled = job_rows[0]
-            assert enabled == "TRUE"
-            await execute_sql(
-                conn,
-                "BEGIN DBMS_SCHEDULER.RUN_JOB(job_name => :job_name, use_current_session => TRUE); END;",
-                {"job_name": job_name},
-                ignored_error_codes=frozenset(),
-            )
+            assert job_rows
+            assert all(enabled == "TRUE" for _, enabled in job_rows)
+            for job_name, _ in job_rows:
+                await execute_sql(
+                    conn,
+                    "BEGIN DBMS_SCHEDULER.RUN_JOB(job_name => :job_name, use_current_session => TRUE); END;",
+                    {"job_name": job_name},
+                    ignored_error_codes=frozenset(),
+                )
             remaining = await execute_sql(
                 conn,
                 f"SELECT COUNT(*) FROM {memory_table} WHERE record_id = :record_id",

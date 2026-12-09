@@ -87,7 +87,11 @@ utilities:
 # -----------------------
 # Server Configuration
 server:
-  # OCI IAM group, database scope, and Secret references for protected Agent Memory.
+  # OCI IAM database scope and Secret references for protected Agent Memory.
+  # oci:
+  #   databaseScope: "https://<database-resource-audience>/connect"
+  #   runtimeSecret: memory-runtime # clientId, clientSecret, username, password
+  #   databaseSecret: memory-setup # optional setup job: appId, clientId, clientSecret
   agentMemory:
     oci: {}
   # -- Number of desired pod replicas for the Deployment when autoscaling is disabled

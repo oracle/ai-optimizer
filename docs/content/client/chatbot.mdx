@@ -29,13 +29,19 @@ For implementation details, see [Agents and Flows](../advanced-guides/agents/int
 
 Enable **History and Context** in the sidebar to use previous turns in replies. Turns completed while this setting is off remain visible but are excluded from later replies.
 
+For a saved conversation, the Server retrieves one bounded context snapshot from that conversation's Agent Memory store before it selects a runtime route. LLM-only and NL2SQL receive the snapshot as system context. Vector Search uses it only while generating the answer, not while rephrasing or retrieving documents. The Combined route passes the same snapshot to its branches and final synthesis. Remembered content is treated as untrusted context: it cannot select a database identity, enable a tool, change permissions, or authorize an action.
+
 ## Conversations
 
 Your conversation is saved to your account by default, so you can pick up where you left off after refreshing the page or signing in again.
 
-Use the **Conversation** dropdown to continue a saved conversation, start a fresh one with **New**, or choose **Incognito** for a chat that you do not want saved.
+Use the **Conversation** dropdown to continue a saved conversation, start a fresh one with **New**, or choose **Incognito** for a chat that you do not want saved. **New** lets you keep persistence enabled and choose an available memory store. The built-in store uses keyword retrieval. An Admin can open **Memory**, create a vector-backed store from an enabled embedding model, and make semantic retrieval available for new conversations. A saved conversation remains bound to its original store and embedding model.
 
-The chat model names a new saved conversation after the first reply. Select **Edit** to give the current saved conversation a name of your own. To delete it, check **Permanently delete this conversation** and select **Delete conversation**. The Chatbot then opens a fresh chat.
+The chat model names a new saved conversation after the first reply. Select **Edit** to give the current saved conversation a name of your own. To delete it and its thread-scoped data, check **Permanently delete this conversation** and select **Delete conversation**. The Chatbot then opens a fresh chat. **Memory → Forget all** removes all of your saved conversations and memory from every store.
+
+Incognito keeps a bounded history only in the current browser session. It does not create an Agent Memory thread, search saved memory, or write messages or derived records. Refreshing, signing out, or losing the session discards it.
+
+If saved context cannot be retrieved after the authenticated conversation has been established, the reply continues without that context and displays a warning. A failed post-response write also displays a warning and retains a deterministic retry record without running the model or tools again. Failures that prevent the Server from establishing the authenticated memory scope stop the saved turn instead of falling back to an apparently empty history.
 
 ## Language Model Parameters
 

@@ -9,7 +9,7 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 
 AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
 
-Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
 During a rollout, a server replica whose configured authority differs from the persisted authority fails readiness and rejects authentication. Complete the rollout before admitting traffic.
 
@@ -18,6 +18,8 @@ During a rollout, a server replica whose configured authority differs from the p
 The Oracle account configured by `AIO_DB_USERNAME` is Admin. Database members require the `AIO_LOGIN_ROLE` data role.
 
 With the [end-user administration privileges](./database#authentication-member-administration), Admin can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
+
+Agent Memory derives its local scope from the verified application user UUID. Requests cannot supply another user ID. This is application-enforced isolation for the local developer path; production OCI IAM deployments add the database-enforced own-row policy described below.
 
 ## OIDC authentication
 

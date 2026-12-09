@@ -64,7 +64,7 @@ async def test_giskard_v3_generation_and_evaluation(live_oci_genai_models, live_
             for country, capital, language, landmark in destinations
         ]
         qa_records = asyncio.run(generate_qa_records(nodes, 2, config["chat"], config["embedding"]))
-        assert len(qa_records) == 2
+        assert 0 < len(qa_records) <= 2
         assert all(record["question"] and record["reference_answer"] for record in qa_records)
 
         references = {record["question"]: record["reference_answer"] for record in qa_records}
@@ -80,7 +80,7 @@ async def test_giskard_v3_generation_and_evaluation(live_oci_genai_models, live_
         )
         result = asyncio.run(suite.run(verbose=False))
         payload = _serialise_report(result)
-        assert len(payload["report"]["correctness"]) == 2
+        assert len(payload["report"]["correctness"]) == len(qa_records)
         assert payload["correctness"] == 1.0
         print("Live Giskard v3 generation and suite evaluation passed")
         """

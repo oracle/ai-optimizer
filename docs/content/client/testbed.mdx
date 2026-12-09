@@ -21,7 +21,7 @@ Use a model that suits the quality and cost requirements of your evaluation.
 Use a higher-capability model to generate Q&A pairs, even if you plan to use a more cost-effective model in production. A higher-quality test set provides a more reliable evaluation of the production configuration.
 :::
 
-The generation process creates the requested number of grounded Q&A pairs and assigns topics to help classify the questions. The embedding model helps choose passages from different parts of each PDF.
+The generation process requests grounded Q&A pairs in batches and assigns topics to help classify the questions. The embedding model helps choose passages from different parts of each PDF. Each generated pair is parsed and validated independently. Invalid model output is discarded without another model call; when fewer valid pairs are returned than requested, the Testbed reports both counts and keeps the valid pairs.
 
 Once complete, the generated test set is displayed in a table. You can edit or delete Q&A pairs and download the test set for offline use:
 

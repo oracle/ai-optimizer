@@ -34,7 +34,11 @@ Oracle Autonomous Database and [Oracle AI Database Free](https://www.oracle.com/
 
 AI Optimizer initializes Agent Memory in the required application database during startup. The built-in keyword store provides persistent memory storage and keyword retrieval. Vector-backed stores add semantic retrieval with Oracle AI Vector Search.
 
+Startup requires the Agent Memory baseline database capability and leaves the Server unready if the built-in store cannot be opened. Keyword persistence does not require an embedding model. Vector-store creation separately requires database vector capability and one enabled, reachable embedding model; the store records that exact provider, model ID, and returned dimension. Disabling the model later makes semantic retrieval unavailable for that store rather than substituting a different model or changing existing vectors.
+
 The application schema includes `AIO_MEMORY_STORES` for store metadata and `AIO_MEMORY_ACTIVE_THREADS` for active-thread pointers shared across Server instances. Agent Memory creates and maintains the store-specific tables, indexes, procedures, graph, trigger, and cleanup jobs. Managed objects for the built-in store use the internal ID `AIO_MEMORY_DEF`.
+
+Back up the application database before rollout. A rollback must restore the application tables and every SDK-managed object for each store as one consistent set; do not drop or edit individual managed objects. Normal Server runtime opens existing schemas and does not perform managed DDL.
 
 ### Retention and operations
 

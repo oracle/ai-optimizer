@@ -31,12 +31,14 @@ The stack selects the active identity domain containing the OCI user applying th
 
 The OCI user applying the stack receives access to the IAM application and becomes the reserved AI Optimizer Admin. Grant the IAM application to additional users or groups from **Identity & Security → Domains → _the selected domain_ → Integrated applications**. They join AI Optimizer as members on first sign-in.
 
+For a stack-managed Autonomous Database, the same deployment also registers a database OAuth resource and a separate confidential Server client limited to its `connect` scope. The privileged database setup configures OCI IAM trust and the dedicated Agent Memory runtime account before the Server starts. VM cloud-init and generated OKE values receive only the runtime registration and database-account credentials; the database-registration credential remains in the setup path. Existing-database deployments must supply this trust and runtime-account setup separately as described in [Access Control](../guides/access-control#agent-memory-with-oci-iam-and-autonomous-database).
+
 The deployment principal needs permission to read users and manage applications, grants, and settings in the selected identity domain. Assign the appropriate identity-domain administrator role before applying the stack.
 
 OKE deployments assign OCI permissions to the Server service account through a workload identity policy constrained by cluster, namespace, and service-account name. The Client and setup job do not mount Kubernetes service-account tokens. Object reads are constrained to the configured bucket. VM deployments use an instance principal scoped to the deployment compartment and configured bucket; code running as the VM identity shares that trust boundary.
 
 :::warning[Protect deployment state]
-The generated OAuth client secret is stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
+The generated OAuth client secrets and Agent Memory runtime password are stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
 :::
 
 ## External OIDC

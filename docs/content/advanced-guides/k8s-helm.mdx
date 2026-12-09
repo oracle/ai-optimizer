@@ -247,6 +247,32 @@ server:
     region: us-ashburn-1
 ```
 
+#### Protect Agent Memory with OCI IAM
+
+When an OCI IAM OIDC deployment uses Autonomous Database, create a Secret for the dedicated Agent Memory runtime registration and database account:
+
+```bash
+kubectl -n ai-optimizer create secret generic memory-runtime \
+  --from-literal=clientId='<server-database-client-id>' \
+  --from-literal=clientSecret='<server-database-client-secret>' \
+  --from-literal=username='<runtime-database-user>' \
+  --from-literal=password='<runtime-database-password>'
+```
+
+Reference the Secret and the database resource's `connect` scope:
+
+```yaml
+server:
+  agentMemory:
+    oci:
+      databaseScope: "https://<database-resource-audience>/connect"
+      runtimeSecret: memory-runtime
+```
+
+The database must already trust the OCI IAM database resource, and the runtime account needs `CREATE SESSION` and `CREATE END USER SECURITY CONTEXT`. To let the chart's authentication setup job establish that trust, create a separate Secret with the database registration's `appId`, `clientId`, and `clientSecret`; set its name as `server.agentMemory.oci.databaseSecret` and configure `server.database.privAuthn.secretName` with existing privileged database credentials. Do not put the database-registration credential in `runtimeSecret` or expose it to the Server deployment.
+
+The OpenTofu OKE deployment creates these registrations and Secrets automatically for a new Autonomous Database. With another ingress or proxy, configure its request-header limit to at least 16 KB for OIDC callbacks and WebSocket upgrades.
+
 #### Reuse an OBaaS ADB-S Wallet
 
 When AI Optimizer is installed as an OBaaS subchart and both applications use
