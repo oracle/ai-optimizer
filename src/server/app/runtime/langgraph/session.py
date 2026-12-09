@@ -19,10 +19,11 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 
 from server.app.api.v1.schemas.chat import SqlMetadata, TokenUsage
 from server.app.core.schemas import ClientSettings
+from server.app.models.grading import GradeOutcome, grade_error
 from server.app.runtime.common import (
     INCOMPLETE_FINISH_REASONS,
     SessionMetadata,
-    parse_grade_relevant,
+    parse_grade_outcome,
     parse_vs_metadata,
 )
 from server.app.runtime.langgraph.adapters.litellm import extract_response_text
@@ -159,6 +160,7 @@ class GraphFlowSession:
     def __init__(self, graph: Any, client_settings: ClientSettings) -> None:
         """Initialise with a compiled graph and client settings."""
         self.graph = graph
+        self._grading_enabled = client_settings.vector_search.grade
         ll_model = client_settings.ll_model
         self._model = f"{ll_model.provider}/{ll_model.id}"
         self.last_metadata = SessionMetadata()
@@ -211,12 +213,18 @@ class GraphFlowSession:
             answer_value = outputs.get("answer")
             answer = str(answer_value) if answer_value is not None else ""
 
-            grade_relevant = parse_grade_relevant(outputs.get("grade_relevant"))
-            self.last_metadata.grade_relevant = grade_relevant
+            outcome = parse_grade_outcome(outputs.get("grade_relevant"))
+            if self._grading_enabled and outcome.skip_reason == "grading_disabled":
+                outcome = GradeOutcome.model_validate(grade_error("invalid_result").model_dump())
+            self.last_metadata.grade_outcome = outcome
+            self.last_metadata.grade_relevant = outcome.relevant
 
             vs_meta = parse_vs_metadata(outputs)
-            if vs_meta and grade_relevant == "no":
-                vs_meta.documents = []
+            if vs_meta:
+                if not outcome.allows_documents:
+                    vs_meta.documents = []
+                if outcome.status != "success":
+                    vs_meta.grading = outcome
             self.last_metadata.vs_metadata = vs_meta
 
         token_usage = _aggregate_usage_callback(usage_cb)

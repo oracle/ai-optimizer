@@ -1,165 +1,262 @@
-"""
-Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl.
-
-Tests for server.app.mcp.tools.vs_grade.
-"""
+"""Decision parsing, outcome semantics and sanitized grading failures."""
 # spell-checker: disable
 
-from typing import Any, List, cast
-from unittest.mock import MagicMock
+import json
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from fastmcp.tools.function_tool import FunctionTool
 from litellm.exceptions import APIConnectionError
+from pydantic import ValidationError
 
 from server.app.core.mcp import mcp
 from server.app.core.settings import settings
 from server.app.mcp.tools import vs_grade
-from server.app.mcp.tools.schemas import VectorGradeResponse
+from server.app.models.grading import GradeOutcome, VectorGradeResponse, grade_error
 
-_DUMMY_SPEC = MagicMock(name="LiteLlmModelSpec")  # opaque to tests that mock ainvoke_text_from_spec
-
-
-def _patch_llm_with_response(monkeypatch, content: str) -> None:
-    """Patch ainvoke_text_from_spec to return *content* directly."""
-
-    async def _fake(*_args, **_kwargs) -> str:
-        return content
-
-    monkeypatch.setattr("server.app.mcp.tools.vs_grade.ainvoke_text_from_spec", _fake)
+_SPEC = MagicMock(name="LiteLlmModelSpec")
 
 
-def _patch_llm_with_error(monkeypatch, exc: BaseException) -> None:
-    async def _fake(*_args, **_kwargs) -> str:
-        raise exc
-
-    monkeypatch.setattr("server.app.mcp.tools.vs_grade.ainvoke_text_from_spec", _fake)
-
-
-def test_format_documents() -> None:
-    """_format_documents joins page content rows."""
-    docs = [
-        {"page_content": "Doc A"},
-        {"page_content": "Doc B"},
-        {"missing": "ignored"},
-    ]
-
-    assert vs_grade._format_documents(docs) == "Doc A\n\nDoc B"
+def _response(monkeypatch, value):
+    invoke = AsyncMock(return_value=value)
+    monkeypatch.setattr(vs_grade, "ainvoke_text_from_spec", invoke)
+    return invoke
 
 
-async def test_vs_grade_disabled_returns_documents():
-    """Grading disabled should return original documents."""
-    settings.client_settings.vector_search.grade = False
-
-    response = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
-
-    assert response.grading_performed is False
-    assert response.formatted_documents == "Doc"
-    assert response.relevant == "yes"
+def _error(monkeypatch, error):
+    invoke = AsyncMock(side_effect=error)
+    monkeypatch.setattr(vs_grade, "ainvoke_text_from_spec", invoke)
+    return invoke
 
 
-async def test_vs_grade_llm_yes(configure_ll_model, prompt_config_factory, monkeypatch):
-    """LLM returning 'Yes' should keep documents."""
+def _enabled(configure_ll_model, prompt_config_factory):
     settings.client_settings.vector_search.grade = True
     configure_ll_model(provider="openai", model_id="gpt-grade")
     prompt_config_factory("optimizer_vs-grade", "Question: {question}\nDocs: {documents}")
-    _patch_llm_with_response(monkeypatch, "Yes")
-
-    response = await vs_grade._vs_grade_impl("What?", [{"page_content": "Doc"}])
-
-    assert response.relevant == "yes"
-    assert response.grading_performed is True
-    assert response.formatted_documents == "Doc"
 
 
-async def test_vs_grade_llm_no(configure_ll_model, prompt_config_factory, monkeypatch):
-    """LLM returning 'No' should clear documents."""
+@pytest.mark.parametrize(
+    "reply, decision",
+    [
+        ("yes", "yes"),
+        (" No \n", "no"),
+        ("YES", "yes"),
+        ("Yes.", "yes"),
+        ("no!", "no"),
+        ("yes?", "yes"),
+        ('"yes"', "yes"),
+        ("'NO'", "no"),
+        ('"Yes."', "yes"),
+        ("'no!'", "no"),
+        ('"yes?"', "yes"),
+        ("'no.'", "no"),
+        ('"yes!"', "yes"),
+        ("'no?'", "no"),
+        ('"yes".', "yes"),
+        ("'no'!", "no"),
+        ('"yes"?', "yes"),
+        ("'no'.", "no"),
+        ('"yes"!', "yes"),
+        ("'no'?", "no"),
+        (' \t"YES."\n', "yes"),
+    ],
+)
+async def test_bounded_binary_decisions(reply, decision, configure_ll_model, prompt_config_factory, monkeypatch):
+    _enabled(configure_ll_model, prompt_config_factory)
+    invoke = _response(monkeypatch, reply)
+    result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    invoke.assert_awaited_once()
+    assert result.status == "success"
+    assert result.relevant == decision
+    assert result.grading_performed is True
+    assert result.error_code is None
+    assert result.formatted_documents == ("Doc" if decision == "yes" else "")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "yesterday",
+        "none",
+        "not relevant",
+        "yes or no",
+        "no, yes",
+        "Yes, because the passage answers the question",
+        "The answer is no",
+        "yes/no",
+        "Yes..",
+        "no!?",
+        '"yes."!',
+        "'no!'?",
+        '"yes',
+        'yes"',
+        "'no",
+        "no'",
+        "\"yes'",
+        "'no\"",
+        '""yes""',
+        '" yes "',
+        "yes .",
+        "yes,",
+        "no:",
+        "(yes)",
+        "yeſ",
+        '{"relevant":"yes"}',
+        "```yes```",
+        "",
+        " ",
+        "maybe",
+        None,
+        1,
+    ],
+)
+async def test_malformed_reply_is_not_a_decision(
+    reply,
+    configure_ll_model,
+    prompt_config_factory,
+    monkeypatch,
+    caplog,
+):
+    _enabled(configure_ll_model, prompt_config_factory)
+    invoke = _response(monkeypatch, reply)
+    result = await vs_grade._vs_grade_impl("private question", [{"page_content": "private passage"}])
+    invoke.assert_awaited_once()
+    assert result == grade_error("invalid_response", 1)
+    assert result.relevant is None and result.grading_performed is False
+    assert "private question" not in caplog.text and "private passage" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIConnectionError("private service detail", "openai", "gpt-grade"),
+        TimeoutError("private service detail"),
+        RuntimeError("private service detail"),
+    ],
+)
+async def test_service_failure_is_not_irrelevance(
+    error,
+    configure_ll_model,
+    prompt_config_factory,
+    monkeypatch,
+    caplog,
+):
+    _enabled(configure_ll_model, prompt_config_factory)
+    invoke = _error(monkeypatch, error)
+    result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    invoke.assert_awaited_once()
+    assert result == grade_error("service_error", 1)
+    assert "private service detail" not in caplog.text
+    assert "private service detail" not in result.model_dump_json()
+
+
+async def test_disabled_is_an_explicit_bypass(monkeypatch):
+    settings.client_settings.vector_search.grade = False
+
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("No model invocation expected")
+
+    monkeypatch.setattr(vs_grade, "_grade_documents_with_llm", unexpected)
+    result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    assert result.status == "skipped" and result.skip_reason == "grading_disabled"
+    assert result.relevant is None and result.grading_performed is False
+    assert result.formatted_documents == "Doc"
+
+
+@pytest.mark.parametrize("documents", [[], [{"page_content": "  "}]])
+async def test_empty_documents_do_not_invoke_model(documents, monkeypatch):
+    monkeypatch.setattr(vs_grade, "resolve_client", lambda *_: pytest.fail("No configuration needed"))
+    result = await vs_grade._vs_grade_impl("Q", documents)
+    assert result.status == "skipped" and result.skip_reason == "empty_documents"
+    assert result.relevant is None and result.formatted_documents == ""
+
+
+@pytest.mark.parametrize("documents", [[{}], [{"page_content": 3}], ["text"]])
+async def test_malformed_records_return_input_error(documents):
+    assert await vs_grade._vs_grade_impl("Q", documents) == grade_error("invalid_documents", len(documents))
+
+
+async def test_missing_prompt(configure_ll_model, monkeypatch):
     settings.client_settings.vector_search.grade = True
     configure_ll_model(provider="openai", model_id="gpt-grade")
-    prompt_config_factory("optimizer_vs-grade", "Prompt {question} :: {documents}")
-    _patch_llm_with_response(monkeypatch, "No")
-
-    response = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
-
-    assert response.relevant == "no"
-    assert response.formatted_documents == ""
+    monkeypatch.setattr(vs_grade, "find_prompt", lambda _: None)
+    assert await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}]) == grade_error("missing_prompt", 1)
 
 
-async def test_vs_grade_api_connection_error(configure_ll_model, prompt_config_factory, monkeypatch):
-    """Connection errors should fall back to success with 'yes'."""
+async def test_invalid_prompt(configure_ll_model, prompt_config_factory):
     settings.client_settings.vector_search.grade = True
     configure_ll_model(provider="openai", model_id="gpt-grade")
-    prompt_config_factory("optimizer_vs-grade", "Prompt {question} :: {documents}")
-    _patch_llm_with_error(monkeypatch, APIConnectionError("network", "openai", "gpt-grade"))
-
-    response = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
-
-    assert response.relevant == "yes"
-    assert response.status == "success"
+    prompt_config_factory("optimizer_vs-grade", "Unknown {private_placeholder}")
+    result = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
+    assert result == grade_error("invalid_prompt", 1)
 
 
-async def test_vs_grade_generic_error(prompt_config_factory, monkeypatch):
-    """Unexpected errors should set status to error."""
+async def test_configuration_failure(prompt_config_factory, monkeypatch):
     settings.client_settings.vector_search.grade = True
-    prompt_config_factory("optimizer_vs-grade", "Prompt {question}")
 
-    def _bad_impl(*_args: Any, **_kwargs: Any):
-        raise RuntimeError("boom")
+    def fail(*args, **kwargs):
+        raise RuntimeError("private configuration detail")
 
-    monkeypatch.setattr("server.app.mcp.tools.vs_grade.LiteLlmModelSpec.from_ll_model_settings", _bad_impl)
-
-    response = await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}])
-
-    assert response.status == "error"
-    assert response.error == "boom"
+    monkeypatch.setattr(vs_grade.LiteLlmModelSpec, "from_ll_model_settings", fail)
+    assert await vs_grade._vs_grade_impl("Q", [{"page_content": "Doc"}]) == grade_error("configuration_error", 1)
 
 
-async def test_grade_documents_with_llm_missing_prompt(monkeypatch):
-    """Missing prompt should default to 'yes'."""
-    _patch_llm_with_response(monkeypatch, "irrelevant")
-    monkeypatch.setattr("server.app.mcp.tools.vs_grade.find_prompt", lambda name: None)
-
-    result = await vs_grade._grade_documents_with_llm("Q", "Docs", _DUMMY_SPEC)
-
-    assert result == "yes"
-
-
-async def test_grade_documents_with_llm_invalid_response(prompt_config_factory, monkeypatch, caplog):
-    """Invalid LLM response should log and return 'yes'."""
-    prompt_config_factory("optimizer_vs-grade", "Prompt {question} :: {documents}")
-    _patch_llm_with_response(monkeypatch, "maybe")
-    caplog.set_level("ERROR")
-
-    result = await vs_grade._grade_documents_with_llm("Q", "Docs", _DUMMY_SPEC)
-
-    assert result == "yes"
-    assert "LLM did not return binary relevant" in caplog.text
-
-
-async def test_register_grade_tool(monkeypatch, caplog):
-    """Registered grade tool should call implementation and log the request."""
-
-    async def _fake_impl(question: str, documents: List[dict], client: str = "CONFIGURED") -> VectorGradeResponse:
-        return VectorGradeResponse(
-            relevant="yes",
-            formatted_documents="",
-            grading_performed=False,
-            num_documents=len(documents),
-            status=question,
-        )
-
-    monkeypatch.setattr(vs_grade, "_vs_grade_impl", _fake_impl)
-
+@pytest.mark.parametrize(
+    "payload",
+    ["{bad", "null", "1", "{}", '{"documents": {}}', '{"documents": [], "status": "error"}', '[{"page_content": 1}]'],
+)
+async def test_registered_tool_returns_structured_input_error(payload):
     vs_grade.register_grade_tool()
-
     tool = cast(FunctionTool, await mcp.local_provider.get_tool("optimizer_vs_grade"))
+    result = await tool.fn(thread_id="abc", question="Q", documents=payload)
+    assert result == grade_error("invalid_documents")
 
-    caplog.set_level("INFO", logger=vs_grade.__name__)
-    response = await tool.fn(
-        thread_id="abc",
-        question="test",
-        documents=[{"page_content": "Doc"}],
+
+async def test_registered_tool_keeps_workspace_boundary(monkeypatch):
+    settings.client_settings.vector_search.grade = False
+
+    async def workspace(_):
+        raise RuntimeError("private workspace detail")
+
+    monkeypatch.setattr(vs_grade, "mcp_workspace_key", workspace)
+    vs_grade.register_grade_tool()
+    tool = cast(FunctionTool, await mcp.local_provider.get_tool("optimizer_vs_grade"))
+    assert await tool.fn(thread_id="abc", question="Q", documents=[{"page_content": "Doc"}]) == grade_error(
+        "configuration_error", 1
     )
 
-    assert response.status == "test"
-    assert "VS Grade (Thread ID: abc, Docs: 1)" in caplog.messages
+
+async def test_registered_tool_accepts_retriever_envelope(monkeypatch):
+    settings.client_settings.vector_search.grade = False
+
+    async def workspace(_):
+        return "CONFIGURED"
+
+    monkeypatch.setattr(vs_grade, "mcp_workspace_key", workspace)
+    vs_grade.register_grade_tool()
+    tool = cast(FunctionTool, await mcp.local_provider.get_tool("optimizer_vs_grade"))
+    result = await tool.fn(
+        thread_id="abc",
+        question="Q",
+        documents=json.dumps({"status": "success", "documents": [{"page_content": "Doc"}]}),
+    )
+    assert result.skip_reason == "grading_disabled" and result.formatted_documents == "Doc"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"status": "success", "relevant": "yes", "grading_performed": False},
+        {"status": "error", "relevant": "yes", "error_code": "service_error"},
+        {"status": "skipped", "relevant": "no", "skip_reason": "empty_documents"},
+    ],
+)
+def test_inconsistent_outcomes_are_rejected(values):
+    with pytest.raises(ValidationError):
+        GradeOutcome.model_validate(values)
+
+
+def test_error_cannot_carry_passages():
+    with pytest.raises(ValidationError):
+        VectorGradeResponse(status="error", error_code="service_error", formatted_documents="Doc", num_documents=1)

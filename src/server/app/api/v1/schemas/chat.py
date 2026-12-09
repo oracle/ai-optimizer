@@ -16,6 +16,8 @@ from server.app.agent_memory.schemas import (
     MAX_MEMORY_STORE_ID_LENGTH,
 )
 
+from server.app.models.grading import GradeOutcome
+
 # ---------------------------------------------------------------------------
 # Shared typed models
 # ---------------------------------------------------------------------------
@@ -35,6 +37,7 @@ class VsMetadata(BaseModel):
     documents: list[dict] = []
     searched_tables: Optional[list[str]] = None
     context_input: Optional[str] = None
+    grading: Optional[GradeOutcome] = None
 
 
 class SqlMetadata(BaseModel):

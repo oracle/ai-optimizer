@@ -6,6 +6,7 @@ Tests for the VecSearch flow definition and runtime loading.
 """
 # spell-checker: disable
 
+import pytest
 from pyagentspec.flows.nodes import EndNode, LlmNode, StartNode, ToolNode
 from pyagentspec.mcp import MCPTool
 from pyagentspec.serialization import AgentSpecSerializer
@@ -332,10 +333,11 @@ class TestGradeRelevantOutput:
         )
         assert edge is None
 
-    def test_grade_relevant_default_is_yes(self):
-        """Verify the grade_relevant property defaults to 'yes'."""
+    @pytest.mark.parametrize("enabled, expected", [(True, ""), (False, "grading_disabled")])
+    def test_grade_relevant_default_matches_setting(self, enabled, expected):
+        """The grade-disabled path carries an explicit non-decision marker."""
         flow = build_vecsearch_flow(
-            _settings_with_toggles(grade=False),
+            _settings_with_toggles(grade=enabled),
             MOCK_SERVER_URL,
             MOCK_API_KEY,
             MOCK_SYSTEM_PROMPT,
@@ -343,7 +345,7 @@ class TestGradeRelevantOutput:
         end_nodes = [n for n in flow.nodes if isinstance(n, EndNode)]
         assert end_nodes[0].outputs is not None
         grade_prop = next(o for o in end_nodes[0].outputs if o.title == "grade_relevant")
-        assert grade_prop.default == "yes"
+        assert grade_prop.default == expected
 
 
 class TestBuildVecsearchFlowDiscoveryOnly:

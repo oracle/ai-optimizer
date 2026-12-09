@@ -13,7 +13,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from server.app.api.v1.schemas.chat import SqlMetadata
-from server.app.runtime.common import SessionMetadata
+from server.app.runtime.common import ClassifierDecision, SessionMetadata
 from server.app.runtime.langgraph.multi_tool import CombinedSession
 from server.app.runtime.langgraph.session import (
     GraphFlowSession,
@@ -346,7 +346,7 @@ class TestCombinedSessionGradeRelevant:
         mock_acompletion.return_value = mock_litellm_response("both")
         session = _make_combined_session(
             nl2sql_answer="sql result",
-            grade_relevant='{"relevant": "no", "formatted_documents": ""}',
+            grade_relevant='{"status":"success","relevant":"no","grading_performed":true,"num_documents":1,"formatted_documents":""}',
         )
         result = await session.execute("list connections", thread_id="t-1")
         assert result == "sql result"
@@ -360,7 +360,7 @@ class TestCombinedSessionGradeRelevant:
         mock_acompletion.return_value = mock_litellm_response("both")
         session = _make_combined_session(
             vs_metadata={"documents": [{"source": "doc1"}]},
-            grade_relevant='{"relevant": "no", "formatted_documents": ""}',
+            grade_relevant='{"status":"success","relevant":"no","grading_performed":true,"num_documents":1,"formatted_documents":""}',
         )
         await session.execute("list connections", thread_id="t-1")
         assert session.last_metadata.vs_metadata is not None
@@ -377,7 +377,7 @@ class TestCombinedSessionGradeRelevant:
         session = _make_combined_session(
             vs_answer="doc answer",
             vs_metadata={"documents": [{"source": "doc2"}]},
-            grade_relevant='{"relevant": "yes", "formatted_documents": "docs"}',
+            grade_relevant='{"status":"success","relevant":"yes","grading_performed":true,"num_documents":1,"formatted_documents":"docs"}',
         )
         result = await session.execute("Is redo log right?", thread_id="t-1")
         assert result == "synthesized answer"
@@ -434,3 +434,19 @@ class TestCombinedSessionTokenUsage:
         assert tu is not None
         assert tu.prompt_tokens >= 200
         assert tu.completion_tokens >= 80
+
+
+@pytest.mark.parametrize("code", ["invalid_response", "service_error"])
+async def test_combined_does_not_synthesize_failed_grade(code):
+    from server.app.models.grading import grade_error
+
+    session = _make_combined_session(
+        grade_relevant=grade_error(code, 1).model_dump_json(), vs_metadata={"documents": [{"page_content": "Doc"}]}
+    )
+    session.classify = AsyncMock(return_value=(ClassifierDecision.BOTH, None))
+    session.synthesize = AsyncMock(side_effect=AssertionError("Failed document branch cannot be synthesized"))
+    assert await session.execute("Q", "t1") == "sql answer"
+    assert session.last_metadata.grade_outcome is not None
+    assert session.last_metadata.grade_outcome.error_code == code
+    assert session.last_metadata.grade_relevant is None
+    session.synthesize.assert_not_awaited()
