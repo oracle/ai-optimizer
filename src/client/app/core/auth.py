@@ -35,6 +35,10 @@ def _clear_session() -> None:
     state.pop("settings", None)
     state.pop("private_chat_messages", None)
     state.pop("persist_chat", None)
+    state.pop("memory_store_id", None)
+    state.pop("conversation_picker", None)
+    state.pop("creating_conversation", None)
+    state.pop("show_memory_settings", None)
     state.pop("editing_conversation", None)
 
 

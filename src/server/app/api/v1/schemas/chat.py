@@ -16,6 +16,7 @@ from server.app.agent_memory.schemas import (
     MAX_MEMORY_STORE_ID_LENGTH,
 )
 from server.app.models.grading import GradeOutcome
+from server.app.models.schemas import ModelIdentity
 
 # ---------------------------------------------------------------------------
 # Shared typed models
@@ -68,6 +69,20 @@ class ConversationRename(BaseModel):
     title: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_CONVERSATION_TITLE_LENGTH)
     ]
+
+
+class MemoryStoreCreate(BaseModel):
+    """Administrator request for a vector-backed memory store."""
+
+    alias: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
+    embedding_model: ModelIdentity
+
+    @model_validator(mode="after")
+    def _require_embedding_model(self) -> "MemoryStoreCreate":
+        if not self.embedding_model.provider or not self.embedding_model.id:
+            raise ValueError("Select an embedding model")
+        return self
 
 
 class ChatMessage(BaseModel):

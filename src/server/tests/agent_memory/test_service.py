@@ -17,7 +17,11 @@ from server.app.agent_memory.lifecycle import (
     close_agent_memory,
     initialize_agent_memory,
 )
-from server.app.agent_memory.repository import ActiveMemoryThread, PendingMemoryTurn
+from server.app.agent_memory.repository import (
+    ActiveMemoryThread,
+    MemoryStoreMetadataConflictError,
+    PendingMemoryTurn,
+)
 from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryStoreConfig, default_memory_store
 from server.app.agent_memory.security import memory_end_user_name
 from server.app.agent_memory.service import (
@@ -40,6 +44,7 @@ from server.app.database.config import close_pool, create_sync_pool
 from server.app.database.registry import init_core_database
 from server.app.database.schemas import DatabaseConfig
 from server.app.database.sql import execute_sql
+from server.app.models.schemas import ModelConfig, ModelIdentity
 from server.tests.conftest import make_core_db_config
 
 
@@ -119,6 +124,78 @@ async def test_scope_from_another_service_is_rejected():
 
     with pytest.raises(AgentMemoryForbiddenError, match="scope"):
         await second.load_visible_history(scope)
+
+
+@pytest.mark.unit
+async def test_store_listing_marks_last_available_store_as_preferred():
+    context = _auth_context()
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    service = AgentMemoryService(lifecycle)
+    with patch(
+        "server.app.agent_memory.service.get_last_active_memory_store",
+        new_callable=AsyncMock,
+        return_value=DEFAULT_MEMORY_STORE_ID,
+    ):
+        stores = await service.list_stores(context)
+
+    assert len(stores) == 1
+    assert stores[0].memory_store_id == DEFAULT_MEMORY_STORE_ID
+    assert stores[0].preferred is True
+
+
+@pytest.mark.unit
+async def test_admin_store_creation_derives_dimension_from_selected_available_model(monkeypatch):
+    context = _auth_context(admin=True)
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    lifecycle.create_store = AsyncMock(
+        side_effect=lambda store, _models, _profiles: MemoryStoreRuntimeState(store, True)
+    )
+    embeddings = MagicMock()
+    embeddings.aembed_query = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    model = ModelConfig(
+        type="embed",
+        provider="openai",
+        id="embed",
+        enabled=True,
+        status="available",
+    )
+    monkeypatch.setattr(settings, "model_configs", [model])
+    monkeypatch.setattr("server.app.agent_memory.service.get_client_embed", MagicMock(return_value=embeddings))
+    service = AgentMemoryService(lifecycle)
+
+    result = await service.create_store(
+        context,
+        alias="Semantic memory",
+        embedding_model=ModelIdentity(provider="openai", id="embed"),
+    )
+
+    assert result.config.embedding_dimension == 3
+    assert result.config.embedding_model is not None
+    assert (result.config.embedding_model.provider, result.config.embedding_model.id) == ("openai", "embed")
+    lifecycle.create_store.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_admin_store_creation_reports_alias_conflict(monkeypatch):
+    context = _auth_context(admin=True)
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    lifecycle.create_store = AsyncMock(side_effect=MemoryStoreMetadataConflictError())
+    embeddings = MagicMock()
+    embeddings.aembed_query = AsyncMock(return_value=[0.1, 0.2])
+    monkeypatch.setattr(
+        settings,
+        "model_configs",
+        [ModelConfig(type="embed", provider="openai", id="embed", enabled=True, status="available")],
+    )
+    monkeypatch.setattr("server.app.agent_memory.service.get_client_embed", MagicMock(return_value=embeddings))
+    service = AgentMemoryService(lifecycle)
+
+    with pytest.raises(AgentMemoryConflictError, match="name"):
+        await service.create_store(
+            context,
+            alias="Existing memory",
+            embedding_model=ModelIdentity(provider="openai", id="embed"),
+        )
 
 
 @pytest.mark.unit
@@ -374,6 +451,37 @@ async def test_failed_conversation_delete_does_not_rotate_active_thread():
 
     client.delete_thread_async.assert_awaited_once_with(scope.active_thread.thread_id)
     rotate.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_user_delete_timeout_preserves_application_memory_state():
+    context = _auth_context()
+    client = MagicMock()
+    client.delete_user_async = AsyncMock(side_effect=TimeoutError)
+    lifecycle = _lifecycle(MagicMock(), client)
+
+    @asynccontextmanager
+    async def deletion_client(_store_id):
+        yield client
+
+    lifecycle.deletion_client = deletion_client
+    service = AgentMemoryService(lifecycle)
+    scope = MemoryScope.create(
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        active_thread=_active_thread(context.principal.user_id),
+        seal=service._scope_seal,
+        end_user_security_context=None,
+    )
+    with (
+        patch("server.app.agent_memory.service.lock_user_memory_state", new_callable=AsyncMock),
+        patch("server.app.agent_memory.service.delete_user_memory_state", new_callable=AsyncMock) as delete_state,
+        pytest.raises(AgentMemoryDeletionError),
+    ):
+        await service.delete_user_data(scope)
+
+    client.delete_user_async.assert_awaited_once_with(str(context.principal.user_id), cascade=True)
+    delete_state.assert_not_awaited()
 
 
 async def _verify_durable_chat_history(

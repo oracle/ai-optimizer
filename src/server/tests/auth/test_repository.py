@@ -118,7 +118,7 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     identity = ("LOGICAL_DB", "APP_SCHEMA")
     now = datetime.now(UTC)
     existing = (*repository._configured_authority(oidc_settings, identity), now, now)
-    execute = AsyncMock(side_effect=[[existing], *([None] * 12)])
+    execute = AsyncMock(side_effect=[[existing], *([None] * 13)])
     conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
     expected = SimpleNamespace(auth_mode="local_users")
     monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=identity))
@@ -134,6 +134,8 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     conn.rollback.assert_not_awaited()
     statements = [call.args[1] for call in execute.await_args_list]
     assert statements[0].endswith("FOR UPDATE")
+    assert "SELECT 1 FROM aio_memory_active_threads" in statements[1]
+    assert "aio_memory_pending_turns" in statements[1]
     assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 5
     assert "DELETE FROM aio_auth_sessions" in statements
     assert "DELETE FROM aio_auth_audit" in statements
@@ -156,6 +158,19 @@ async def test_realm_reset_refuses_different_core(monkeypatch):
     with pytest.raises(ValueError, match="Authentication authority does not match"):
         await repository._reset_authentication_realm(cast(Any, object()), existing, expected)
     execute.assert_not_awaited()
+
+
+async def test_realm_reset_aborts_while_user_memory_exists(monkeypatch):
+    app_settings = _settings()
+    existing = ("OIDC", repository.SCHEMA_VERSION, "LOGICAL_DB", "APP_SCHEMA", "issuer", "subject")
+    expected = repository._configured_authority(app_settings, ("LOGICAL_DB", "APP_SCHEMA"))
+    execute = AsyncMock(return_value=[(1,)])
+    monkeypatch.setattr(repository, "execute_sql", execute)
+
+    with pytest.raises(ValueError, match="Agent Memory data"):
+        await repository._reset_authentication_realm(cast(Any, object()), existing, expected)
+
+    assert len(execute.await_args_list) == 1
 
 
 async def test_oidc_resolution_locks_and_checks_runtime_authority(monkeypatch):

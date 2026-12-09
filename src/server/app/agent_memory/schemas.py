@@ -107,6 +107,20 @@ class MemoryStoreConfig(BaseModel):
         return "vector" if self.embedding_model is not None else "keyword"
 
 
+class MemoryStoreSummary(BaseModel):
+    """User-facing immutable store metadata and current runtime readiness."""
+
+    memory_store_id: str
+    alias: str
+    description: str | None = None
+    search_strategy: MemorySearchStrategy
+    embedding_model: MemoryEmbeddingModel | None = None
+    available: bool
+    unavailable_reason: str | None = None
+    preferred: bool = False
+    created_at: datetime
+
+
 class SavedConversation(BaseModel):
     """A saved thread available to its owner."""
 

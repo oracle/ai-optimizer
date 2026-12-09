@@ -171,7 +171,8 @@ async def test_concurrent_chat_receives_each_request_credential(app_client, two_
     del two_users
     observed = []
 
-    async def execute_chat(question, client, bearer, *, history):
+    async def execute_chat(question, client, bearer, *, history, memory_context):
+        del history, memory_context
         observed.append((client, bearer))
         return {"result": question}
 

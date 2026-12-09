@@ -12,7 +12,17 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID, MemoryContext, MemoryMessage, SavedConversation
+from server.app.agent_memory.lifecycle import MemoryStoreRuntimeState
+from server.app.agent_memory.schemas import (
+    DEFAULT_MEMORY_STORE_ID,
+    MemoryContext,
+    MemoryEmbeddingModel,
+    MemoryMessage,
+    MemoryStoreConfig,
+    MemoryStoreSummary,
+    SavedConversation,
+    default_memory_store,
+)
 from server.app.agent_memory.service import (
     AgentMemoryConflictError,
     AgentMemoryForbiddenError,
@@ -47,6 +57,16 @@ def memory_service(monkeypatch):
         resume_thread=AsyncMock(return_value=scope),
         set_conversation_title=AsyncMock(),
         delete_thread=AsyncMock(),
+        delete_user_data=AsyncMock(),
+        list_stores=AsyncMock(
+            return_value=(
+                MemoryStoreSummary(
+                    **default_memory_store().model_dump(),
+                    available=True,
+                ),
+            )
+        ),
+        create_store=AsyncMock(),
     )
     monkeypatch.setattr(chat_endpoint, "get_agent_memory_service", lambda: service)
     return service
@@ -322,7 +342,7 @@ async def test_durable_completion_replays_only_eligible_recent_messages(
         json={"messages": [{"role": "user", "content": "Current question"}]},
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     assert response.json()["persisted"] is True
     memory_service.load_recent_history.assert_awaited_once()
     assert engine.await_args is not None
@@ -664,3 +684,65 @@ async def test_delete_conversation_is_bound_to_active_thread(app_client, auth_he
     response = await app_client.delete(f"/v1/chat/conversations/{scope.active_thread.thread_id}", headers=auth_headers)
     assert response.status_code == 204
     memory_service.delete_thread.assert_awaited_once_with(scope)
+
+
+@pytest.mark.unit
+async def test_memory_stores_report_model_and_availability(app_client, auth_headers, memory_service):
+    unavailable = MemoryStoreConfig(
+        alias="Semantic memory",
+        embedding_model=MemoryEmbeddingModel(provider="openai", id="embed"),
+        embedding_dimension=1536,
+    )
+    memory_service.list_stores.return_value = (
+        MemoryStoreSummary(**default_memory_store().model_dump(), available=True),
+        MemoryStoreSummary(
+            **unavailable.model_dump(),
+            available=False,
+            unavailable_reason="The memory store's embedding model is disabled",
+        ),
+    )
+
+    response = await app_client.get("/v1/chat/memory-stores", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()[0]["search_strategy"] == "keyword"
+    assert response.json()[1]["embedding_model"] == {"provider": "openai", "id": "embed"}
+    assert response.json()[1]["available"] is False
+
+
+@pytest.mark.unit
+async def test_admin_can_create_vector_memory_store(app_client, auth_headers, memory_service):
+    config = MemoryStoreConfig(
+        alias="Semantic memory",
+        description="Uses the selected embedding model",
+        embedding_model=MemoryEmbeddingModel(provider="openai", id="embed"),
+        embedding_dimension=1536,
+    )
+    memory_service.create_store.return_value = MemoryStoreRuntimeState(config, True)
+
+    response = await app_client.post(
+        "/v1/chat/memory-stores",
+        headers=auth_headers,
+        json={
+            "alias": "Semantic memory",
+            "description": "Uses the selected embedding model",
+            "embedding_model": {"provider": "openai", "id": "embed"},
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["search_strategy"] == "vector"
+    memory_service.create_store.assert_awaited_once()
+    assert memory_service.create_store.await_args.kwargs["alias"] == "Semantic memory"
+    assert memory_service.create_store.await_args.kwargs["embedding_model"].provider == "openai"
+
+
+@pytest.mark.unit
+async def test_forget_all_deletes_owned_memory_and_creates_fresh_thread(app_client, auth_headers, memory_service):
+    scope = memory_service.resolve_scope.return_value
+
+    response = await app_client.delete("/v1/chat/memory", headers=auth_headers)
+
+    assert response.status_code == 204, response.text
+    memory_service.delete_user_data.assert_awaited_once_with(scope)
+    assert memory_service.resolve_scope.await_count == 2

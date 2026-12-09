@@ -1,5 +1,6 @@
 """CORE repositories for memory-store metadata and active thread pointers."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -195,6 +196,18 @@ async def get_or_create_active_thread(
     return _active_thread_from_row(rows[0])
 
 
+async def get_last_active_memory_store(conn: oracledb.AsyncConnection, user_id: UUID) -> str | None:
+    """Return the store most recently selected by this application user."""
+    rows = await execute_sql(
+        conn,
+        "SELECT memory_store_id FROM aio_memory_active_threads "
+        "WHERE user_id = :user_id ORDER BY updated DESC, created DESC FETCH FIRST 1 ROW ONLY",
+        {"user_id": user_id.bytes},
+        max_rows=1,
+    )
+    return str(rows[0][0]) if rows else None
+
+
 async def lock_active_thread(conn: oracledb.AsyncConnection, active: ActiveMemoryThread) -> None:
     """Lock the selected pointer during a write and reject a concurrent rotation."""
     try:
@@ -263,8 +276,25 @@ async def rotate_active_thread(
     return _active_thread_from_row(updated_rows[0])
 
 
-async def delete_active_threads_for_user(conn: oracledb.AsyncConnection, user_id: UUID) -> None:
-    """Delete all active pointers after the user's managed memory is removed."""
+async def lock_user_memory_state(
+    conn: oracledb.AsyncConnection,
+    user_id: UUID,
+    memory_store_ids: Sequence[str],
+) -> None:
+    """Serialize complete user deletion with active-thread turn writers."""
+    for memory_store_id in memory_store_ids:
+        active = await get_or_create_active_thread(conn, user_id, memory_store_id)
+        await lock_active_thread(conn, active)
+
+
+async def delete_user_memory_state(conn: oracledb.AsyncConnection, user_id: UUID) -> None:
+    """Delete all application-owned memory state in one transaction."""
+    await execute_sql(
+        conn,
+        "DELETE FROM aio_memory_pending_turns WHERE user_id = :user_id",
+        {"user_id": user_id.bytes},
+        ignored_error_codes=frozenset(),
+    )
     await execute_sql(
         conn,
         "DELETE FROM aio_memory_active_threads WHERE user_id = :user_id",

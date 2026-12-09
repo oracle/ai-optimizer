@@ -1,6 +1,7 @@
 """Authenticated application adapter for Oracle AI Agent Memory."""
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -18,19 +19,24 @@ from oracleagentmemory.core.oracleagentmemory import OracleAgentMemory
 
 from server.app.auth.models import AuthContext
 from server.app.core.settings import settings
+from server.app.models.litellm_utils import get_client_embed
 from server.app.models.schemas import ModelIdentity
 
-from .lifecycle import AgentMemoryLifecycle, MemoryStoreRuntimeState, get_agent_memory_lifecycle
+from .lifecycle import AgentMemoryLifecycle, MemoryStoreRuntimeState, _select_oci_profile, get_agent_memory_lifecycle
+from .models import resolve_store_embedding_model
 from .repository import (
     ActiveMemoryThread,
     ActiveThreadConflictError,
+    MemoryStoreMetadataConflictError,
     PendingMemoryTurn,
-    delete_active_threads_for_user,
     delete_pending_turn,
     delete_pending_turns_for_thread,
+    delete_user_memory_state,
+    get_last_active_memory_store,
     get_or_create_active_thread,
     list_pending_turns,
     lock_active_thread,
+    lock_user_memory_state,
     mark_pending_turn_attempt,
     rotate_active_thread,
     save_pending_turn,
@@ -43,11 +49,13 @@ from .schemas import (
     MemoryMessage,
     MemorySearchResult,
     MemoryStoreConfig,
+    MemoryStoreSummary,
     SavedConversation,
 )
 from .security import MemorySecurityContextResolver, memory_end_user_name
 
 AGENT_ID = "AI_OPTIMIZER"
+LOGGER = logging.getLogger(__name__)
 _TURN_ID_NAMESPACE = UUID("1694e15c-ab7c-44c7-936a-7b819bd3bb18")
 _CONTEXT_MAX_RESULTS = 5
 _CONTEXT_TOKEN_BUDGET = 2_000
@@ -215,6 +223,8 @@ class AgentMemoryService:
             raise exc
         if isinstance(exc, ActiveThreadConflictError):
             raise AgentMemoryConflictError("Conversation changed. Retry with current history.") from None
+        if isinstance(exc, MemoryStoreMetadataConflictError):
+            raise AgentMemoryConflictError("A memory store with that name already exists") from None
         if isinstance(exc, (ValueError, TypeError, KeyError)):
             raise AgentMemoryConfigurationError("The Agent Memory operation is invalid") from None
         if isinstance(exc, oracledb.DatabaseError) and _database_error_code(exc) in {1031, 28115, 28239}:
@@ -311,8 +321,25 @@ class AgentMemoryService:
             await self._thread(scope, ensure_exists=True)
         return scope
 
+    async def list_stores(self, context: AuthContext) -> tuple[MemoryStoreSummary, ...]:
+        """Return visible stores, including unavailable immutable definitions."""
+        try:
+            async with self._lifecycle.metadata_pool.acquire() as conn:
+                preferred_store_id = await get_last_active_memory_store(conn, context.principal.user_id)
+        except Exception as exc:
+            self._raise_stable(exc)
+        return tuple(
+            MemoryStoreSummary(
+                **state.config.model_dump(),
+                available=state.available,
+                unavailable_reason=state.unavailable_reason,
+                preferred=state.available and state.config.memory_store_id == preferred_store_id,
+            )
+            for state in self._lifecycle.stores
+        )
+
     def list_compatible_stores(self, context: AuthContext) -> tuple[MemoryStoreRuntimeState, ...]:
-        """Return stores usable by the authenticated application user."""
+        """Return stores currently usable by the authenticated application user."""
         del context
         return tuple(state for state in self._lifecycle.stores if state.available)
 
@@ -328,9 +355,33 @@ class AgentMemoryService:
         """Create one immutable store on behalf of an authenticated administrator."""
         if "admin" not in context.principal.roles:
             raise AgentMemoryForbiddenError("Administrator access is required")
-        model = None
-        if embedding_model is not None:
-            model = MemoryEmbeddingModel.model_validate(embedding_model.model_dump())
+        if embedding_model is None:
+            raise AgentMemoryConfigurationError("An embedding model is required")
+        model = MemoryEmbeddingModel.model_validate(embedding_model.model_dump())
+        if embedding_dimension is None:
+            probe_store = MemoryStoreConfig(
+                alias=alias,
+                description=description,
+                embedding_model=model,
+                embedding_dimension=1,
+                created_by=context.principal.user_id,
+            )
+            try:
+                configured = resolve_store_embedding_model(probe_store, settings.model_configs)
+                if configured is None:
+                    raise AgentMemoryConfigurationError("The selected embedding model is unavailable")
+                profile = _select_oci_profile(settings.oci_configs)
+                vector = await asyncio.wait_for(
+                    get_client_embed(model, profile).aembed_query("AI Optimizer memory store setup"),
+                    timeout=30,
+                )
+                embedding_dimension = len(vector)
+                if embedding_dimension < 1:
+                    raise AgentMemoryConfigurationError("The selected embedding model returned no dimensions")
+            except AgentMemoryError:
+                raise
+            except Exception as exc:
+                self._raise_stable(exc)
         store = MemoryStoreConfig(
             alias=alias,
             description=description,
@@ -688,19 +739,28 @@ class AgentMemoryService:
         self._require_scope(scope)
 
         async def delete_from_store(store_id: str) -> None:
-            client = await self._store_client(store_id)
-            await client.delete_user_async(scope.memory_user_id, cascade=True)
+            async with self._lifecycle.deletion_client(store_id) as client:
+                # The SDK waits for earlier extraction accepted by this client
+                # and raises TimeoutError before deleting when that wait expires.
+                await client.delete_user_async(scope.memory_user_id, cascade=True)
 
         try:
-            store_ids = [state.config.memory_store_id for state in self._lifecycle.stores if state.available]
+            store_ids = [state.config.memory_store_id for state in self._lifecycle.stores]
             if self._own_row_policy_enabled:
                 for store_id in store_ids:
                     await self._lifecycle.ensure_end_user(scope.user_id, store_id)
-            async with self._operation(scope):
-                await asyncio.gather(*(delete_from_store(store_id) for store_id in store_ids))
             async with self._lifecycle.metadata_pool.acquire() as conn:
-                await delete_active_threads_for_user(conn, scope.user_id)
+                await lock_user_memory_state(conn, scope.user_id, store_ids)
+                async with self._operation(scope):
+                    for store_id in store_ids:
+                        await delete_from_store(store_id)
+                await delete_user_memory_state(conn, scope.user_id)
         except Exception as exc:
+            LOGGER.warning(
+                "Agent Memory user deletion did not complete; category=%s database_code=%s",
+                type(exc).__name__,
+                _database_error_code(exc) if isinstance(exc, oracledb.DatabaseError) else None,
+            )
             self._raise_stable(exc, deletion=True)
 
 

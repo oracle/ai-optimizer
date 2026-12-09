@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -187,6 +188,36 @@ class AgentMemoryLifecycle:
                 )
                 self._clients[memory_store_id] = client
             return client
+
+    @asynccontextmanager
+    async def deletion_client(self, memory_store_id: str):
+        """Open a store for identity deletion without requiring its embedder."""
+        if not self._accepting:
+            raise RuntimeError("Agent Memory is not accepting work")
+        existing = self._clients.get(memory_store_id)
+        if existing is not None:
+            yield existing
+            return
+        state = self._states.get(memory_store_id)
+        if state is None:
+            raise RuntimeError("The selected memory store does not exist")
+        protected = self._runtime_pool is not None
+        pool = self._runtime_pool if protected else self._memory_pool
+        if pool is None:
+            raise RuntimeError("Agent Memory deletion is unavailable")
+        deletion_store = state.config.model_copy(update={"embedding_model": None, "embedding_dimension": None})
+        client = await asyncio.to_thread(
+            _construct_client,
+            pool,
+            deletion_store,
+            SchemaPolicy.NO_CHECK if protected else SchemaPolicy.REQUIRE_EXISTING,
+            None,
+            self._owner if protected else None,
+        )
+        try:
+            yield client
+        finally:
+            await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
 
     async def ensure_end_user(self, user_id: UUID, memory_store_id: str) -> None:
         """Provision the mapped end user and the selected store's own-row grant."""

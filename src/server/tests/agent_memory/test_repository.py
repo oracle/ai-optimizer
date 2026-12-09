@@ -11,6 +11,7 @@ from server.app.agent_memory.repository import (
     ActiveThreadConflictError,
     PendingMemoryTurn,
     delete_pending_turn,
+    get_last_active_memory_store,
     get_or_create_active_thread,
     inspect_retention_readiness,
     list_memory_stores,
@@ -82,6 +83,24 @@ async def test_get_or_create_active_thread_returns_database_winner():
     assert thread.thread_id == "winner"
     assert thread.version == 1
     conn.commit.assert_awaited_once_with()
+
+
+@pytest.mark.unit
+async def test_last_active_memory_store_uses_most_recent_pointer():
+    user_id = uuid4()
+    with patch(
+        "server.app.agent_memory.repository.execute_sql",
+        new_callable=AsyncMock,
+        return_value=[("AIO_MEMORY_REC",)],
+    ) as execute:
+        store_id = await get_last_active_memory_store(MagicMock(), user_id)
+
+    assert store_id == "AIO_MEMORY_REC"
+    execute.assert_awaited_once()
+    call = execute.await_args
+    assert call is not None
+    assert "ORDER BY updated DESC" in call.args[1]
+    assert call.args[2] == {"user_id": user_id.bytes}
 
 
 @pytest.mark.unit

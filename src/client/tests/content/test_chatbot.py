@@ -70,7 +70,11 @@ def _ensure_chatbot_loaded():
         patch(f"{HELPERS}.state", state),
         patch(
             "client.app.core.api.api_get",
-            side_effect=lambda path: [] if path == "chat/conversations" else {"messages": [], "thread_id": "thread"},
+            side_effect=lambda path, **_kwargs: (
+                []
+                if path in {"chat/conversations", "chat/memory-stores"}
+                else {"messages": [], "thread_id": "thread", "memory_store_id": "AIO_MEMORY_DEF"}
+            ),
         ),
     ):
         import client.app.content.chatbot  # noqa: F401
@@ -151,7 +155,8 @@ def test_conversation_controls(mock_st, persist, thread_id, created_at, expected
     assert row.selectbox.call_args.kwargs["placeholder"] == expected_label
     if thread_id:
         assert row.selectbox.call_args.kwargs["format_func"](thread_id) == expected_label
-    row.button.assert_called_once_with("Edit", disabled=not persist)
+    assert row.button.call_args_list[0].args == ("Edit",)
+    assert row.button.call_args_list[0].kwargs == {"disabled": not persist}
 
 
 def test_edit_opens_modal_for_saved_conversation(mock_st):
@@ -167,7 +172,7 @@ def test_edit_opens_modal_for_saved_conversation(mock_st):
     ):
         _conversation_controls(True, "current")
 
-    dialog.assert_called_once_with("current", "Current chat")
+    dialog.assert_called_once_with("current", "Current chat", "AIO_MEMORY_DEF")
 
 
 # ---------------------------------------------------------------------------
@@ -512,6 +517,32 @@ class TestStreamChat:
                 pass
         assert metadata["sql_metadata"]["executed_sql"] == ["SELECT * FROM drivers"]
 
+    async def test_populates_memory_degradation_metadata(self):
+        state = _make_state()
+        chunks = [
+            (
+                'data: {"type": "completion", "content": "answer", "complete": true, '
+                '"memory_degraded": true, "memory_failure": "retrieval"}\n\n'
+            ),
+            "data: [DONE]\n\n",
+        ]
+        client_ctx = self._setup_async_client(chunks)
+
+        with (
+            patch(f"{MODULE}.state", state),
+            patch(f"{MODULE}._base_url", return_value="http://test/v1"),
+            patch(f"{MODULE}._headers", return_value={}),
+            patch(f"{MODULE}.httpx.AsyncClient", return_value=client_ctx),
+        ):
+            from client.app.content.chatbot import _stream_chat
+
+            metadata: dict = {}
+            async for _ in _stream_chat({"messages": []}, metadata):
+                pass
+
+        assert metadata["memory_degraded"] is True
+        assert metadata["memory_failure"] == "retrieval"
+
     async def test_error_type_raises(self):
         """Error-type SSE event raises RuntimeError."""
         state = _make_state()
@@ -601,6 +632,29 @@ class TestHandleChat:
 
             await _handle_chat("test", persist=True, thread_id=None)
         mock_st.caption.assert_called_once()
+
+    async def test_retrieval_degradation_is_visible(self, mock_st):
+        state = _make_state()
+
+        async def _mock_stream(_messages, metadata):
+            metadata.update(
+                answer="response",
+                persisted=True,
+                memory_degraded=True,
+                memory_failure="retrieval",
+            )
+            yield "response"
+
+        with (
+            patch(f"{MODULE}.st", mock_st),
+            patch(f"{MODULE}.state", state),
+            patch(f"{MODULE}._stream_chat", side_effect=_mock_stream),
+        ):
+            from client.app.content.chatbot import _handle_chat
+
+            await _handle_chat("test", persist=True, thread_id=None)
+
+        mock_st.warning.assert_called_once_with("Saved memory was unavailable for this reply.")
 
     async def test_vs_refs_rendered(self, mock_st):
         """Vector search references are rendered when vs_metadata is present."""
@@ -726,21 +780,95 @@ def test_resume_saved_conversation_leaves_incognito():
     with patch(f"{MODULE}.state", state), patch(f"{MODULE}.api_patch") as api_patch:
         _resume_conversation("previous-thread")
 
-    api_patch.assert_called_once_with("chat/conversations/previous-thread/resume")
+    api_patch.assert_called_once_with(
+        "chat/conversations/previous-thread/resume",
+        params={"memory_store_id": "AIO_MEMORY_DEF"},
+    )
     assert state["persist_chat"] is True
     assert "private_chat_messages" not in state
 
 
-@pytest.mark.parametrize(("choice", "persist"), [("new", True), ("incognito", False)])
-def test_conversation_picker_actions_can_be_repeated(choice, persist):
+@pytest.mark.parametrize("choice", ["new", "incognito"])
+def test_conversation_picker_actions_can_be_repeated(choice):
     from client.app.content.chatbot import _choose_conversation
 
     state = _make_state({"conversation_picker": choice})
     with patch(f"{MODULE}.state", state), patch(f"{MODULE}._start_conversation") as start:
         _choose_conversation("conversation_picker", None)
 
-    start.assert_called_once_with(persist=persist)
+    if choice == "new":
+        start.assert_not_called()
+        assert state["creating_conversation"] is True
+    else:
+        start.assert_called_once_with(persist=False)
     assert state["conversation_picker"] is None
+
+
+def test_new_conversation_selects_persistence_and_store(mock_st):
+    from client.app.content.chatbot import _new_conversation
+
+    stores = [
+        {
+            "memory_store_id": "AIO_MEMORY_DEF",
+            "alias": "Default memory",
+            "search_strategy": "keyword",
+            "embedding_model": None,
+            "available": True,
+        },
+        {
+            "memory_store_id": "AIO_MEMORY_VEC",
+            "alias": "Semantic memory",
+            "search_strategy": "vector",
+            "embedding_model": {"provider": "openai", "id": "embed"},
+            "available": True,
+        },
+    ]
+    mock_st.checkbox.return_value = True
+    mock_st.selectbox.return_value = "AIO_MEMORY_VEC"
+    mock_st.button.return_value = True
+    with (
+        patch(f"{MODULE}.st", mock_st),
+        patch(f"{MODULE}.state", _make_state()),
+        patch(f"{MODULE}._start_conversation") as start,
+    ):
+        unwrap(_new_conversation)(stores)
+
+    start.assert_called_once_with(persist=True, memory_store_id="AIO_MEMORY_VEC")
+    assert "openai/embed" in mock_st.selectbox.call_args.kwargs["format_func"]("AIO_MEMORY_VEC")
+
+
+def test_preferred_memory_store_survives_a_new_client_session():
+    from client.app.content.chatbot import _preferred_memory_store
+
+    stores = [
+        {"memory_store_id": "AIO_MEMORY_DEF", "available": True},
+        {"memory_store_id": "AIO_MEMORY_VEC", "available": True, "preferred": True},
+    ]
+
+    assert _preferred_memory_store(stores) == "AIO_MEMORY_VEC"
+
+    stores[1]["available"] = False
+    assert _preferred_memory_store(stores) == "AIO_MEMORY_DEF"
+
+
+def test_forget_all_requires_confirmation_and_resets_conversation(mock_st):
+    from client.app.content.chatbot import _memory_settings
+
+    mock_st.checkbox.return_value = True
+    mock_st.button.return_value = True
+    state = _make_state({"persist_chat": False, "memory_store_id": "AIO_MEMORY_VEC", "private_chat_messages": [{}]})
+    with (
+        patch(f"{MODULE}.st", mock_st),
+        patch(f"{MODULE}.state", state),
+        patch(f"{MODULE}.is_admin", return_value=False),
+        patch(f"{MODULE}.api_delete") as api_delete,
+    ):
+        unwrap(_memory_settings)([])
+
+    api_delete.assert_called_once_with("chat/memory", timeout=60)
+    assert state["persist_chat"] is True
+    assert state["memory_store_id"] == "AIO_MEMORY_DEF"
+    assert "private_chat_messages" not in state
 
 
 def test_edit_renames_saved_conversation(mock_st):
@@ -751,7 +879,11 @@ def test_edit_renames_saved_conversation(mock_st):
     with patch(f"{MODULE}.st", mock_st), patch(f"{MODULE}.api_patch") as api_patch:
         unwrap(_edit_conversation)("previous-thread", "Old name")
 
-    api_patch.assert_called_once_with("chat/conversations/previous-thread", json={"title": "Troubleshooting"})
+    api_patch.assert_called_once_with(
+        "chat/conversations/previous-thread",
+        json={"title": "Troubleshooting"},
+        params={"memory_store_id": "AIO_MEMORY_DEF"},
+    )
     mock_st.rerun.assert_called_once()
 
 
@@ -766,7 +898,11 @@ def test_edit_requires_confirmation_to_delete(mock_st, confirmed):
         unwrap(_edit_conversation)("previous-thread", "Old name")
 
     if confirmed:
-        api_delete.assert_called_once_with("chat/conversations/previous-thread", timeout=60)
+        api_delete.assert_called_once_with(
+            "chat/conversations/previous-thread",
+            params={"memory_store_id": "AIO_MEMORY_DEF"},
+            timeout=60,
+        )
         mock_st.rerun.assert_called_once()
     else:
         api_delete.assert_not_called()

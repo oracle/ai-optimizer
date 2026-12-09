@@ -196,6 +196,31 @@ async def test_create_store_persists_only_after_managed_schema_initialization():
 
 
 @pytest.mark.unit
+async def test_unavailable_vector_store_can_open_for_deletion_without_its_embedder():
+    lifecycle = AgentMemoryLifecycle(MagicMock(), MagicMock())
+    lifecycle._accepting = True
+    store = MemoryStoreConfig(
+        alias="Unavailable semantic store",
+        embedding_model=MemoryEmbeddingModel(provider="openai", id="disabled-embed"),
+        embedding_dimension=1536,
+    )
+    lifecycle._states[store.memory_store_id] = MemoryStoreRuntimeState(store, False, "Model disabled")
+    client = MagicMock()
+    client.close_async = AsyncMock()
+
+    with patch("server.app.agent_memory.lifecycle._construct_client", return_value=client) as construct:
+        async with lifecycle.deletion_client(store.memory_store_id) as opened:
+            assert opened is client
+
+    deletion_store = construct.call_args.args[1]
+    assert deletion_store.search_strategy == "keyword"
+    assert deletion_store.embedding_model is None
+    assert construct.call_args.args[2].name == "REQUIRE_EXISTING"
+    assert construct.call_args.args[3] is None
+    client.close_async.assert_awaited_once()
+
+
+@pytest.mark.unit
 async def test_close_stops_accepting_and_closes_clients_before_pool():
     lifecycle = AgentMemoryLifecycle(MagicMock(), MagicMock())
     client = MagicMock()

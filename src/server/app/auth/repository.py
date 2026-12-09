@@ -87,6 +87,14 @@ async def _reset_authentication_realm(
     """Replace identity-owned state while preserving the installation."""
     if existing[1:4] != expected[1:4]:
         raise ValueError("Authentication authority does not match the configured deployment")
+    memory_rows = await execute_sql(
+        conn,
+        "SELECT 1 FROM aio_memory_active_threads "
+        "UNION ALL SELECT 1 FROM aio_memory_pending_turns FETCH FIRST 1 ROW ONLY",
+        max_rows=1,
+    )
+    if memory_rows:
+        raise ValueError("Authentication realm reset requires all user Agent Memory data to be deleted first")
     for table in ("aio_auth_sessions", "aio_auth_audit", "aio_users", "aio_settings", "aio_embed_jobs"):
         await execute_sql(conn, f"LOCK TABLE {table} IN EXCLUSIVE MODE")
     await execute_sql(conn, "DELETE FROM aio_auth_sessions")

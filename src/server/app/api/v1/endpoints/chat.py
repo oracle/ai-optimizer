@@ -26,6 +26,7 @@ from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_CONVERSATION_TITLE_LENGTH,
     MemoryMessage,
+    MemoryStoreSummary,
     SavedConversation,
 )
 from server.app.agent_memory.service import (
@@ -45,6 +46,7 @@ from server.app.api.v1.schemas.chat import (
     ChatRequest,
     ChatResponse,
     ConversationRename,
+    MemoryStoreCreate,
     MemoryStoreId,
     SqlMetadata,
     StreamChunkEvent,
@@ -432,6 +434,34 @@ async def chat_history_return(context: WorkspaceContext, memory_store_id: Memory
     )
 
 
+@auth.get("/memory-stores", response_model=list[MemoryStoreSummary])
+async def chat_list_memory_stores(context: WorkspaceContext):
+    """List immutable memory stores and their current availability."""
+    try:
+        return await _memory_service().list_stores(context)
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
+@auth.post("/memory-stores", response_model=MemoryStoreSummary, status_code=201)
+async def chat_create_memory_store(body: MemoryStoreCreate, context: WorkspaceContext):
+    """Create a vector-backed store for an authenticated administrator."""
+    try:
+        state = await _memory_service().create_store(
+            context,
+            alias=body.alias,
+            description=body.description,
+            embedding_model=body.embedding_model,
+        )
+        return MemoryStoreSummary(
+            **state.config.model_dump(),
+            available=state.available,
+            unavailable_reason=state.unavailable_reason,
+        )
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
 @auth.patch("/history", response_model=ChatHistoryResponse)
 async def chat_history_clean(context: WorkspaceContext, body: ChatConversation | None = None):
     """Start a fresh conversation in the selected store."""
@@ -502,6 +532,19 @@ async def chat_delete_conversation(
         await service.delete_thread(scope)
     except AgentMemoryError as exc:
         raise _memory_http_error(exc) from exc
+
+
+@auth.delete("/memory", status_code=204)
+async def chat_delete_all_memory(context: WorkspaceContext):
+    """Forget all Agent Memory data owned by the authenticated user."""
+    try:
+        service = _memory_service()
+        scope = await service.resolve_scope(context)
+        await service.delete_user_data(scope)
+        await service.resolve_scope(context)
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+    _orchestrator.invalidate_session(context.workspace_key)
 
 
 def _last_user_message(body: ChatRequest) -> str:
