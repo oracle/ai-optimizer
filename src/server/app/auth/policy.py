@@ -68,6 +68,7 @@ _ADMIN_ENDPOINTS = {
     "list_users",
     "create_user",
     "patch_user",
+    "put_user_role",
     "reset_user_password",
     "export_settings",
     "copy_to_server",

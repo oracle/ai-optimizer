@@ -17,11 +17,12 @@ from server.app.auth.schemas import (
     AuthConfigResponse,
     DatabaseLoginRequest,
     DatabasePasswordChangeRequest,
-    DatabaseUserResponse,
     LoginResponse,
     MessageResponse,
     PasswordResetRequest,
     UserCreateRequest,
+    UserResponse,
+    UserRoleUpdateRequest,
     UserUpdateRequest,
 )
 from server.app.auth.service import AuthAuthorityUnavailable, AuthenticationError
@@ -56,12 +57,11 @@ def _login_failure() -> HTTPException:
     )
 
 
-def _user_response(user, account_status: str) -> DatabaseUserResponse:
-    if user.database_username is None:
-        raise RuntimeError("Database user mapping is unavailable")
-    return DatabaseUserResponse(
+def _user_response(user, account_status: str) -> UserResponse:
+    return UserResponse(
         user_id=user.user_id,
         username=user.username,
+        auth_source=user.auth_source,
         database_username=user.database_username,
         display_name=user.display_name,
         email=user.email,
@@ -134,21 +134,26 @@ async def me(context: AuthContext = Depends(enforce_route_policy)) -> Principal:
     return context.principal
 
 
-@users_router.get("", response_model=list[DatabaseUserResponse])
-async def list_users(_context: AuthContext = Depends(require_admin)) -> list[DatabaseUserResponse]:
-    try:
-        await require_local_user_management()
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from None
-    users = await repository.list_database_users()
-    return [_user_response(user, await database_user_status(user)) for user in users]
+@users_router.get("", response_model=list[UserResponse])
+async def list_users(_context: AuthContext = Depends(require_admin)) -> list[UserResponse]:
+    auth_source = "OIDC" if settings.auth_mode == "oidc" else "DATABASE_END_USER"
+    if settings.auth_mode != "oidc":
+        try:
+            await require_local_user_management()
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+    users = await repository.list_authentication_users(auth_source)
+    return [
+        _user_response(user, user.status.upper() if user.auth_source == "oidc" else await database_user_status(user))
+        for user in users
+    ]
 
 
-@users_router.post("", response_model=DatabaseUserResponse, status_code=status.HTTP_201_CREATED)
+@users_router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(
     body: UserCreateRequest,
     _context: AuthContext = Depends(require_admin),
-) -> DatabaseUserResponse:
+) -> UserResponse:
     try:
         user = await create_member(
             body.username,
@@ -163,12 +168,12 @@ async def create_user(
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
-@users_router.patch("/{user_id}", response_model=DatabaseUserResponse)
+@users_router.patch("/{user_id}", response_model=UserResponse)
 async def patch_user(
     user_id: UUID,
     body: UserUpdateRequest,
     _context: AuthContext = Depends(require_admin),
-) -> DatabaseUserResponse:
+) -> UserResponse:
     current = await repository.get_user_by_id(user_id)
     if current is None:
         raise HTTPException(status_code=404, detail="Authentication member was not found")
@@ -181,6 +186,23 @@ async def patch_user(
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@users_router.put("/{user_id}/role", response_model=UserResponse)
+async def put_user_role(
+    user_id: UUID,
+    body: UserRoleUpdateRequest,
+    context: AuthContext = Depends(require_admin),
+) -> UserResponse:
+    if settings.auth_mode != "oidc":
+        raise HTTPException(status_code=404, detail="OIDC role management is unavailable")
+    try:
+        user = await repository.set_oidc_user_role(context.principal.user_id, user_id, body.role)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return _user_response(user, user.status.upper())
 
 
 @users_router.post("/{user_id}/password-reset", response_model=MessageResponse)

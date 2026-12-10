@@ -122,7 +122,7 @@ AI Optimizer Server uses Oracle database authentication when its OIDC resource-s
 | `AIO_OIDC_DISCOVERY_URL` | Optional OpenID Provider configuration endpoint override. Defaults to the issuer plus `/.well-known/openid-configuration`. | Derived from `AIO_OIDC_ISSUER` |
 | `AIO_OIDC_AUDIENCE` | Audience required in access tokens issued for AI Optimizer Server. | _(none)_ |
 | `AIO_OIDC_REQUIRED_SCOPES` | JSON array of scopes required in access tokens. | _(none)_ |
-| `AIO_OIDC_ADMIN_SUBJECT` | Exact OIDC subject mapped to the reserved Admin user. | _(none)_ |
+| `AIO_OIDC_ADMIN_SUBJECT` | Exact OIDC subject used to bootstrap the initial Admin user. | _(none)_ |
 | `AIO_OIDC_PUBLIC_SERVER_URL` | Public HTTPS URL of the OIDC-protected AI Optimizer resource server. | _(none)_ |
 
 ### Client

@@ -253,10 +253,6 @@ SCHEMA_DDL = [
             (auth_source = 'DATABASE_END_USER' AND database_username IS NOT NULL
                 AND issuer IS NULL AND subject IS NULL)
             OR (auth_source = 'OIDC' AND issuer IS NOT NULL AND subject IS NOT NULL)
-        ),
-        CONSTRAINT aio_users_admin_ck CHECK (
-            role <> 'ADMIN'
-            OR user_id = 'F4304C284BF65E7DA28433CC0A5A6C01'
         )
     )
     """,
@@ -289,11 +285,13 @@ SCHEMA_DDL = [
         event_id       RAW(16) NOT NULL,
         event_type     VARCHAR2(64) NOT NULL,
         user_id        RAW(16) NOT NULL,
+        actor_user_id  RAW(16),
         old_identity   VARCHAR2(2048),
         new_identity   VARCHAR2(2048),
         created        TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
         CONSTRAINT aio_auth_audit_pk PRIMARY KEY (event_id),
-        CONSTRAINT aio_auth_audit_user_fk FOREIGN KEY (user_id) REFERENCES aio_users(user_id)
+        CONSTRAINT aio_auth_audit_user_fk FOREIGN KEY (user_id) REFERENCES aio_users(user_id),
+        CONSTRAINT aio_auth_audit_actor_fk FOREIGN KEY (actor_user_id) REFERENCES aio_users(user_id)
     )
     """,
     """

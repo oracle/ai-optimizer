@@ -7,7 +7,7 @@ sidebar_position: 10
 {/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
-AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
+AI Optimizer supports Oracle database and OIDC authentication. Each deployment starts with an `Admin` identity.
 
 Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
@@ -23,7 +23,7 @@ Agent Memory derives its local scope from the verified application user UUID. Re
 
 ## OIDC authentication
 
-AI Optimizer Server validates bearer tokens from the configured identity provider. The configured Admin subject receives the Admin identity; other accepted subjects receive member identities.
+AI Optimizer Server validates bearer tokens from the configured identity provider. The configured Admin subject receives the initial Admin identity; other accepted subjects receive member identities when they first sign in. An Admin can grant or revoke Admin access from **Configuration → Users**. At least one active Admin must remain.
 
 `AIO_OIDC_ISSUER` is the exact token issuer. Discovery defaults to the issuer's `/.well-known/openid-configuration` endpoint. Set `AIO_OIDC_DISCOVERY_URL` when the provider publishes its configuration at another URL.
 
@@ -137,4 +137,4 @@ Password changes made outside AI Optimizer leave existing sessions active until 
 
 For database authentication, recover the `AIO_DB_USERNAME` account using database administration. Update `AIO_DB_PASSWORD`, or the backing Helm database Secret, and restart AI Optimizer.
 
-For OIDC, run `python -m server.app.auth.recovery` with `AIO_RECOVERY_OIDC_ADMIN_SUBJECT` from an environment with the deployment configuration and database access. Set `AIO_OIDC_ADMIN_SUBJECT` to the replacement subject before restarting AI Optimizer.
+For OIDC, use **Configuration → Users** for ordinary Admin role changes. If no Admin can sign in, run `python -m server.app.auth.recovery` with `AIO_RECOVERY_OIDC_ADMIN_SUBJECT` from an environment with the deployment configuration and database access. Set `AIO_OIDC_ADMIN_SUBJECT` to the replacement subject before restarting AI Optimizer.

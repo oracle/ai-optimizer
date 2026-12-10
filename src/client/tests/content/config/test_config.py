@@ -80,15 +80,15 @@ class TestConfigMain:
         settings.assert_not_called()
         databases.assert_not_called()
 
-    @pytest.mark.parametrize(("admin", "mode"), [(False, "local_users"), (True, "oidc")])
-    def test_users_tab_is_local_admin_only(self, mock_st, admin, mode):
+    @pytest.mark.parametrize("mode", ["local_users", "oidc"])
+    def test_users_tab_is_admin_only(self, mock_st, mode):
         mock_st.tabs.return_value = make_mock_tabs(6)
         state = AttrDict({"auth_mode": mode})
 
         with (
             patch(f"{MODULE}.st", mock_st),
             patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.is_admin", return_value=admin),
+            patch(f"{MODULE}.is_admin", return_value=False),
             patch(f"{MODULE}.display_settings"),
             patch(f"{MODULE}.display_users") as mock_users,
             patch(f"{MODULE}.display_databases"),
@@ -103,3 +103,25 @@ class TestConfigMain:
 
         assert all("Users" not in label for label in mock_st.tabs.call_args.args[0])
         mock_users.assert_not_called()
+
+    def test_oidc_admin_sees_users_tab(self, mock_st):
+        mock_st.tabs.return_value = make_mock_tabs(7)
+        state = AttrDict({"auth_mode": "oidc"})
+
+        with (
+            patch(f"{MODULE}.st", mock_st),
+            patch(f"{MODULE}.state", state),
+            patch(f"{MODULE}.is_admin", return_value=True),
+            patch(f"{MODULE}.display_settings"),
+            patch(f"{MODULE}.display_users"),
+            patch(f"{MODULE}.display_databases"),
+            patch(f"{MODULE}.display_models"),
+            patch(f"{MODULE}.display_oci"),
+            patch(f"{MODULE}.display_mcp"),
+            patch(f"{MODULE}.display_agentspec"),
+        ):
+            from client.app.content.config.config import main
+
+            main()
+
+        assert any("Users" in label for label in mock_st.tabs.call_args.args[0])

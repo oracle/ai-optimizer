@@ -54,14 +54,19 @@ class UserUpdateRequest(BaseModel):
     email: str | None = Field(default=None, max_length=320)
 
 
+class UserRoleUpdateRequest(BaseModel):
+    role: AuthRole
+
+
 class PasswordResetRequest(_PasswordValidationMixin):
     password: SecretStr
 
 
-class DatabaseUserResponse(BaseModel):
+class UserResponse(BaseModel):
     user_id: UUID
     username: str
-    database_username: str
+    auth_source: Literal["database_end_user", "oidc"]
+    database_username: str | None = None
     display_name: str | None = None
     email: str | None = None
     role: AuthRole
