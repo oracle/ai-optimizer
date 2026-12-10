@@ -12,14 +12,14 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 
 ### Upgrade considerations
 
-- Server startup now requires Oracle AI Agent Memory in the application database. Back up the database before rollout and preserve the application and SDK-managed memory objects as one consistent set for rollback.
-- OCI IAM deployments using Autonomous Database require a database OAuth resource, a separate confidential Server client scoped to `connect`, and the dedicated Agent Memory runtime account. The OpenTofu stack configures these for a new Autonomous Database; existing database and standalone Helm deployments must provide them.
+- On first startup after upgrade, AI Optimizer initializes Oracle AI Agent Memory objects in the application database. Ensure the application database user has the [documented schema-creation privileges](./guides/database#database-user).
+- OCI IAM deployments using Autonomous Database require a database OAuth resource, a separate confidential Server client scoped to `connect`, and the dedicated Agent Memory runtime account. The [IaC stack](./advanced-guides/iac#oci-iam-authentication) configures these for a new Autonomous Database; [existing-database deployments](./guides/access-control#agent-memory-with-oci-iam-and-autonomous-database) and [standalone Helm deployments](./advanced-guides/k8s-helm#protect-agent-memory-with-oci-iam) must provide them.
 
 ### Highlights
 
 - **Persistent conversations:** Completed conversations persist by default across refreshes, restarts, and Server replicas. Users can resume, rename, delete, or start an Incognito conversation that leaves no Agent Memory record.
 - **Bounded remembered context:** Every chat route receives the same authenticated, bounded context from the conversation's selected store. The built-in keyword store works without an embedding model, while Admin-created vector stores retain the exact embedding-model contract used at creation.
-- **Isolation and cleanup:** Memory scope comes from the verified identity. OCI IAM deployments on Autonomous Database add database-enforced own-row isolation. Conversation deletion, complete user cleanup, indefinite retention, purge readiness, aggregate growth, and explicitly degraded retrieval or persistence are documented and observable without logging content.
+- **Isolation and cleanup:** Memory scope comes from the verified identity. OCI IAM deployments on Autonomous Database add database-enforced own-row isolation. Conversation deletion, complete user cleanup, indefinite retention, purge readiness, aggregate growth, and [explicitly degraded retrieval or persistence](./server/multi-user-sessions#api-sessions) are documented and [observable without logging content](./guides/database#retention-and-operations).
 
 ## v2.5.1 — 16 November 2026
 
