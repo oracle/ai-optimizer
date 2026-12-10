@@ -279,20 +279,15 @@ class AgentMemoryLifecycle:
             SchemaPolicy.CREATE_IF_NECESSARY,
             embedder,
         )
+        if self.security is None:
+            return administrative
+
         await administrative.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-        if self.security is not None:
-            if not self._owner:
-                raise RuntimeError("Agent Memory requires a schema owner")
-            await asyncio.to_thread(_protect_store, self._memory_pool, self._owner, store.memory_store_id)
-            self._protected_embedders[store.memory_store_id] = embedder
-            return None
-        return await asyncio.to_thread(
-            _construct_client,
-            self._memory_pool,
-            store,
-            SchemaPolicy.REQUIRE_EXISTING,
-            embedder,
-        )
+        if not self._owner:
+            raise RuntimeError("Agent Memory requires a schema owner")
+        await asyncio.to_thread(_protect_store, self._memory_pool, self._owner, store.memory_store_id)
+        self._protected_embedders[store.memory_store_id] = embedder
+        return None
 
     async def start(
         self,

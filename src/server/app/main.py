@@ -30,6 +30,7 @@ from server.app.core.mcp import MCPOriginMiddleware, mcp
 from server.app.core.settings import _client_store, require_core_database_config, settings, validate_auth_configuration
 from server.app.database.config import CoreDatabaseUnavailable, close_pool
 from server.app.database.registry import init_core_database
+from server.app.database.schemas import DatabaseConfig
 from server.app.database.settings import (
     load_client_settings,
     load_settings,
@@ -43,7 +44,7 @@ from server.app.embed.jobs import (
     run_reaper_loop,
 )
 from server.app.mcp.prompts.registry import load_factory_prompts, reconcile_prompt_customizations, register_mcp_prompts
-from server.app.mcp.proxies.sqlcl import close_sqlcl_proxy, register_sqlcl_proxy
+from server.app.mcp.proxies.sqlcl import close_sqlcl_proxy, register_sqlcl_proxy, warm_sqlcl_connections
 from server.app.mcp.tools.registry import register_mcp_tools
 from server.app.models.connectivity import check_model_reachability
 from server.app.models.ollama import load_ollama_models
@@ -110,6 +111,22 @@ async def _retry_auth_authority_initialization() -> None:
             return
 
 
+async def _initialize_sqlcl_and_agent_memory(core_db: DatabaseConfig) -> None:
+    """Initialize independent required runtimes concurrently."""
+    sqlcl_task = asyncio.create_task(
+        register_sqlcl_proxy(prepare_connections=False),
+        name="sqlcl-proxy-initialization",
+    )
+    try:
+        await initialize_agent_memory(core_db, settings.model_configs, settings.oci_configs)
+        settings.nl2sql_available = await sqlcl_task is not None
+    except BaseException:
+        sqlcl_task.cancel()
+        with contextlib.suppress(BaseException):
+            await sqlcl_task
+        raise
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """FastAPI Lifespan"""
@@ -157,7 +174,6 @@ async def lifespan(_app: FastAPI):
         await load_ollama_models()
         register_mcp_prompts()
         register_mcp_tools()
-        settings.nl2sql_available = await register_sqlcl_proxy() is not None
 
         # Persist after OCI loading so the saved GenAI overlay is retained.
         await persist_settings("CONFIGURED", is_current=True)
@@ -165,8 +181,8 @@ async def lifespan(_app: FastAPI):
         # --- Phase 6: Model reachability ---
         await check_model_reachability()
 
-        # --- Phase 7: Required Agent Memory runtime ---
-        await initialize_agent_memory(core_db, settings.model_configs, settings.oci_configs)
+        # --- Phase 7: Independent SQLcl and Agent Memory runtimes ---
+        await _initialize_sqlcl_and_agent_memory(core_db)
 
         # --- Phase 8: Embed-job heartbeat + reaper ---
         embed_job_manager = get_embed_job_manager()
@@ -182,6 +198,13 @@ async def lifespan(_app: FastAPI):
                 ),
             ]
         )
+        if settings.nl2sql_available:
+            background_tasks.append(
+                asyncio.create_task(
+                    warm_sqlcl_connections(),
+                    name="sqlcl-connection-warmup",
+                )
+            )
         yield
     finally:
         for task in background_tasks:

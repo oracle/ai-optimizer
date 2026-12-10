@@ -129,21 +129,34 @@ async def test_start_creates_default_store_before_persisting_metadata():
 
 
 @pytest.mark.unit
-async def test_store_preparation_uses_the_sdk_upgrade_path_before_runtime_open():
+async def test_unprotected_store_reuses_sdk_upgrade_client_at_runtime():
     pool = MagicMock()
     lifecycle = AgentMemoryLifecycle(MagicMock(), pool)
     administrative = MagicMock()
     administrative.close_async = AsyncMock()
-    runtime = MagicMock()
-    with patch(
-        "server.app.agent_memory.lifecycle._construct_client", side_effect=[administrative, runtime]
-    ) as construct:
-        assert await lifecycle._prepare_store(default_memory_store(), [], []) is runtime
+    with patch("server.app.agent_memory.lifecycle._construct_client", return_value=administrative) as construct:
+        assert await lifecycle._prepare_store(default_memory_store(), [], []) is administrative
 
-    assert [call.args[2].name for call in construct.call_args_list] == [
-        "CREATE_IF_NECESSARY",
-        "REQUIRE_EXISTING",
-    ]
+    assert construct.call_args.args[2].name == "CREATE_IF_NECESSARY"
+    administrative.close_async.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_protected_store_closes_administrative_client_before_protection():
+    pool = MagicMock()
+    lifecycle = AgentMemoryLifecycle(MagicMock(), pool, owner="APP_OWNER", security=MagicMock())
+    administrative = MagicMock()
+    administrative.close_async = AsyncMock()
+
+    with (
+        patch("server.app.agent_memory.lifecycle._construct_client", return_value=administrative) as construct,
+        patch("server.app.agent_memory.lifecycle._protect_store") as protect,
+    ):
+        assert await lifecycle._prepare_store(default_memory_store(), [], []) is None
+
+    assert construct.call_args.args[2].name == "CREATE_IF_NECESSARY"
+    administrative.close_async.assert_awaited_once_with(timeout=30.0)
+    protect.assert_called_once_with(pool, "APP_OWNER", DEFAULT_MEMORY_STORE_ID)
 
 
 @pytest.mark.unit
