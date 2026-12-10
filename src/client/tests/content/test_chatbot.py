@@ -150,13 +150,15 @@ def test_conversation_controls(mock_st, persist, thread_id, created_at, expected
     ):
         _conversation_controls(persist, thread_id)
 
-    assert row.selectbox.call_args.args == ("Conversation", ["new", "incognito", "current", "earlier"])
+    assert row.selectbox.call_args.args == ("Conversation", ["current", "earlier"])
     assert row.selectbox.call_args.kwargs["format_func"]("earlier") == "Earlier chat"
     assert row.selectbox.call_args.kwargs["placeholder"] == expected_label
     if thread_id:
         assert row.selectbox.call_args.kwargs["format_func"](thread_id) == expected_label
-    assert row.button.call_args_list[0].args == ("Edit",)
-    assert row.button.call_args_list[0].kwargs == {"disabled": not persist}
+    assert row.button.call_args_list[0].args == ("New",)
+    assert row.button.call_args_list[0].kwargs == {"type": "primary"}
+    assert row.button.call_args_list[1].args == ("Edit",)
+    assert row.button.call_args_list[1].kwargs == {"disabled": not persist}
 
 
 def test_edit_opens_modal_for_saved_conversation(mock_st):
@@ -788,20 +790,33 @@ def test_resume_saved_conversation_leaves_incognito():
     assert "private_chat_messages" not in state
 
 
-@pytest.mark.parametrize("choice", ["new", "incognito"])
-def test_conversation_picker_actions_can_be_repeated(choice):
+def test_conversation_picker_resumes_saved_conversation():
     from client.app.content.chatbot import _choose_conversation
 
-    state = _make_state({"conversation_picker": choice})
-    with patch(f"{MODULE}.state", state), patch(f"{MODULE}._start_conversation") as start:
+    state = _make_state({"conversation_picker": "saved"})
+    with patch(f"{MODULE}.state", state), patch(f"{MODULE}._resume_conversation") as resume:
         _choose_conversation("conversation_picker", None)
 
-    if choice == "new":
-        start.assert_not_called()
-        assert state["creating_conversation"] is True
-    else:
-        start.assert_called_once_with(persist=False)
+    resume.assert_called_once_with("saved", "AIO_MEMORY_DEF")
     assert state["conversation_picker"] is None
+
+
+def test_new_button_opens_conversation_modal(mock_st):
+    from client.app.content.chatbot import _conversation_controls
+
+    row = mock_st.container.return_value
+    row.button.side_effect = [True, False, False]
+    state = _make_state()
+    with (
+        patch(f"{MODULE}.st", mock_st),
+        patch(f"{MODULE}.state", state),
+        patch(f"{MODULE}.api_get", return_value=[]),
+        patch(f"{MODULE}._new_conversation") as dialog,
+    ):
+        _conversation_controls(True, None)
+
+    assert state["creating_conversation"] is True
+    dialog.assert_called_once_with([])
 
 
 def test_new_conversation_selects_persistence_and_store(mock_st):

@@ -172,13 +172,8 @@ def _start_conversation(*, persist: bool = True, memory_store_id: str = DEFAULT_
 
 def _choose_conversation(selection_key: str, current_thread_id: str | None) -> None:
     choice = state.get(selection_key)
-    # New and Incognito are repeatable actions. The displayed label comes from the active chat.
     state[selection_key] = None
-    if choice == "new":
-        state["creating_conversation"] = True
-    elif choice == "incognito":
-        _start_conversation(persist=False)
-    elif choice and choice != current_thread_id:
+    if choice and choice != current_thread_id:
         _resume_conversation(choice, state.get("memory_store_id", DEFAULT_MEMORY_STORE_ID))
 
 
@@ -346,7 +341,7 @@ def _conversation_controls(
     stores: list[dict] | None = None,
 ) -> None:
     """Choose a chat and edit its title or delete it from a single toolbar."""
-    labels = {"new": "New", "incognito": "Incognito"}
+    labels = {}
     title = ""
     placeholder = "Choose a conversation" if persist else "Incognito"
     try:
@@ -368,6 +363,8 @@ def _conversation_controls(
 
     selection_key = "conversation_picker"
     row = st.container(horizontal=True, vertical_alignment="center")
+    if row.button("New", type="primary"):
+        state["creating_conversation"] = True
     row.selectbox(
         "Conversation",
         list(labels),

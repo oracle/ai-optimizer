@@ -24,7 +24,7 @@ from server.app.models.litellm_utils import get_client_embed
 from server.app.models.schemas import ModelIdentity
 
 from .lifecycle import AgentMemoryLifecycle, MemoryStoreRuntimeState, _select_oci_profile, get_agent_memory_lifecycle
-from .models import resolve_store_embedding_model
+from .models import MemoryStoreModelUnavailableError, resolve_store_embedding_model
 from .operations import (
     EXTRACTION_WAIT_TIMEOUT_SECONDS,
     record_memory_failure,
@@ -237,6 +237,8 @@ class AgentMemoryService:
     def _raise_stable(exc: BaseException, *, deletion: bool = False) -> NoReturn:
         if isinstance(exc, AgentMemoryError):
             raise exc
+        if isinstance(exc, MemoryStoreModelUnavailableError):
+            raise AgentMemoryConfigurationError(str(exc)) from None
         if isinstance(exc, ActiveThreadConflictError):
             raise AgentMemoryConflictError("Conversation changed. Retry with current history.") from None
         if isinstance(exc, MemoryStoreMetadataConflictError):
@@ -249,6 +251,7 @@ class AgentMemoryService:
             raise AgentMemoryForbiddenError("The Agent Memory operation is not permitted") from None
         if deletion:
             raise AgentMemoryDeletionError("The requested memory could not be deleted") from None
+        LOGGER.exception("Agent Memory operation did not complete; category=%s", type(exc).__name__, exc_info=exc)
         raise AgentMemoryUnavailableError("Agent Memory is unavailable") from None
 
     async def _client(self, scope: MemoryScope) -> OracleAgentMemory:
@@ -397,7 +400,16 @@ class AgentMemoryService:
             except AgentMemoryError:
                 raise
             except Exception as exc:
-                self._raise_stable(exc)
+                LOGGER.exception(
+                    "Embedding model probe did not complete; provider=%s model=%s category=%s",
+                    model.provider,
+                    model.id,
+                    type(exc).__name__,
+                    exc_info=exc,
+                )
+                raise AgentMemoryConfigurationError(
+                    "The selected embedding model could not generate embeddings"
+                ) from None
         store = MemoryStoreConfig(
             alias=alias,
             description=description,

@@ -17,6 +17,7 @@ from server.app.agent_memory.lifecycle import (
     close_agent_memory,
     initialize_agent_memory,
 )
+from server.app.agent_memory.models import MemoryStoreModelUnavailableError
 from server.app.agent_memory.repository import (
     ActiveMemoryThread,
     MemoryStoreMetadataConflictError,
@@ -225,6 +226,54 @@ async def test_admin_store_creation_reports_alias_conflict(monkeypatch):
         await service.create_store(
             context,
             alias="Existing memory",
+            embedding_model=ModelIdentity(provider="openai", id="embed"),
+        )
+
+
+@pytest.mark.unit
+async def test_admin_store_creation_reports_embedding_probe_failure(monkeypatch, caplog):
+    context = _auth_context(admin=True)
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    embeddings = MagicMock()
+    embeddings.aembed_query = AsyncMock(side_effect=RuntimeError("provider failed"))
+    monkeypatch.setattr(
+        settings,
+        "model_configs",
+        [ModelConfig(type="embed", provider="openai", id="embed", enabled=True, status="available")],
+    )
+    monkeypatch.setattr("server.app.agent_memory.service.get_client_embed", MagicMock(return_value=embeddings))
+    service = AgentMemoryService(lifecycle)
+
+    with pytest.raises(AgentMemoryConfigurationError, match="could not generate embeddings"):
+        await service.create_store(
+            context,
+            alias="Semantic memory",
+            embedding_model=ModelIdentity(provider="openai", id="embed"),
+        )
+
+    assert "provider failed" in caplog.text
+    lifecycle.create_store.assert_not_called()
+
+
+@pytest.mark.unit
+async def test_admin_store_creation_reports_unavailable_store_model(monkeypatch):
+    context = _auth_context(admin=True)
+    lifecycle = _lifecycle(MagicMock(), MagicMock())
+    lifecycle.create_store = AsyncMock(side_effect=MemoryStoreModelUnavailableError("Vector support is unavailable"))
+    embeddings = MagicMock()
+    embeddings.aembed_query = AsyncMock(return_value=[0.1, 0.2])
+    monkeypatch.setattr(
+        settings,
+        "model_configs",
+        [ModelConfig(type="embed", provider="openai", id="embed", enabled=True, status="available")],
+    )
+    monkeypatch.setattr("server.app.agent_memory.service.get_client_embed", MagicMock(return_value=embeddings))
+    service = AgentMemoryService(lifecycle)
+
+    with pytest.raises(AgentMemoryConfigurationError, match="Vector support is unavailable"):
+        await service.create_store(
+            context,
+            alias="Semantic memory",
             embedding_model=ModelIdentity(provider="openai", id="embed"),
         )
 
