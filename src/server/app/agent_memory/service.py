@@ -52,6 +52,7 @@ from .schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_CONVERSATION_TITLE_LENGTH,
     MAX_MEMORY_MESSAGE_CHARS,
+    MAX_RECENT_MEMORY_MESSAGES,
     MAX_SAVED_CONVERSATIONS,
     MemoryContext,
     MemoryEmbeddingModel,
@@ -415,7 +416,7 @@ class AgentMemoryService:
             async with self._operation(scope):
 
                 async def load_messages():
-                    return await (await self._thread(scope)).get_messages_async()
+                    return await (await self._thread(scope)).get_messages_async(limit=None)
 
                 messages = await run_memory_operation("history_read", load_messages)
             return tuple(_message_model(message) for message in messages)
@@ -498,7 +499,7 @@ class AgentMemoryService:
             async with self._operation(scope):
 
                 async def load_messages():
-                    return await (await self._thread(scope)).get_messages_async()
+                    return await (await self._thread(scope)).get_messages_async(limit=MAX_RECENT_MEMORY_MESSAGES)
 
                 messages = await run_memory_operation("history_read", load_messages)
             return tuple(_message_model(message) for message in messages)
@@ -602,7 +603,7 @@ class AgentMemoryService:
                 if history is not None:
                     # The last durable message is the write version. It advances with
                     # the SDK write even if the metadata connection drops afterwards.
-                    latest = await thread.get_messages_async()
+                    latest = await thread.get_messages_async(limit=1)
                     if (latest[-1].id if latest else None) != (history[-1].id if history else None):
                         raise ActiveThreadConflictError()
                 messages = [

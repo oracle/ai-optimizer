@@ -276,7 +276,7 @@ class AgentMemoryLifecycle:
             _construct_client,
             self._memory_pool,
             store,
-            SchemaPolicy.CREATE_IF_EMPTY,
+            SchemaPolicy.CREATE_IF_NECESSARY,
             embedder,
         )
         await administrative.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)

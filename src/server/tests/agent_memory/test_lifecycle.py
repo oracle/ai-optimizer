@@ -129,7 +129,7 @@ async def test_start_creates_default_store_before_persisting_metadata():
 
 
 @pytest.mark.unit
-async def test_store_preparation_can_create_but_cannot_upgrade_the_schema():
+async def test_store_preparation_uses_the_sdk_upgrade_path_before_runtime_open():
     pool = MagicMock()
     lifecycle = AgentMemoryLifecycle(MagicMock(), pool)
     administrative = MagicMock()
@@ -140,7 +140,10 @@ async def test_store_preparation_can_create_but_cannot_upgrade_the_schema():
     ) as construct:
         assert await lifecycle._prepare_store(default_memory_store(), [], []) is runtime
 
-    assert [call.args[2].name for call in construct.call_args_list] == ["CREATE_IF_EMPTY", "REQUIRE_EXISTING"]
+    assert [call.args[2].name for call in construct.call_args_list] == [
+        "CREATE_IF_NECESSARY",
+        "REQUIRE_EXISTING",
+    ]
 
 
 @pytest.mark.unit
@@ -260,8 +263,8 @@ async def test_close_stops_accepting_and_closes_clients_before_pool():
 
 @pytest.mark.integration
 @pytest.mark.db
-async def test_default_keyword_store_is_repeatable_and_shared_across_instances(configure_db_env):
-    """The real SDK store persists without an embedder and active pointers are cluster-wide."""
+async def test_existing_store_upgrades_to_current_sdk_contract_and_remains_shared(configure_db_env):
+    """The SDK reopens existing data at its current schema contract without a pinned version."""
     del configure_db_env
     core = make_core_db_config()
     lifecycle = None
@@ -371,6 +374,23 @@ async def test_default_keyword_store_is_repeatable_and_shared_across_instances(c
         reopened = lifecycle.get_client(DEFAULT_MEMORY_STORE_ID)
         lifecycle.get_client("AIO_MEMORY_V1")
         lifecycle.get_client("AIO_MEMORY_V2")
+        async with core_pool.acquire() as conn:
+            # Compare the persisted store with the SDK's reported contract instead
+            # of pinning a release-specific schema version in this test.
+            schema_versions = await execute_sql(
+                conn,
+                "SELECT "
+                "JSON_VALUE(oam_agent_memory_store.describe_memory_store(:memory_store_id), '$.schema_version'), "
+                "JSON_VALUE(oam_agent_memory_store.get_package_info(), '$.schema_version') "
+                "FROM dual",
+                {"memory_store_id": DEFAULT_MEMORY_STORE_ID},
+                max_rows=1,
+            )
+        assert schema_versions is not None
+        assert len(schema_versions) == 1
+        registered_schema_version, sdk_schema_version = schema_versions[0]
+        assert sdk_schema_version
+        assert registered_schema_version == sdk_schema_version
         results = await reopened.search_async(
             phrase,
             user_id=sdk_user_id,

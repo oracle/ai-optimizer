@@ -25,6 +25,7 @@ from server.app.agent_memory.repository import (
 from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_MEMORY_MESSAGE_CHARS,
+    MAX_RECENT_MEMORY_MESSAGES,
     MemoryStoreConfig,
     default_memory_store,
 )
@@ -454,6 +455,31 @@ async def test_load_visible_history_normalizes_sdk_messages():
         ("assistant", "Answer"),
     ]
     assert history[0].timestamp is not None
+    thread.get_messages_async.assert_awaited_once_with(limit=None)
+
+
+@pytest.mark.unit
+async def test_load_recent_history_requests_only_the_model_replay_window():
+    context = _auth_context()
+    thread = SimpleNamespace(
+        user_id=str(context.principal.user_id),
+        agent_id=AGENT_ID,
+        get_messages_async=AsyncMock(return_value=[]),
+    )
+    client = MagicMock()
+    client.get_thread_async = AsyncMock(return_value=thread)
+    service = AgentMemoryService(_lifecycle(MagicMock(), client))
+    scope = MemoryScope.create(
+        user_id=context.principal.user_id,
+        memory_store_id=DEFAULT_MEMORY_STORE_ID,
+        active_thread=_active_thread(context.principal.user_id),
+        seal=service._scope_seal,
+        end_user_security_context=None,
+    )
+
+    assert await service.load_recent_history(scope) == ()
+
+    thread.get_messages_async.assert_awaited_once_with(limit=MAX_RECENT_MEMORY_MESSAGES)
 
 
 @pytest.mark.unit

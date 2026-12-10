@@ -19,6 +19,7 @@ class _Thread:
         start: int | None = ...,
         end: int | None = ...,
         include_image_bytes: bool = ...,
+        limit: int | None = ...,
     ) -> list[Message]: ...
     async def get_message_async(self, message_id: str, *, included_image_ids: list[str] = ...) -> Message: ...
     async def add_messages_async(

@@ -15,6 +15,7 @@ from server.app.agent_memory.schemas import (
     MAX_CONVERSATION_TITLE_LENGTH,
     MAX_MEMORY_MESSAGE_CHARS,
     MAX_MEMORY_STORE_ID_LENGTH,
+    MAX_RECENT_MEMORY_MESSAGES,
 )
 from server.app.models.grading import GradeOutcome
 from server.app.models.schemas import ModelIdentity
@@ -54,7 +55,7 @@ class SqlMetadata(BaseModel):
 
 MemoryStoreId = Annotated[str, Field(min_length=1, max_length=MAX_MEMORY_STORE_ID_LENGTH)]
 MAX_PRIVATE_HISTORY_CHARS = 65_536
-MAX_PRIVATE_HISTORY_MESSAGES = 41
+MAX_PRIVATE_HISTORY_MESSAGES = MAX_RECENT_MEMORY_MESSAGES + 1
 
 
 class ChatConversation(BaseModel):
