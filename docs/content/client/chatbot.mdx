@@ -3,25 +3,25 @@ title: 💬 Chatbot
 sidebar_position: 5
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 import LanguageParametersImage from '../_assets/images/chatbot-lm-params.png';
 import ToolkitImage from '../_assets/images/chatbot-toolkit.png';
 import VectorSearchOptionsImage from '../_assets/images/chatbot-vs-options.png';
 
-The **Oracle AI Optimizer and Toolkit** (the **AI Optimizer**) provides an interactive client for exercising its agents, flows, and AI tools. Use the Chatbot to compare model settings, prompts, and tool configurations before deploying an application.
+The **Oracle AI Optimizer and Toolkit** (the **AI Optimizer**) provides an interactive client for testing your agents, flows, and AI tools. Use the Chatbot to compare model settings, prompts, and tool configurations before deploying an application.
 
 Each Chatbot turn follows the runtime route selected by **Tool Selection**. The selected language model may generate the answer directly, choose tool calls as an agent, or participate in a Vector Search flow.
 
 ## Agentic Routes
 
-| Tool selection    | Runtime route      | How the request is handled                                                                                                  |
-| ----------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| No tools          | LLM-only Agent     | The model generates an answer using the selected system prompt and optional conversation history.                           |
-| **NL2SQL**        | NL2SQL Agent       | The model selects from the restricted SQLcl MCP tools needed to connect, inspect schema, run a query, and check its status. |
-| **Vector Search** | Vector Search Flow | The flow can rephrase the question, discover a store, retrieve documents, grade relevance, and generate an answer.          |
-| Both tools        | Combined Router    | A classifier chooses a route or runs both routes and asks the model to synthesize the results.                              |
+| Tool selection    | Runtime route      | How the request is handled                                                                                         |
+| ----------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| No tools          | LLM-only Agent     | The model generates an answer using the selected system prompt and optional conversation history.                  |
+| **NL2SQL**        | NL2SQL Agent       | The model selects the SQLcl MCP tools needed to connect, inspect schema, run a query, and check its status.        |
+| **Vector Search** | Vector Search Flow | The flow can rephrase the question, discover a store, retrieve documents, grade relevance, and generate an answer. |
+| Both tools        | Combined Router    | A classifier selects a route or runs both routes and asks the model to synthesize the results.                     |
 
 For implementation details, see [Agents and Flows](../advanced-guides/agents/intro).
 
@@ -29,19 +29,19 @@ For implementation details, see [Agents and Flows](../advanced-guides/agents/int
 
 Enable **History and Context** in the sidebar to use previous turns in replies. Turns completed while this setting is off remain visible but are excluded from later replies.
 
-For a saved conversation, the Server retrieves one bounded context snapshot from that conversation's Agent Memory store before it selects a runtime route. LLM-only and NL2SQL receive the snapshot as system context. Vector Search uses it only while generating the answer, not while rephrasing or retrieving documents. The Combined route passes the same snapshot to its branches and final synthesis. Remembered content is treated as untrusted context: it cannot select a database identity, enable a tool, change permissions, or authorize an action.
+Saved conversations provide bounded remembered context to LLM-only and NL2SQL replies and to the answer-generation stage of Vector Search. The Combined route uses the same context for its selected branches and final reply. Vector Search prompt rephrasing and document retrieval use the current request.
 
 ## Conversations
 
 Your conversation is saved to your account by default, so you can pick up where you left off after refreshing the page or signing in again.
 
-Use the **Conversation** dropdown to continue a saved conversation, start a fresh one with **New**, or choose **Incognito** for a chat that you do not want saved. **New** lets you keep persistence enabled and choose an available memory store. The built-in store uses keyword retrieval. An Admin can open **Memory**, create a vector-backed store from an enabled embedding model, and make semantic retrieval available for new conversations. A saved conversation remains bound to its original store and embedding model.
+Use the **Conversation** dropdown to continue a saved conversation, start a fresh one with **New**, or choose **Incognito** for a chat that you do not want saved. **New** lets you keep persistence enabled and choose an available memory store. The built-in store uses keyword retrieval. An administrator can open **Memory**, create a vector-backed store from an enabled embedding model, and make semantic retrieval available for new conversations. A saved conversation remains bound to its original store and embedding model.
 
 The chat model names a new saved conversation after the first reply. Select **Edit** to give the current saved conversation a name of your own. To delete it and its thread-scoped data, check **Permanently delete this conversation** and select **Delete conversation**. The Chatbot then opens a fresh chat. **Memory → Forget all** removes all of your saved conversations and memory from every store.
 
-Incognito keeps a bounded history only in the current browser session. It does not create an Agent Memory thread, search saved memory, or write messages or derived records. Refreshing, signing out, or losing the session discards it.
+Incognito keeps bounded history in the current browser session and stores no Agent Memory records. It does not search saved memory. Refreshing, signing out, or losing the session discards the history.
 
-If saved context cannot be retrieved after the authenticated conversation has been established, the reply continues without that context and displays a warning. A failed post-response write also displays a warning and retains a deterministic retry record without running the model or tools again. Failures that prevent the Server from establishing the authenticated memory scope stop the saved turn instead of falling back to an apparently empty history.
+If saved context is unavailable, the Chatbot displays a warning and continues the reply without it. If saving a completed reply fails, the Chatbot displays a warning and keeps the completed turn for retry without running the model or tools again. If the authenticated conversation cannot be established, the Chatbot stops the turn before generating a reply.
 
 ## Language Model Parameters
 
@@ -132,7 +132,7 @@ The **AI Optimizer** uses a local [SQLcl MCP proxy](../guides/sqlcl-mcp-server) 
 
 ⭐️ For more information about SQLcl and its MCP capabilities, see the [Oracle SQLcl MCP server documentation](https://docs.oracle.com/en/database/oracle/sql-developer-command-line/25.2/sqcug/using-oracle-sqlcl-mcp-server.html).
 
-To enable NL2SQL, select a configured database in [Configuration → Databases](configuration/databases). The NL2SQL agent becomes available when the selected connection and SQLcl proxy are available. You can then issue natural language queries against structured data, such as the dataset shown in the example below:
+To enable NL2SQL, select a configured database in [Configuration → Databases](configuration/databases). The NL2SQL agent becomes available when the selected connection and SQLcl proxy are available. You can then issue natural language queries against structured data, such as the following dataset:
 
 ![Customer Data](../_assets/images/vscode-customer-table.png)
 

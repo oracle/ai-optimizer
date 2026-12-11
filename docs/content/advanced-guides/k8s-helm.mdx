@@ -4,8 +4,8 @@ description: Deploy the AI Optimizer in Kubernetes with Helm.
 sidebar_position: 15
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 import {GitHubSourceExtract, GitHubSourceLink} from '@site/src/components/GitHubSourceLink';
 
@@ -13,7 +13,9 @@ The **AI Optimizer** is designed to run in container orchestration environments 
 
 ![OCI OKE deployment](../_assets/images/k8s-infra-oci.png)
 
-<sub>OCI OKE deployment with separate Server and Client workloads and a GPU node pool for model inference.</sub>
+<sub>
+  OCI OKE deployment with separate Server and Client workloads and a GPU node pool for model inference.
+</sub>
 
 ## Prerequisites
 
@@ -71,7 +73,7 @@ helm repo update
 
 Set the registry host and namespace that your cluster can access, then sign in before pushing images.
 
-For example, if using the [Oracle Cloud Infrastructure Container Registry (**OCIR**)](https://www.oracle.com/uk/cloud/cloud-native/container-registry/) in the Ashburn region, use:
+For example, to use [Oracle Cloud Infrastructure Container Registry (**OCIR**)](https://www.oracle.com/uk/cloud/cloud-native/container-registry/) in the Ashburn region, run:
 
 ```bash
 REGISTRY_HOST="iad.ocir.io"
@@ -80,7 +82,7 @@ REGISTRY="${REGISTRY_HOST}/<registry-namespace>"
 podman login "${REGISTRY_HOST}"
 ```
 
-Where `<registry-namespace>` is your tenancy and compartment path, such as `mytenancy/mycompartment`.
+Replace `<registry-namespace>` with your tenancy and compartment path, such as `mytenancy/mycompartment`.
 
 Tag the images for the registry, then push them:
 
@@ -102,7 +104,7 @@ Create the deployment namespace:
 kubectl create namespace ai-optimizer
 ```
 
-The chart generates the Client cookie-signing Secret on first install and reuses it during live Helm upgrades. For offline `helm template` or client-side GitOps rendering, create an external Secret to keep the value stable across deployments:
+The chart generates the Client cookie-signing Secret on first install and reuses it during subsequent Helm upgrades. For offline `helm template` or client-side GitOps rendering, create an external Secret to keep the value stable across deployments:
 
 ```bash
 kubectl -n ai-optimizer create secret generic optimizer-cookie-key \
@@ -123,6 +125,7 @@ kubectl -n ai-optimizer create secret docker-registry registry-creds \
 Helm uses a YAML configuration file, conventionally named `values.yaml`, to describe a deployment.
 
 Create its directory in the repository root:
+
 ```bash
 mkdir -p deploy
 ```
@@ -135,15 +138,15 @@ Replace `<registry-host>/<registry-namespace>` with the `${REGISTRY}` value used
 server:
   image:
     repository: <registry-host>/<registry-namespace>/ai-optimizer-server
-    tag: "<version>"
+    tag: '<version>'
 
 client:
   image:
     repository: <registry-host>/<registry-namespace>/ai-optimizer-client
-    tag: "<version>"
+    tag: '<version>'
 ```
 
-With Oracle database authentication, the `server.database.authn` user is the AI Optimizer Admin. The Admin can manage additional platform users when the database account has the required end-user administration privileges.
+With Oracle AI Database authentication, the `server.database.authn` user is the AI Optimizer administrator. The administrator can manage additional platform users when the database account has the required end-user administration privileges.
 
 Add `client.cookieSecretName: optimizer-cookie-key` only when using the external Secret workflow described above.
 
@@ -157,7 +160,7 @@ global:
 
 When two examples use the same top-level key, such as `server:`, add their settings to the existing section rather than duplicating the key. The chart's complete <GitHubSourceLink path="helm/values.yaml"><code>values.yaml</code></GitHubSourceLink> lists every available option.
 
-Complete the starter values by adding one of the database modes below.
+Complete the starter values by adding one of the following database modes.
 
 :::danger[Keep secrets out of values files]
 Use Kubernetes Secrets rather than committing credentials to a values file.
@@ -167,12 +170,12 @@ Use Kubernetes Secrets rather than committing credentials to a values file.
 
 Choose one database mode for every deployment and set `server.database.type` to the corresponding value.
 
-| Mode | Use when | Notes |
-| --- | --- | --- |
-| `SIDB-FREE` | Running Oracle Database Free in the cluster. | Requires a pinned database image. Its data is ephemeral unless you enable persistent storage. |
-| `ADB-FREE` | Running Autonomous Database Free in the cluster. | Requires a pinned database image. Its data is ephemeral unless you enable persistent storage. |
-| `ADB-S` | Connecting to an OCI Autonomous Database. | Requires the Oracle Database Operator CRD when the chart creates the database resource. |
-| `OTHER` | Connecting to another Oracle database. | Requires connection details and usable credentials in a Secret. |
+| Mode        | Use when                                            | Notes                                                                                   |
+| ----------- | --------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `SIDB-FREE` | Running Oracle AI Database Free in the cluster.     | Requires a pinned database image. Enable persistent storage to retain its data.         |
+| `ADB-FREE`  | Running Autonomous AI Database Free in the cluster. | Requires a pinned database image. Enable persistent storage to retain its data.         |
+| `ADB-S`     | Connecting to an OCI Autonomous AI Database.        | Requires the Oracle Database Operator CRD when the chart creates the database resource. |
+| `OTHER`     | Connecting to another Oracle AI Database.           | Requires connection details and usable credentials in a Secret.                         |
 
 For `SIDB-FREE`, use:
 
@@ -182,7 +185,7 @@ server:
     type: SIDB-FREE
     image:
       repository: container-registry.oracle.com/database/free
-      tag: "<pinned-database-image-tag>"
+      tag: '<pinned-database-image-tag>'
 ```
 
 For `ADB-FREE`, use:
@@ -193,7 +196,7 @@ server:
     type: ADB-FREE
     image:
       repository: container-registry.oracle.com/database/adb-free
-      tag: "<pinned-database-image-tag>"
+      tag: '<pinned-database-image-tag>'
 ```
 
 The extracted source archive also includes complete local examples in `helm/examples/values-kind-sidb-free.yaml` and `helm/examples/values-kind-adb-free.yaml`.
@@ -227,19 +230,19 @@ server:
   database:
     type: OTHER
     other:
-      dsn: "mydbhost.example.com:1521/MYSERVICE"
+      dsn: 'mydbhost.example.com:1521/MYSERVICE'
     authn:
       secretName: db-authn
 ```
 
-For `ADB-S`, provide the database OCID and TNS alias. On OKE, set `oke: true` to use workload identity; the required IAM policies must already exist:
+For `ADB-S`, provide the database OCID and TNS alias. On OKE, configure the required IAM policies and set `oke: true` to use workload identity:
 
 ```yaml
 server:
   database:
     type: ADB-S
     oci:
-      ocid: "ocid1.autonomousdatabase.oc1..."
+      ocid: 'ocid1.autonomousdatabase.oc1...'
     adb:
       serviceName: myadb_low
   ociConfig:
@@ -249,7 +252,7 @@ server:
 
 #### Protect Agent Memory with OCI IAM
 
-When an OCI IAM OIDC deployment uses Autonomous Database, create a Secret for the dedicated Agent Memory runtime registration and database account:
+When an OCI IAM OIDC deployment uses Autonomous AI Database, create a Secret for the dedicated Agent Memory runtime registration and database account:
 
 ```bash
 kubectl -n ai-optimizer create secret generic memory-runtime \
@@ -265,20 +268,17 @@ Reference the Secret and the database resource's `connect` scope:
 server:
   agentMemory:
     oci:
-      databaseScope: "https://<database-resource-audience>/connect"
+      databaseScope: 'https://<database-resource-audience>/connect'
       runtimeSecret: memory-runtime
 ```
 
-The database must already trust the OCI IAM database resource, and the runtime account needs `CREATE SESSION` and `CREATE END USER SECURITY CONTEXT`. To let the chart's authentication setup job establish that trust, create a separate Secret with the database registration's `appId`, `clientId`, and `clientSecret`; set its name as `server.agentMemory.oci.databaseSecret` and configure `server.database.privAuthn.secretName` with existing privileged database credentials. Do not put the database-registration credential in `runtimeSecret` or expose it to the Server deployment.
+Configure the database to trust the OCI IAM database resource and grant the runtime account `CREATE SESSION` and `CREATE END USER SECURITY CONTEXT`. To have the chart's authentication setup job establish that trust, create a separate Secret with the database registration's `appId`, `clientId`, and `clientSecret`; set its name as `server.agentMemory.oci.databaseSecret` and configure `server.database.privAuthn.secretName` with existing privileged database credentials. Keep the database-registration credentials in the Secret referenced by `databaseSecret`. The Secret referenced by `runtimeSecret` contains the runtime registration and database-account credentials.
 
-The OpenTofu OKE deployment creates these registrations and Secrets automatically for a new Autonomous Database. With another ingress or proxy, configure its request-header limit to at least 16 KB for OIDC callbacks and WebSocket upgrades.
+The OpenTofu OKE deployment creates these registrations and Secrets for a new Autonomous AI Database. With another ingress or proxy, configure its request-header limit to at least 16 KB for OIDC callbacks and WebSocket upgrades.
 
 #### Reuse an OBaaS ADB-S Wallet
 
-When AI Optimizer is installed as an OBaaS subchart and both applications use
-the same `ADB-S`, OBaaS owns the `AutonomousDatabase` resource and its wallet
-Secrets. Configure AI Optimizer to use those resources. In the OBaaS values file, set both `useExisting: true` and
-`existingWalletSource: obaas`:
+When AI Optimizer is installed as an OBaaS subchart and both applications use the same `ADB-S`, OBaaS owns the `AutonomousDatabase` resource and its wallet Secrets. Configure AI Optimizer to use those resources. In the OBaaS values file, set both `useExisting: true` and `existingWalletSource: obaas`:
 
 ```yaml
 ai-optimizer:
@@ -293,11 +293,7 @@ ai-optimizer:
         secretName: <shared-privileged-database-secret>
 ```
 
-`existingWalletSource: obaas` takes effect only with `useExisting: true`.
-With `useExisting: true` and no source selection, AI Optimizer expects
-pre-existing wallet resources that use its default naming convention. With
-`useExisting: false`, it creates and manages those resources using the same
-default names. Explicit wallet Secret names take precedence when configured.
+`existingWalletSource: obaas` requires `useExisting: true`. For other existing wallet resources, use the default resource names or configure explicit wallet Secret names.
 
 For an `ADB-S` deployment outside OKE, configure OCI credentials for OraOperator by following the [OraOperator project](https://github.com/oracle/oracle-database-operator). Then reference the ConfigMap and API-key Secret that it creates:
 
@@ -314,7 +310,7 @@ For database connection requirements, see [Database](../guides/database).
 
 #### OCI and Model Credentials
 
-For a non-OKE installation, the packaged helper generates an `oci-config-file` Kubernetes Secret from your OCI config file. It requires Python 3 and uses the standard library.
+For a non-OKE installation, run the packaged Python 3 helper to generate an `oci-config-file` Kubernetes Secret from your OCI config file.
 
 ```bash
 python3 helm/scripts/oci_config.py \
@@ -331,7 +327,7 @@ server:
     fileSecretName: oci-config-file
 ```
 
-For an `ADB-S` deployment, configure OraOperator using the guidance above. See [Oracle Cloud Infrastructure](../guides/oracle-cloud-infra) for Server authentication methods.
+For an `ADB-S` deployment, configure OraOperator as described in [Configure the Database](#configure-the-database). See [Oracle Cloud Infrastructure](../guides/oracle-cloud-infra) for Server authentication methods.
 
 To use a third-party model provider, create its API-key Secret and reference it in the existing `server:` section. For example:
 
@@ -411,10 +407,6 @@ server:
     insecure: true # the in-chart collector serves plaintext gRPC
 ```
 
-The published image already includes the `[otel]` extra, so `enabled: true` works with the default image. Within Kubernetes, `service.instance.id` uses `HOSTNAME` (the pod name), and `deployment.environment` uses the chart's `global.env` value.
-
-When tracing is enabled, configure an endpoint, use `tracesExporter: console` for local debugging, or set `signoz.enabled=true` to use the in-chart collector. Helm validates this configuration during template rendering and installation.
-
 :::note[SigNoz storage]
 The bundled observability components require substantial memory and retain their persistent volumes after uninstall. Set `global.cleanupPVCs=true` only when you intend to delete the chart-managed database and telemetry storage.
 :::
@@ -458,8 +450,6 @@ client:
     enabled: false
 ```
 
-The chart then configures the Services, health probes, and ingress backends for HTTP. The OCI IaC deployment uses this mode and restricts worker ingress to its load-balancer network security group.
-
 To use a certificate stored in a Secret for the Client pod, mount it and supply its paths:
 
 ```yaml
@@ -495,7 +485,7 @@ nodes:
     extraPortMappings:
       - containerPort: 30080
         hostPort: 8501
-        listenAddress: "127.0.0.1"
+        listenAddress: '127.0.0.1'
         protocol: TCP
 ```
 

@@ -4,38 +4,36 @@ description: Deploy the AI Optimizer in Oracle Cloud Infrastructure with OpenTof
 sidebar_position: 10
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 import {GitHubSourceLink, OciResourceManagerStackLink} from '@site/src/components/GitHubSourceLink';
 
 The **AI Optimizer** includes [OpenTofu](https://opentofu.org/) infrastructure as code (**IaC**) in the <GitHubSourceLink path="opentofu" type="tree"><code>opentofu/</code></GitHubSourceLink> directory for deploying into Oracle Cloud Infrastructure (OCI). You can either deploy the IaC from [OCI Resource Manager](https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Concepts/resourcemanager.htm) or from a local checkout using OpenTofu or Terraform.
 
-The stack provisions compute, networking, load balancer, Oracle AI Database resources, authentication configuration, and the **AI Optimizer** platform. It can provision a new Autonomous Database or connect the deployment to an existing Autonomous Database or other Oracle database.
+The stack provisions the **AI Optimizer** platform and its compute, networking, load-balancer, database, and authentication resources. It can create an Autonomous AI Database or connect to an existing Autonomous AI Database or other Oracle AI Database.
 
 ## Authentication
 
 Set `optimizer_authentication` to select one authentication authority for a new deployment:
 
-| Value | Behavior |
-| --- | --- |
-| `oci_oidc` | Provisions and configures an OCI IAM identity-domain application. This is the default. |
-| `external_oidc` | Uses an existing standards-compatible OIDC registration, such as Keycloak. |
-| `local_database` | Uses Oracle database accounts and creates no OIDC resources or secrets. |
+| Value            | Configuration                                                                          |
+| ---------------- | -------------------------------------------------------------------------------------- |
+| `oci_oidc`       | Provisions and configures an OCI IAM identity-domain application. This is the default. |
+| `external_oidc`  | Uses an existing standards-compatible OIDC registration, such as Keycloak.             |
+| `local_database` | Uses Oracle AI Database accounts and creates no OIDC resources or secrets.             |
 
-The selected authority is stored in the CORE database. Changing it starts a fresh authentication realm while preserving the infrastructure and shared application data. The setup job removes the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. When leaving database authentication, it locks managed member database accounts first.
+Changing the selected authority starts a fresh authentication realm while preserving the infrastructure and shared application data. The setup job removes the previous users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. When leaving database authentication, it locks managed member database accounts first.
 
 ## OCI IAM authentication
 
-The stack selects the active identity domain containing the OCI user applying the stack and registers AI Optimizer as an access-controlled OAuth client and resource server. It also enables public access to the domain's signing certificate so OIDC clients can validate tokens. The registration uses the load balancer URLs for its audience, Streamlit callback, and post-logout return; the identity-domain endpoint for discovery; and OCI IAM's published issuer for token validation. It passes those values, the generated scope, and client credentials directly to the VM or OKE deployment.
+The stack selects the active identity domain containing the OCI user applying the stack and registers AI Optimizer as an access-controlled OAuth client and resource server. It configures the generated application URLs, scope, discovery endpoint, issuer, and credentials for the VM or OKE deployment.
 
-The OCI user applying the stack receives access to the IAM application and becomes the reserved AI Optimizer Admin. Grant the IAM application to additional users or groups from **Identity & Security → Domains → _the selected domain_ → Integrated applications**. They join AI Optimizer as members on first sign-in.
+The OCI user applying the stack receives access to the IAM application and becomes the reserved AI Optimizer administrator. Grant the IAM application to additional users or groups from **Identity & Security → Domains → _the selected domain_ → Integrated applications**. They join AI Optimizer as members on first sign-in.
 
-For a stack-managed Autonomous Database, the same deployment also registers a database OAuth resource and a separate confidential Server client limited to its `connect` scope. The privileged database setup configures OCI IAM trust and the dedicated Agent Memory runtime account before the Server starts. VM cloud-init and generated OKE values receive only the runtime registration and database-account credentials; the database-registration credential remains in the setup path. Existing-database deployments must supply this trust and runtime-account setup separately as described in [Access Control](../guides/access-control#agent-memory-with-oci-iam-and-autonomous-database).
+For a stack-managed Autonomous AI Database, the deployment also registers a database OAuth resource and a separate confidential Server client limited to its `connect` scope. The database setup configures OCI IAM trust and the dedicated Agent Memory runtime account before the Server starts. For an existing database, configure the trust and runtime account as described in [Access Control](../guides/access-control#agent-memory-with-oci-iam-and-autonomous-ai-database).
 
 The deployment principal needs permission to read users and manage applications, grants, and settings in the selected identity domain. Assign the appropriate identity-domain administrator role before applying the stack.
-
-OKE deployments assign OCI permissions to the Server service account through a workload identity policy constrained by cluster, namespace, and service-account name. The Client and setup job do not mount Kubernetes service-account tokens. Object reads are constrained to the configured bucket. VM deployments use an instance principal scoped to the deployment compartment and configured bucket; code running as the VM identity shares that trust boundary.
 
 :::warning[Protect deployment state]
 The generated OAuth client secrets and Agent Memory runtime password are stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
@@ -57,7 +55,7 @@ external_oidc_client_secret       = "<client-secret>"
 
 `external_oidc_discovery_url` is optional and defaults to the issuer plus `/.well-known/openid-configuration`. The stack derives the Streamlit callback and post-logout return from the load-balancer URL. Register those URLs with the provider before signing in.
 
-The external provider must already exist. The stack passes its registration to AI Optimizer and creates no identity-provider resources. See [Access Control](../guides/access-control#keycloak-example) for the tested Keycloak configuration.
+Use an existing external provider and supply its registration to the stack. See [Access Control](../guides/access-control#keycloak-example) for the tested Keycloak configuration.
 
 The external client secret is stored in OpenTofu or Resource Manager state. Restrict access to state and plan artifacts.
 
@@ -69,7 +67,7 @@ Set:
 optimizer_authentication = "local_database"
 ```
 
-The configured AI Optimizer database account becomes Admin. Members authenticate with Oracle database accounts as described in [Access Control](../guides/access-control#database-authentication). The stack creates no OIDC application or client secret.
+The configured AI Optimizer database account becomes the administrator. Members authenticate with Oracle AI Database accounts as described in [Access Control](../guides/access-control#database-authentication).
 
 The sensitive `optimizer_database_login` output contains the generated `AI_OPTIMIZER` username and password. OpenTofu hides it in ordinary output; retrieve it explicitly after apply:
 
@@ -100,11 +98,11 @@ Select **Next** to configure variables.
 
 Choose the deployment type that suits your use case, then select it under **Infrastructure to Deploy**.
 
-| Deployment     | Use case                                                                       |
-| -------------- | ------------------------------------------------------------------------------ |
-| **AlwaysFree** | An Always Free-compatible VM deployment with a free-tier Autonomous Database.  |
-| **VM**         | An all-in-one Server and Client deployment for development or small-scale use. |
-| **Kubernetes** | Separate Server and Client deployments on Oracle Kubernetes Engine (OKE).      |
+| Deployment     | Use case                                                                         |
+| -------------- | -------------------------------------------------------------------------------- |
+| **AlwaysFree** | An Always Free-compatible VM deployment with a free-tier Autonomous AI Database. |
+| **VM**         | An all-in-one Server and Client deployment for development or small-scale use.   |
+| **Kubernetes** | Separate Server and Client deployments on Oracle Kubernetes Engine (OKE).        |
 
 ![Resource Manager infrastructure selection](../_assets/images/iac-stack-infra-selection.png)
 
@@ -114,9 +112,7 @@ The available compute, database, networking, and load-balancer options depend on
 
 #### Models and Compute
 
-VM deployments can use a GPU shape. Kubernetes deployments can add a GPU node pool. A VM deployment can also install Ollama and pull the default models; CPU-only Ollama deployments are intended for development use. For model configuration after deployment, see [AI Models](../guides/ai-models).
-
-VM and AlwaysFree compute instances and new OKE worker nodes use version 2 of the OCI Instance Metadata Service (IMDSv2) with legacy metadata endpoints disabled.
+VM deployments can use a GPU shape, and Kubernetes deployments can add a GPU node pool. CPU-only Ollama deployments are intended for development use. For model configuration after deployment, see [AI Models](../guides/ai-models).
 
 :::note[Models Needed]
 GPU deployments install Ollama and pull the default models. For a CPU VM deployment, select **Install Ollama** to do the same; otherwise, configure a model before using model-dependent features.
@@ -124,10 +120,10 @@ GPU deployments install Ollama and pull the default models. For a CPU VM deploym
 
 #### Network
 
-**Access Control for Application GUI** controls browser access to the Client, and **Access Control for Application API Server** controls direct access to the Server API. Both values accept comma-separated CIDR ranges. Their default, `127.0.0.0/8`, does not permit access from external client networks.
+**Access Control for Application GUI** controls browser access to the Client, and **Access Control for Application API Server** controls direct access to the Server API. Both values accept comma-separated CIDR ranges and default to local access with `127.0.0.0/8`.
 
 :::warning[Access Denied]
-The default access-control values block external clients. Before using the Client or Server, replace them with the smallest CIDR ranges required for your client networks. For an individual workstation, use a single-host `/32` range.
+For access from another network, replace the defaults with the smallest CIDR ranges required for your clients. For an individual workstation, use a single-host `/32` range.
 :::
 
 To use the Client, set **Access Control for Application GUI** under **Load Balancer Options** to the smallest CIDR ranges required for your users. If users or applications call the Server API directly, also set **Access Control for Application API Server**.
@@ -141,7 +137,7 @@ For example:
 
 #### Database
 
-To provision a new Autonomous Database, leave **Bring Your Own Oracle Database?** unselected. To connect to an existing Autonomous Database or other Oracle database, select it, choose the value under **Bring Your Own Database - Type**, and provide its connection details.
+To provision a new Autonomous AI Database, leave **Bring Your Own Oracle Database?** unselected. To connect to an existing Autonomous AI Database or other Oracle AI Database, select it, choose the value under **Bring Your Own Database - Type**, and provide its connection details.
 
 #### Kubernetes API Endpoint
 
@@ -158,10 +154,6 @@ The stack terminates TLS at the load balancer. Set **TLS Certificate** to one of
 
 When providing a certificate, set **Public TLS Hostname** to the DNS name covered by that certificate.
 
-VM and AlwaysFree deployments use TLS between the load balancer and the Client and Server on the VM. The OCI backend sets use `HTTP` health checks over TLS to probe `/_stcore/health` on the Client and `/v1/liveness` on the Server.
-
-Kubernetes deployments normally preserve TLS from the ingress to the pods. This OCI stack terminates TLS at the load balancer and uses HTTP on the private backend path, whose worker ingress is restricted to the load-balancer network security group.
-
 ![Load-balancer TLS settings](../_assets/images/iac-stack-tls.png)
 
 For the application's other TLS deployment options, see [TLS / HTTPS](./tls).
@@ -176,7 +168,7 @@ Review the plan and costs, then select **Apply** to create the stack.
 
 After the apply job succeeds, use the stack outputs to open the Client or Server API URL. The Server output points to its OpenAPI documentation. Initial image pulls and application startup can take several minutes after the infrastructure job completes. If a URL is not ready, wait a few minutes and try again.
 
-Open the Client URL and select **Log in**. OCI IAM authenticates the user and returns an access token scoped to the generated AI Optimizer resource server.
+Open the Client URL and select **Log in**.
 
 ![Resource Manager outputs](../_assets/images/iac-stack-outputs.png)
 
@@ -188,14 +180,14 @@ To remove a Resource Manager deployment, open its stack in OCI and select **Dest
 
 Use OpenTofu or Terraform 1.5 or later when deploying from a local checkout. Before continuing, follow the <GitHubSourceLink path="opentofu" type="tree">OpenTofu README</GitHubSourceLink> to configure prerequisites and OCI credentials. Then start from the example closest to your deployment:
 
-| Example                                                                                                                    | Deployment                              |
-| -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| <GitHubSourceLink path="opentofu/examples/vm-new-adb.tfvars"><code>vm-new-adb.tfvars</code></GitHubSourceLink>             | VM with a new Autonomous Database       |
-| <GitHubSourceLink path="opentofu/examples/vm-byo-adb.tfvars"><code>vm-byo-adb.tfvars</code></GitHubSourceLink>             | VM with an existing Autonomous Database |
-| <GitHubSourceLink path="opentofu/examples/vm-byo-other-db.tfvars"><code>vm-byo-other-db.tfvars</code></GitHubSourceLink>   | VM with another Oracle database         |
-| <GitHubSourceLink path="opentofu/examples/k8s-new-adb.tfvars"><code>k8s-new-adb.tfvars</code></GitHubSourceLink>           | OKE with a new Autonomous Database      |
-| <GitHubSourceLink path="opentofu/examples/k8s-byo-other-db.tfvars"><code>k8s-byo-other-db.tfvars</code></GitHubSourceLink> | OKE with another Oracle database        |
-| <GitHubSourceLink path="opentofu/examples/always-free.tfvars"><code>always-free.tfvars</code></GitHubSourceLink>           | Always Free VM and Autonomous Database  |
+| Example                                                                                                                    | Deployment                                 |
+| -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| <GitHubSourceLink path="opentofu/examples/vm-new-adb.tfvars"><code>vm-new-adb.tfvars</code></GitHubSourceLink>             | VM with a new Autonomous AI Database       |
+| <GitHubSourceLink path="opentofu/examples/vm-byo-adb.tfvars"><code>vm-byo-adb.tfvars</code></GitHubSourceLink>             | VM with an existing Autonomous AI Database |
+| <GitHubSourceLink path="opentofu/examples/vm-byo-other-db.tfvars"><code>vm-byo-other-db.tfvars</code></GitHubSourceLink>   | VM with another Oracle AI Database         |
+| <GitHubSourceLink path="opentofu/examples/k8s-new-adb.tfvars"><code>k8s-new-adb.tfvars</code></GitHubSourceLink>           | OKE with a new Autonomous AI Database      |
+| <GitHubSourceLink path="opentofu/examples/k8s-byo-other-db.tfvars"><code>k8s-byo-other-db.tfvars</code></GitHubSourceLink> | OKE with another Oracle AI Database        |
+| <GitHubSourceLink path="opentofu/examples/always-free.tfvars"><code>always-free.tfvars</code></GitHubSourceLink>           | Always Free VM and Autonomous AI Database  |
 
 If you choose an OKE example, set `k8s_api_endpoint_allowed_cidrs` to a reachable source CIDR, typically your public IP address with a `/32` suffix.
 

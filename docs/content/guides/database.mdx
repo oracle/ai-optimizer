@@ -4,8 +4,8 @@ description: Provision and connect Oracle AI Database for the AI Optimizer.
 sidebar_position: 15
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 import OracleAiDatabaseFree from '../_assets/partials/oracle-ai-database-free.mdx';
 import DeepDataSecurityPrivileges from '../_assets/partials/deep-data-security-privileges.mdx';
@@ -28,68 +28,29 @@ The required connection and any additional database connections can also provide
 Server startup requires complete database settings, a successful connection, and schema initialization.
 :::
 
-Oracle Autonomous Database and [Oracle AI Database Free](https://www.oracle.com/database/free/get-started/) are supported. Oracle AI Database Free provides a no-cost option for local development.
+[Oracle Autonomous AI Database](https://www.oracle.com/autonomous-database/) and [Oracle AI Database Free](https://www.oracle.com/database/free/get-started/) are supported. Oracle AI Database Free provides a no-cost option for local development.
 
 ## Agent Memory
 
-AI Optimizer initializes Agent Memory in the required application database during startup. The built-in keyword store provides persistent memory storage and keyword retrieval. Vector-backed stores add semantic retrieval with Oracle AI Vector Search.
+AI Optimizer Server uses [Oracle Agent Memory](https://www.oracle.com/uk/database/ai-agent-memory/) to save conversations and reusable memory in the application database. When AI Optimizer Server starts, it creates or updates the required database objects automatically.
 
-Startup requires the Agent Memory baseline database capability and leaves the Server unready if the built-in store cannot be opened. Keyword persistence does not require an embedding model. Vector-store creation separately requires database vector capability and one enabled, reachable embedding model; the store records that exact provider, model ID, and returned dimension. Disabling the model later makes semantic retrieval unavailable for that store rather than substituting a different model or changing existing vectors.
+The Oracle AI Database user configured for AI Optimizer needs the [database privileges](#database-user) described in this guide. Grant `CREATE JOB` to this user so Oracle Agent Memory can schedule cleanup.
 
-The application schema includes `AIO_MEMORY_STORES` for store metadata and `AIO_MEMORY_ACTIVE_THREADS` for active-thread pointers shared across Server instances. Agent Memory creates and maintains the store-specific tables, indexes, procedures, graph, trigger, and cleanup jobs. Managed objects for the built-in store use the internal ID `AIO_MEMORY_DEF`.
-
-Back up the application database before rollout. A rollback must restore the application tables and every SDK-managed object for each store as one consistent set; do not drop or edit individual managed objects. Normal Server runtime opens existing schemas and does not perform managed DDL.
+AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. To use semantic search, an administrator can create a [vector-backed memory store](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/api/stores.html) and select an enabled embedding model. Vector-backed memory stores require Oracle AI Vector Search.
 
 ### Retention and operations
 
-The initial retention policy keeps Agent Memory records indefinitely. It is a product default, not a user setting, and the API does not accept per-record expiry values. If a future application operation creates an expiring record, Agent Memory excludes it as soon as it expires. The managed purge job then reclaims the physical storage. Startup reports `purge_job_enabled`, the number of Agent Memory schema segments, and their allocated bytes without reading or logging record contents.
+AI Optimizer keeps saved conversations and memory until a user removes them with [**Delete conversation** or **Memory → Forget all**](../client/chatbot#conversations). The Oracle Agent Memory [cleanup job](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/int-time-to-live.html) reclaims storage from expired records.
 
-Deleting a source message alone would not establish that summaries or memories derived from it were also removed. Use **Forget conversation** to remove a thread and its derived thread data, or **Forget all memory** for the complete authenticated-user cleanup guarantee. Agent Memory is contextual input only; application settings, access decisions, and business data continue to come from their authoritative stores.
-
-Operators can check cleanup readiness and aggregate growth with the application schema owner:
+When AI Optimizer Server starts, the logs show whether the cleanup job is enabled and how much database storage Oracle Agent Memory has allocated. Run the following query as the Oracle AI Database user configured for AI Optimizer to check the job:
 
 ```sql
 SELECT enabled, state, last_start_date, next_run_date
 FROM user_scheduler_jobs
 WHERE comments = 'OracleAgentMemory expired-record purge';
-
-WITH memory_prefixes AS (
-  SELECT SUBSTR(table_name, 1, LENGTH(table_name) - LENGTH('MEMORY')) AS prefix
-  FROM user_tab_columns
-  GROUP BY table_name
-  HAVING COUNT(DISTINCT CASE
-    WHEN column_name IN ('RECORD_ID', 'MEMORY_TYPE', 'EXPIRES_AT') THEN column_name
-  END) = 3
-), memory_tables AS (
-  SELECT tables.table_name
-  FROM user_tables tables
-  JOIN memory_prefixes prefixes ON tables.table_name IN (
-    prefixes.prefix || 'ORACLEAGENTMEMORY_SCHEMA_META', prefixes.prefix || 'THREAD',
-    prefixes.prefix || 'ACTOR_PROFILE', prefixes.prefix || 'MESSAGE',
-    prefixes.prefix || 'DOCUMENT', prefixes.prefix || 'MEMORY',
-    prefixes.prefix || 'THREAD_SUMMARY', prefixes.prefix || 'MEMORY_LINK',
-    prefixes.prefix || 'RECORD_CHUNKS'
-  )
-  UNION
-  SELECT table_name
-  FROM user_tables
-  WHERE SUBSTR(table_name, 1, 11) = 'AIO_MEMORY_'
-     OR SUBSTR(table_name, 1, 13) = 'AGENT_MEMORY_'
-), memory_segments AS (
-  SELECT table_name AS segment_name FROM memory_tables
-  UNION SELECT index_name FROM user_indexes JOIN memory_tables USING (table_name)
-  UNION SELECT segment_name FROM user_lobs JOIN memory_tables USING (table_name)
-  UNION SELECT index_name FROM user_lobs JOIN memory_tables USING (table_name)
-)
-SELECT COUNT(DISTINCT segments.segment_name) AS segment_count,
-       SUM(segments.bytes) AS allocated_bytes
-FROM user_segments segments
-JOIN memory_segments memory ON memory.segment_name = segments.segment_name;
 ```
 
-Alert on sustained allocated-byte growth and on a missing, disabled, or failing purge job. When physical purge is unavailable, expired records remain logically excluded but continue to occupy storage. Restore the documented Agent Memory scheduler privileges or job, verify it becomes enabled, and restart the Server to refresh startup diagnostics. Do not edit managed tables or indexes directly. If initialization fails, use the logged `phase` and exception category to identify the operation, restore the schema from a verified backup when needed, and restart; the Server intentionally remains unready rather than switching to another history store.
-
-SDK operations are bounded per Server process: at most 16 run concurrently, ordinary phases time out after 30 seconds, extraction waits time out after 30 seconds, searches return at most five results within 2,000 tokens, and extraction input is capped at 8,192 tokens. Chat requests accept at most 41 messages, 65,536 total content characters, and 65,536 characters in one message. Saved-conversation listings return at most 100 threads. Operational logs identify initialization, history reads, context generation, search, writes, extraction waits, and deletion with outcome, latency, and result count; they do not attach prompts, memory text, user identifiers, credentials, tokens, or database row values.
+If the job is not enabled, grant `CREATE JOB` to the same database user and restart AI Optimizer Server. Leave the Oracle Agent Memory database objects in place when upgrading or rolling back AI Optimizer; earlier AI Optimizer versions ignore them. Operational logs report whether memory operations succeeded, how long they took, and how many items they processed. The logs do not include conversation content.
 
 ## Database Configuration
 
@@ -105,7 +66,7 @@ If you start the bare-metal client or all-in-one container without the three req
 
 Settings entered on the bare-metal setup page last until the client stops. The all-in-one container stores them in its application-data volume.
 
-With database authentication, startup maps the configured database user to Admin.
+With database authentication, startup assigns the configured database user the ADMIN role.
 
 :::note[Standalone Server]
 The setup page is provided by the client. If you run the [Server](../server/intro) directly, set the database environment variables before starting it.
@@ -237,9 +198,9 @@ Apply the shared foundation to the CORE account configured by `AIO_DB_USERNAME`.
 GRANT ALTER END USER TO "<DATABASE_USER>";
 ```
 
-OpenTofu applies the shared foundation and authentication authority during database provisioning. Helm applies them when `server.database.privAuthn` is configured. Apply the manual grants for bare-metal and standalone-container installations.
+[IaC deployments](../advanced-guides/iac#database-authentication) apply the shared foundation and authentication authority during database provisioning. [Helm deployments](../advanced-guides/k8s-helm#configure-the-database) apply them when `server.database.privAuthn` is configured. Apply the manual grants for bare-metal and standalone-container installations.
 
-These privileges are optional. Admin authentication remains available without them, while member administration shows an availability notice.
+These privileges are optional. The ADMIN account remains available without them, while member administration shows an availability notice.
 
 ### NL2SQL Access
 

@@ -5,15 +5,15 @@ pagination_prev: null
 sidebar_position: 40
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 ## Unreleased
 
 ### Upgrade considerations
 
 - On first startup after upgrade, AI Optimizer initializes Oracle AI Agent Memory objects in the application database. Ensure the application database user has the [documented schema-creation privileges](./guides/database#database-user).
-- OCI IAM deployments using Autonomous Database require a database OAuth resource, a separate confidential Server client scoped to `connect`, and the dedicated Agent Memory runtime account. The [IaC stack](./advanced-guides/iac#oci-iam-authentication) configures these for a new Autonomous Database; [existing-database deployments](./guides/access-control#agent-memory-with-oci-iam-and-autonomous-database) and [standalone Helm deployments](./advanced-guides/k8s-helm#protect-agent-memory-with-oci-iam) must provide them.
+- OCI IAM deployments using Autonomous Database require a database OAuth resource, a separate confidential Server client scoped to `connect`, and the dedicated Agent Memory runtime account. The [IaC stack](./advanced-guides/iac#oci-iam-authentication) configures these for a new Autonomous Database; [existing-database deployments](./guides/access-control#agent-memory-with-oci-iam-and-autonomous-ai-database) and [standalone Helm deployments](./advanced-guides/k8s-helm#protect-agent-memory-with-oci-iam) must provide them.
 
 ### Highlights
 
@@ -77,7 +77,7 @@ This release adds [Oracle Deep Data Security](./client/tools/dds.mdx) support, e
 - Existing bare-metal environments should be recreated with `uv sync --all-extras` before starting the application with `uv run python src/entrypoint.py client`.
 - The model configuration API now reports runtime availability through `status` instead of the previous `usable` Boolean. Possible values are `available`, `unreachable`, `not_pulled`, and `no_key`.
 - Helm service types are limited to `ClusterIP`, `NodePort`, and `LoadBalancer`.
- 
+
 ### Highlights
 
 - **Oracle Deep Data Security:** Create and manage data roles, end users, and data grants from the client. Vector Search and NL2SQL can connect as a selected end user so that database-enforced row- and column-level access applies to tool results.
