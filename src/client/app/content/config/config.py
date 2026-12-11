@@ -23,7 +23,7 @@ LOGGER = logging.getLogger("content.config.config")
 
 def main() -> None:
     """Streamlit GUI"""
-    show_users = is_admin() and state.get("auth_mode") == "local_users"
+    show_users = is_admin()
     tab_definitions = [("💾 Settings", display_settings)]
     if show_users:
         tab_definitions.append(("👥 Users", display_users))

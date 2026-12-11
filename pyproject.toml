@@ -34,11 +34,10 @@ server = [
     "fastmcp==4.1.6",
     "giskard==3.0.1",
     "langchain-litellm==0.11.2",
-    "langchain-oracledb==1.6.0",
-    "litellm==1.108.4",
+    "langchain-oracledb==1.7.0",
     "llama-index-core==0.14.25",
     "oci~=2.0",
-    "oracleagentmemory==26.8.1",
+    "oracleagentmemory==26.11.0",
     "pyagentspec==26.3.1",
     "pypdf==7.0.0",
     "torch", # Direct requirement to select the CPU-only PyTorch distribution for Docling.

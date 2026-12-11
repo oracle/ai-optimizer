@@ -137,6 +137,12 @@ variable "oidc_issuer" {
   type = string
 }
 
+variable "memory_oci" {
+  type      = map(string)
+  sensitive = true
+  default   = {}
+}
+
 variable "oidc_discovery_url" {
   type = string
 }

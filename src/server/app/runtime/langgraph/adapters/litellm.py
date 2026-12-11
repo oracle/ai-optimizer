@@ -53,7 +53,6 @@ from server.app.runtime.ollama_tools import (
 LOGGER = logging.getLogger(__name__)
 
 _OLLAMA_NAME_MAP_KEY = "_ollama_name_map"
-_OCI_OPENAI_MAX_COMPLETION_PREFIXES = ("openai.gpt-5", "openai.o")
 _OCI_ACCEPT_ENCODING = "gzip, deflate"
 
 
@@ -90,36 +89,9 @@ def _flatten_to_text(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
-def _is_oci_openai_max_completion_model(model: str) -> bool:
-    """Return True for OCI OpenAI models that reject ``max_tokens``."""
-    if not model:
-        return False
-    name = model.lower()
-    if not name.startswith("oci/"):
-        return False
-    model_id = name.split("/", 1)[1]
-    return model_id.startswith(_OCI_OPENAI_MAX_COMPLETION_PREFIXES)
-
-
-def _drop_oci_openai_unsupported_token_limits(params: Dict[str, Any], model: Optional[str] = None) -> Dict[str, Any]:
-    """Remove token-limit params LiteLLM currently mistranslates for OCI OpenAI models.
-
-    OCI OpenAI GPT-5/O-series models reject ``max_tokens`` and require
-    ``max_completion_tokens``. The OCI adapter only switches to OCI
-    ``maxCompletionTokens`` when its local model catalog marks a model as
-    reasoning-capable, and that catalog can miss OCI OpenAI model names.
-    Passing ``max_completion_tokens`` is not a safe workaround either: the
-    adapter can still translate it to legacy ``maxTokens``.
-    """
-    if _is_oci_openai_max_completion_model(str(params.get("model") or model or "")):
-        params.pop("max_tokens", None)
-        params.pop("max_completion_tokens", None)
-    return params
-
-
 def _prepare_oci_stream_kwargs(model: str, kwargs: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize provider parameters and headers before an OCI stream call."""
-    params = _drop_oci_openai_unsupported_token_limits(dict(kwargs), model)
+    params = dict(kwargs)
     if model.lower().startswith("oci/") and "extra_headers" in params:
         params["extra_headers"] = _safe_oci_extra_headers(params["extra_headers"])
     return params
@@ -420,7 +392,7 @@ class OracleChatLiteLLM(ChatLiteLLM):
         """
         message_dicts, params = self._create_message_dicts(messages, stop)
         params = {**params, **kwargs, "stream": False}
-        return message_dicts, _drop_oci_openai_unsupported_token_limits(params)
+        return message_dicts, params
 
     def _fallback_non_streaming(
         self,
@@ -456,7 +428,7 @@ class OracleChatLiteLLM(ChatLiteLLM):
     def _client_params(self) -> Dict[str, Any]:
         """Build per-call kwargs for ``litellm.(a)completion`` without mutating module state.
 
-        Six corrections vs. ``ChatLiteLLM._client_params``:
+        Five corrections vs. ``ChatLiteLLM._client_params``:
 
         1. **No global mutation.** Upstream sets ``self.client.api_key`` /
            ``self.client.api_base`` on the litellm module. With concurrent
@@ -475,11 +447,7 @@ class OracleChatLiteLLM(ChatLiteLLM):
            a provider doesn't accept (e.g. Mistral rejects the default
            ``presence_penalty=0.0`` / ``frequency_penalty=0.0`` that
            AgentSpec's ``LanguageModelParameters`` carries through).
-        5. **OCI OpenAI token limit suppression.** Some GPT-5/O-series OCI
-           OpenAI models reject legacy token limit fields, and current LiteLLM
-           versions can mistranslate the replacement field for uncataloged
-           model names.
-        6. **OCI streaming compatibility.** OCI streamed responses use
+        5. **OCI streaming compatibility.** OCI streamed responses use
            independent response frames. Keep zstd out of OCI's negotiated
            encodings while retaining other request headers.
         """
@@ -494,7 +462,7 @@ class OracleChatLiteLLM(ChatLiteLLM):
         if self.model.lower().startswith("oci/"):
             headers = self.extra_headers if self.extra_headers is not None else params.get("extra_headers")
             params["extra_headers"] = _safe_oci_extra_headers(headers)
-        return _drop_oci_openai_unsupported_token_limits(params)
+        return params
 
     @property
     def _llm_type(self) -> str:

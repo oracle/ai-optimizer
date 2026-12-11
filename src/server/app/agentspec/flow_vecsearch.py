@@ -83,6 +83,7 @@ def build_standard_inputs(include_connection: bool = False) -> List[Property]:
             StringProperty(title="thread_id"),
             StringProperty(title="model"),
             StringProperty(title="chat_history"),
+            StringProperty(title="memory_context"),
         ],
     )
     if include_connection:
@@ -360,12 +361,14 @@ def build_vecsearch_flow(
         prompt_template=(
             f"{system_prompt}\n\n"
             "User question: {{question}}\n"
+            "Remembered context:\n{{memory_context}}\n\n"
             "Retrieved documents:\n{{documents}}\n\n"
             "Provide a clear, natural language answer to the user's question "
             "based on the retrieved documents."
         ),
         inputs=[
             StringProperty(title="question"),
+            StringProperty(title="memory_context"),
             StringProperty(title="documents"),
         ],
     )
@@ -382,6 +385,13 @@ def build_vecsearch_flow(
                 source_output=state.question_source_output,
                 destination_node=format_answer_node,
                 destination_input="question",
+            ),
+            DataFlowEdge(
+                name="memory_context_to_format",
+                source_node=state.start,
+                source_output="memory_context",
+                destination_node=format_answer_node,
+                destination_input="memory_context",
             ),
             DataFlowEdge(
                 name="documents_to_format",

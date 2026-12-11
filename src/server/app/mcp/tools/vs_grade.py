@@ -37,8 +37,9 @@ _GRADE_DECISION = re.compile(
 class GradingFailure(Exception):
     """A bounded grading failure category; never holds model or service text."""
 
-    def __init__(self, code: GradeErrorCode):
+    def __init__(self, code: GradeErrorCode, num_documents: int = 0):
         self.code: GradeErrorCode = code
+        self.num_documents = num_documents
         super().__init__(code)
 
 
@@ -125,7 +126,10 @@ def _parse_documents(documents: Union[list[dict], str]) -> list[dict]:
         parsed = parsed.get("documents")
     if not isinstance(parsed, list):
         raise GradingFailure("invalid_documents")
-    _format_documents(parsed)
+    try:
+        _format_documents(parsed)
+    except GradingFailure as exc:
+        raise GradingFailure(exc.code, len(parsed)) from None
     return parsed
 
 
@@ -148,7 +152,7 @@ def register_grade_tool():
         try:
             parsed = _parse_documents(documents)
         except GradingFailure as exc:
-            return grade_error(exc.code)
+            return grade_error(exc.code, exc.num_documents)
         try:
             client = await mcp_workspace_key(thread_id)
         except Exception:

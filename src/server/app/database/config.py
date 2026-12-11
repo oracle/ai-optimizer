@@ -125,6 +125,17 @@ async def create_pool(db_config: DatabaseConfig) -> oracledb.AsyncConnectionPool
     )
 
 
+def create_sync_pool(db_config: DatabaseConfig) -> oracledb.ConnectionPool:
+    """Create a synchronous pool for libraries whose DB lifecycle is synchronous."""
+    return oracledb.create_pool(
+        **_build_connect_args(db_config),
+        min=1,
+        max=settings.db_pool_size,
+        increment=1,
+        tcp_connect_timeout=db_config.tcp_connect_timeout,
+    )
+
+
 def create_sync_connection(db_config: DatabaseConfig) -> oracledb.Connection:
     """Create a synchronous oracledb connection from a DatabaseConfig.
 

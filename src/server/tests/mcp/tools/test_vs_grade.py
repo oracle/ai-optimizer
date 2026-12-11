@@ -203,14 +203,24 @@ async def test_configuration_failure(prompt_config_factory, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "payload",
-    ["{bad", "null", "1", "{}", '{"documents": {}}', '{"documents": [], "status": "error"}', '[{"page_content": 1}]'],
+    "payload, expected_count",
+    [
+        ("{bad", 0),
+        ("null", 0),
+        ("1", 0),
+        ("{}", 0),
+        ('{"documents": {}}', 0),
+        ('{"documents": [], "status": "error"}', 0),
+        ([{"page_content": 1}], 1),
+        ('[{"page_content": 1}]', 1),
+        ('{"documents": [{"page_content": 1}]}', 1),
+    ],
 )
-async def test_registered_tool_returns_structured_input_error(payload):
+async def test_registered_tool_returns_structured_input_error(payload, expected_count):
     vs_grade.register_grade_tool()
     tool = cast(FunctionTool, await mcp.local_provider.get_tool("optimizer_vs_grade"))
     result = await tool.fn(thread_id="abc", question="Q", documents=payload)
-    assert result == grade_error("invalid_documents")
+    assert result == grade_error("invalid_documents", expected_count)
 
 
 async def test_registered_tool_keeps_workspace_boundary(monkeypatch):

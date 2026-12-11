@@ -88,7 +88,7 @@ async def test_authority_identity_includes_database_container(monkeypatch):
     assert identity == ("APPDB:APP_PDB", "APP_SCHEMA")
 
 
-async def test_oidc_authority_refuses_wrong_admin_subject(monkeypatch):
+async def test_oidc_authority_accepts_promoted_admin(monkeypatch):
     app_settings = _settings(
         oidc_issuer="https://identity.example.test",
         oidc_admin_subject="configured-admin",
@@ -98,14 +98,33 @@ async def test_oidc_authority_refuses_wrong_admin_subject(monkeypatch):
     execute = AsyncMock(
         side_effect=[
             [authority],
-            [(None, "OIDC", app_settings.oidc_issuer, "different-admin")],
+            [(1,)],
+            None,
         ]
     )
+    conn = SimpleNamespace(commit=AsyncMock())
+    monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=("LOGICAL_DB", "APP_SCHEMA")))
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+    monkeypatch.setattr(repository, "_cleanup_expired_sessions", AsyncMock(return_value=0))
+
+    result = await repository.verify_authority(app_settings)
+
+    assert result.oidc_admin_subject == "configured-admin"
+
+
+async def test_oidc_authority_requires_active_admin(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="configured-admin",
+    )
+    now = datetime.now(UTC)
+    authority = (*repository._configured_authority(app_settings, ("LOGICAL_DB", "APP_SCHEMA")), now, now)
     monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=("LOGICAL_DB", "APP_SCHEMA")))
     monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(object()))
-    monkeypatch.setattr(repository, "execute_sql", execute)
+    monkeypatch.setattr(repository, "execute_sql", AsyncMock(side_effect=[[authority], [(0,)]]))
 
-    with pytest.raises(repository.AuthAuthorityNotInitialized, match="Reserved Admin identity"):
+    with pytest.raises(repository.AuthAuthorityNotInitialized, match="no active Admin"):
         await repository.verify_authority(app_settings)
 
 
@@ -118,7 +137,7 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     identity = ("LOGICAL_DB", "APP_SCHEMA")
     now = datetime.now(UTC)
     existing = (*repository._configured_authority(oidc_settings, identity), now, now)
-    execute = AsyncMock(side_effect=[[existing], *([None] * 12)])
+    execute = AsyncMock(side_effect=[[existing], *([None] * 13)])
     conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
     expected = SimpleNamespace(auth_mode="local_users")
     monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=identity))
@@ -134,6 +153,8 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     conn.rollback.assert_not_awaited()
     statements = [call.args[1] for call in execute.await_args_list]
     assert statements[0].endswith("FOR UPDATE")
+    assert "SELECT 1 FROM aio_memory_active_threads" in statements[1]
+    assert "aio_memory_pending_turns" in statements[1]
     assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 5
     assert "DELETE FROM aio_auth_sessions" in statements
     assert "DELETE FROM aio_auth_audit" in statements
@@ -156,6 +177,19 @@ async def test_realm_reset_refuses_different_core(monkeypatch):
     with pytest.raises(ValueError, match="Authentication authority does not match"):
         await repository._reset_authentication_realm(cast(Any, object()), existing, expected)
     execute.assert_not_awaited()
+
+
+async def test_realm_reset_aborts_while_user_memory_exists(monkeypatch):
+    app_settings = _settings()
+    existing = ("OIDC", repository.SCHEMA_VERSION, "LOGICAL_DB", "APP_SCHEMA", "issuer", "subject")
+    expected = repository._configured_authority(app_settings, ("LOGICAL_DB", "APP_SCHEMA"))
+    execute = AsyncMock(return_value=[(1,)])
+    monkeypatch.setattr(repository, "execute_sql", execute)
+
+    with pytest.raises(ValueError, match="Agent Memory data"):
+        await repository._reset_authentication_realm(cast(Any, object()), existing, expected)
+
+    assert len(execute.await_args_list) == 1
 
 
 async def test_oidc_resolution_locks_and_checks_runtime_authority(monkeypatch):
@@ -218,6 +252,56 @@ async def test_oidc_resolution_rejects_stale_replica(monkeypatch):
     conn.commit.assert_not_awaited()
 
 
+async def test_oidc_admin_can_promote_existing_member(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="bootstrap-admin",
+    )
+    actor_id = UUID("f4304c28-4bf6-5e7d-a284-33cc0a5a6c01")
+    user_id = UUID("5b714e2f-69ea-46b0-834c-dff4d8c3e708")
+    authority = ("OIDC", repository.SCHEMA_VERSION, app_settings.oidc_issuer, app_settings.oidc_admin_subject)
+    execute = AsyncMock(side_effect=[[authority], [("OIDC", "MEMBER", "ACTIVE")], None, None])
+    conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
+    expected = SimpleNamespace(user_id=user_id, role="admin")
+    monkeypatch.setattr(repository, "settings", app_settings)
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+    monkeypatch.setattr(repository, "get_user_by_id", AsyncMock(return_value=expected))
+
+    result = await repository.set_oidc_user_role(actor_id, user_id, "admin")
+
+    assert result is expected
+    assert execute.await_args_list[0].args[1].endswith("FOR UPDATE")
+    role_update = next(call for call in execute.await_args_list if "UPDATE aio_users SET role" in call.args[1])
+    assert role_update.args[2]["role"] == "ADMIN"
+    audit = next(call for call in execute.await_args_list if "INSERT INTO aio_auth_audit" in call.args[1])
+    assert audit.args[2]["event_type"] == "ADMIN_GRANTED"
+    assert audit.args[2]["actor_user_id"] == actor_id.bytes
+    conn.commit.assert_awaited_once()
+    conn.rollback.assert_not_awaited()
+    assert conn.autocommit is True
+
+
+async def test_oidc_last_active_admin_cannot_be_revoked(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="bootstrap-admin",
+    )
+    user_id = UUID("f4304c28-4bf6-5e7d-a284-33cc0a5a6c01")
+    authority = ("OIDC", repository.SCHEMA_VERSION, app_settings.oidc_issuer, app_settings.oidc_admin_subject)
+    execute = AsyncMock(side_effect=[[authority], [("OIDC", "ADMIN", "ACTIVE")], [(1,)]])
+    conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
+    monkeypatch.setattr(repository, "settings", app_settings)
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+
+    with pytest.raises(ValueError, match="last active Admin"):
+        await repository.set_oidc_user_role(user_id, user_id, "member")
+
+    assert not any("UPDATE aio_users SET role" in call.args[1] for call in execute.await_args_list)
+    conn.rollback.assert_awaited_once()
+
+
 async def test_user_and_session_lookups_map_oracle_rows(monkeypatch):
     now = datetime.now(UTC)
     user_row = (
@@ -277,7 +361,16 @@ async def test_cleanup_is_bounded_and_committed(monkeypatch):
 
 async def test_oidc_admin_recovery_preserves_reserved_user_and_revokes_sessions(monkeypatch):
     conn = SimpleNamespace(commit=AsyncMock())
-    execute = AsyncMock(side_effect=[[("OIDC", "old-subject")], None, None, None, None])
+    execute = AsyncMock(
+        side_effect=[
+            [("OIDC", "old-subject", "https://identity.example.test")],
+            [],
+            None,
+            None,
+            None,
+            None,
+        ]
+    )
     monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
     monkeypatch.setattr(repository, "execute_sql", execute)
 
@@ -295,10 +388,34 @@ async def test_oidc_admin_recovery_preserves_reserved_user_and_revokes_sessions(
     conn.commit.assert_awaited_once()
 
 
+async def test_oidc_admin_recovery_promotes_existing_user(monkeypatch):
+    user_id = UUID("5b714e2f-69ea-46b0-834c-dff4d8c3e708")
+    conn = SimpleNamespace(commit=AsyncMock())
+    execute = AsyncMock(
+        side_effect=[
+            [("OIDC", "old-subject", "https://identity.example.test")],
+            [(user_id.bytes,)],
+            None,
+            None,
+            None,
+            None,
+        ]
+    )
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+
+    await repository.recover_oidc_admin_subject("existing-subject")
+
+    admin_update = next(call for call in execute.await_args_list if "SET role = 'ADMIN'" in call.args[1])
+    assert admin_update.args[2] == {"user_id": user_id.bytes}
+    session_update = next(call for call in execute.await_args_list if "UPDATE aio_auth_sessions" in call.args[1])
+    assert session_update.args[2] == {"user_id": user_id.bytes}
+
+
 async def test_oidc_admin_recovery_rejects_database_authentication(monkeypatch):
     conn = SimpleNamespace(commit=AsyncMock())
     monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
-    monkeypatch.setattr(repository, "execute_sql", AsyncMock(return_value=[("LOCAL_USERS", None)]))
+    monkeypatch.setattr(repository, "execute_sql", AsyncMock(return_value=[("LOCAL_USERS", None, None)]))
 
     with pytest.raises(ValueError, match="requires OIDC mode"):
         await repository.recover_oidc_admin_subject("new-subject")

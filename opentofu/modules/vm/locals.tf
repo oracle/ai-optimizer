@@ -29,6 +29,7 @@ locals {
     oidc_redirect_uri      = var.oidc_redirect_uri
     oidc_admin_subject     = var.oidc_admin_subject
     oidc_public_server_url = var.oidc_public_server_url
+    memory_oci             = var.memory_oci
   })
 
   cloud_init_database = templatefile("${path.module}/templates/cloudinit-database.tpl", {
@@ -39,7 +40,10 @@ locals {
     db_dba_user    = var.db_conn.username
     db_password    = var.db_conn.password
     db_service     = var.db_conn.service
+    memory_oci     = var.memory_oci
   })
+
+  cloud_init_compute_start = templatefile("${path.module}/templates/cloudinit-compute-start.tpl", {})
 
   vm_compute_shape = var.vm_is_gpu_shape ? var.compute_gpu_shape : var.compute_cpu_shape
 }

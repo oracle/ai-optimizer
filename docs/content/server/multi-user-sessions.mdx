@@ -4,8 +4,8 @@ description: Run separate client sessions on one AI Optimizer Server.
 sidebar_position: 5
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 One **AI Optimizer Server** can serve many web clients, IDEs, MCP clients, and external applications. Each authenticated account has its own workspace.
 
@@ -33,5 +33,13 @@ curl -X POST https://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+Chat completions and streams save completed turns to the authenticated account's active conversation in the CORE database by default. Each request replays up to the 40 most recent saved messages, while `GET /v1/chat/history` returns the complete active conversation. Start a fresh thread with `PATCH /v1/chat/history`. The previous thread remains stored and can contribute bounded cross-thread context in the same store. Include the returned `thread_id` in subsequent requests to detect when another client has started a fresh conversation. To start a thread in another available Agent Memory store, pass its `memory_store_id` to the PATCH request and send both the returned store and thread IDs with each turn. Stores are isolated: a request never searches or writes a different store, and changing stores starts a separate conversation rather than migrating data.
+
+For a non-persistent conversation, set `persist` to `false` and send recent user/assistant pairs followed by the current user message. Every chat request accepts at most 41 messages, 65,536 content characters in total, and 65,536 characters in one message. The Server uses session-only history for the current request according to the account's chat history setting. Keep that history in the calling client.
+
+A failure resolving the authenticated scope or durable history returns HTTP 503 before a persisted turn starts. If only cross-conversation retrieval is unavailable, the request can complete with `memory_degraded=true` and `memory_failure="retrieval"`; no saved context is supplied. A post-response write failure returns the answer with `persisted=false`, `memory_failure="persistence"`, `memory_retryable=true`, and a stable `memory_turn_id`. The Server retries that write without rerunning the model or tools. An overlapping write or thread rotation can return HTTP 409 or a `conversation_conflict` error event after streaming starts. Read the active history before retrying. For a successful persisted turn, the completion response or final stream event sets `persisted` to `true`.
+
+`DELETE /v1/chat/conversations/{thread_id}` deletes the active owned thread and its thread-scoped data, then creates a fresh active thread. `DELETE /v1/chat/memory` deletes the authenticated user's data from every memory store. Neither endpoint accepts a target user ID, and both wait for accepted extraction work before reporting success.
 
 See [Access Control](../guides/access-control) for authorization.

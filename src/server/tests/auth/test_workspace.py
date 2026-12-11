@@ -1,11 +1,13 @@
 """Identity-owned workspace and route-policy tests."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
+from server.app.agent_memory.schemas import MemoryMessage
 from server.app.api.mcp.router import router as mcp_router
 from server.app.api.v1.endpoints.chat import get_orchestrator
 from server.app.api.v1.router import router
@@ -79,21 +81,14 @@ def two_users(monkeypatch):
         AsyncMock(return_value=True),
     )
 
-    workspace_keys = (f"user:{_ADMIN_ID}", f"user:{_MEMBER_ID}")
     _client_store.clear()
-    for key in workspace_keys:
-        get_orchestrator().history.clear(key)
-
     yield
-
     _client_store.clear()
-    for key in workspace_keys:
-        get_orchestrator().history.clear(key)
 
 
 @pytest.mark.unit
 @pytest.mark.anyio
-async def test_two_users_have_isolated_settings_and_history(app_client, two_users):
+async def test_two_users_have_isolated_settings_and_history(app_client, two_users, monkeypatch):
     del two_users
     admin_headers = {"Authorization": "Bearer test-token"}
     member_headers = {"Authorization": "Bearer member-token"}
@@ -110,9 +105,25 @@ async def test_two_users_have_isolated_settings_and_history(app_client, two_user
     assert admin_settings["database"]["alias"] == "ADMIN_DB"
     assert member_settings["database"]["alias"] == "MEMBER_DB"
 
-    orchestrator = get_orchestrator()
-    orchestrator.history.append(f"user:{_ADMIN_ID}", "user", "admin only")
-    orchestrator.history.append(f"user:{_MEMBER_ID}", "user", "member only")
+    history = {
+        _ADMIN_ID: [MemoryMessage(role="user", content="admin only")],
+        _MEMBER_ID: [MemoryMessage(role="user", content="member only")],
+    }
+
+    async def resolve_scope(context, store_id):
+        return SimpleNamespace(
+            user_id=context.principal.user_id,
+            memory_store_id=store_id,
+            active_thread=SimpleNamespace(thread_id=str(context.principal.user_id)),
+        )
+
+    async def load_visible_history(scope):
+        return history[scope.user_id]
+
+    monkeypatch.setattr(
+        "server.app.api.v1.endpoints.chat.get_agent_memory_service",
+        lambda: SimpleNamespace(resolve_scope=resolve_scope, load_visible_history=load_visible_history),
+    )
     assert (await app_client.get("/v1/chat/history", headers=admin_headers)).json()["messages"][0][
         "content"
     ] == "admin only"
@@ -160,7 +171,8 @@ async def test_concurrent_chat_receives_each_request_credential(app_client, two_
     del two_users
     observed = []
 
-    async def execute_chat(question, client, bearer):
+    async def execute_chat(question, client, bearer, *, history, memory_context):
+        del history, memory_context
         observed.append((client, bearer))
         return {"result": question}
 
@@ -168,12 +180,12 @@ async def test_concurrent_chat_receives_each_request_credential(app_client, two_
     responses = await asyncio.gather(
         app_client.post(
             "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "one"}]},
+            json={"persist": False, "messages": [{"role": "user", "content": "one"}]},
             headers={"Authorization": "Bearer test-token"},
         ),
         app_client.post(
             "/v1/chat/completions",
-            json={"messages": [{"role": "user", "content": "two"}]},
+            json={"persist": False, "messages": [{"role": "user", "content": "two"}]},
             headers={"Authorization": "Bearer member-token"},
         ),
     )

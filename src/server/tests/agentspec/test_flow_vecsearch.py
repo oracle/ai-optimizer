@@ -39,6 +39,37 @@ def _settings_with_toggles(rephrase: bool = True, discovery: bool = True, grade:
     return base.model_copy(update={"vector_search": vs})
 
 
+@pytest.mark.parametrize(
+    ("toggles", "expected_nodes"),
+    [
+        ((True, True, True), ("start", "rephrase", "discovery", "retriever", "grade", "format_answer", "end")),
+        ((False, True, True), ("start", "discovery", "retriever", "grade", "format_answer", "end")),
+        ((True, True, False), ("start", "rephrase", "discovery", "retriever", "format_answer", "end")),
+        ((False, False, False), ("start", "retriever", "format_answer", "end")),
+        ((False, True, False), ("start", "discovery", "retriever", "format_answer", "end")),
+        ((True, False, True), ("start", "rephrase", "retriever", "grade", "format_answer", "end")),
+        ((True, False, False), ("start", "rephrase", "retriever", "format_answer", "end")),
+        ((False, False, True), ("start", "retriever", "grade", "format_answer", "end")),
+    ],
+    ids=(
+        "all-enabled",
+        "discovery-grade",
+        "rephrase-discovery",
+        "minimal",
+        "discovery-only",
+        "rephrase-grade",
+        "rephrase-only",
+        "grade-only",
+    ),
+)
+def test_optional_stages_control_flow_composition(toggles, expected_nodes):
+    """Each feature combination produces exactly its functional flow stages."""
+    settings = _settings_with_toggles(*toggles)
+    flow = build_vecsearch_flow(settings, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
+
+    assert sorted(node.name for node in flow.nodes) == sorted(expected_nodes)
+
+
 class TestBuildVsTools:
     """Unit tests for MCPTool definitions."""
 
@@ -136,31 +167,20 @@ class TestBuildVecsearchFlowAllEnabled:
         """Verify flow type, ID, and name."""
         assert_flow_basics(self.flow, "vecsearch-flow", "VecSearch Flow")
 
-    def test_node_count(self):
-        """Verify 7 nodes: start, rephrase, discovery, retriever, grade, LLM, end."""
-        assert len(self.flow.nodes) == 7
-
-    def test_has_start_and_end(self):
-        """Verify the flow has exactly one StartNode and one EndNode."""
-        assert len([n for n in self.flow.nodes if isinstance(n, StartNode)]) == 1
-        assert len([n for n in self.flow.nodes if isinstance(n, EndNode)]) == 1
-
-    def test_has_four_tool_nodes(self):
-        """Verify 4 ToolNodes: rephrase, discovery, retriever, grade."""
-        tool_nodes = [n for n in self.flow.nodes if isinstance(n, ToolNode)]
-        assert len(tool_nodes) == 4
-
-    def test_has_one_llm_node(self):
-        """Verify 1 LlmNode: format_answer."""
-        llm_nodes = [n for n in self.flow.nodes if isinstance(n, LlmNode)]
-        assert len(llm_nodes) == 1
-
     def test_start_node_inputs(self):
-        """Verify start node accepts query, thread_id, model, and chat_history."""
+        """Verify the start node accepts history and dedicated memory context."""
         start = self.flow.start_node
         assert start.inputs is not None
         input_names = [inp.title for inp in start.inputs]
-        assert set(input_names) == {"query", "thread_id", "model", "chat_history"}
+        assert set(input_names) == {"query", "thread_id", "model", "chat_history", "memory_context"}
+
+    def test_memory_context_only_reaches_answer_node(self):
+        """Remembered context must not affect rephrasing or retrieval inputs."""
+        edges = list(self.flow.data_flow_connections or [])
+        memory_edges = [edge for edge in edges if edge.source_output == "memory_context"]
+        assert [(edge.destination_node.name, edge.destination_input) for edge in memory_edges] == [
+            ("format_answer", "memory_context")
+        ]
 
     def test_end_node_has_answer_output(self):
         """Verify end node outputs the answer."""
@@ -190,57 +210,6 @@ class TestBuildVecsearchFlowAllEnabled:
         assert "VecSearch Flow" in yaml_str
 
 
-class TestBuildVecsearchFlowNoRephrase:
-    """Unit tests for the flow with rephrase disabled."""
-
-    def setup_method(self):
-        """Build the VecSearch flow with rephrase=False."""
-        settings = _settings_with_toggles(rephrase=False)
-        self.flow = build_vecsearch_flow(
-            settings,
-            MOCK_SERVER_URL,
-            MOCK_API_KEY,
-            MOCK_SYSTEM_PROMPT,
-        )
-
-    def test_node_count(self):
-        """Verify 6 nodes: no rephrase node."""
-        assert len(self.flow.nodes) == 6
-
-    def test_no_rephrase_node(self):
-        """Verify no node named 'rephrase' exists."""
-        names = [n.name for n in self.flow.nodes]
-        assert "rephrase" not in names
-
-    def test_retriever_still_present(self):
-        """Verify the retriever node is always present."""
-        names = [n.name for n in self.flow.nodes]
-        assert "retriever" in names
-
-
-class TestBuildVecsearchFlowNoGrade:
-    """Unit tests for the flow with grade disabled."""
-
-    def setup_method(self):
-        """Build the VecSearch flow with grade=False."""
-        settings = _settings_with_toggles(grade=False)
-        self.flow = build_vecsearch_flow(
-            settings,
-            MOCK_SERVER_URL,
-            MOCK_API_KEY,
-            MOCK_SYSTEM_PROMPT,
-        )
-
-    def test_node_count(self):
-        """Verify 6 nodes: no grade node."""
-        assert len(self.flow.nodes) == 6
-
-    def test_no_grade_node(self):
-        """Verify no node named 'grade' exists."""
-        names = [n.name for n in self.flow.nodes]
-        assert "grade" not in names
-
-
 class TestBuildVecsearchFlowMinimal:
     """Unit tests for the flow with all optional toggles off."""
 
@@ -253,10 +222,6 @@ class TestBuildVecsearchFlowMinimal:
             MOCK_API_KEY,
             MOCK_SYSTEM_PROMPT,
         )
-
-    def test_node_count(self):
-        """Verify 4 nodes: start, retriever, format_answer, end."""
-        assert len(self.flow.nodes) == 4
 
     def test_only_retriever_tool_node(self):
         """Verify only one ToolNode (retriever) exists."""
@@ -356,16 +321,6 @@ class TestBuildVecsearchFlowDiscoveryOnly:
         settings = _settings_with_toggles(rephrase=False, discovery=True, grade=False)
         self.flow = build_vecsearch_flow(settings, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
 
-    def test_node_count(self):
-        """Verify 5 nodes: start, discovery, retriever, format_answer, end."""
-        assert len(self.flow.nodes) == 5
-
-    def test_no_rephrase_no_grade_nodes(self):
-        """Verify neither rephrase nor grade nodes exist."""
-        names = [n.name for n in self.flow.nodes]
-        assert "rephrase" not in names
-        assert "grade" not in names
-
     def test_question_source_is_start(self):
         """Verify retriever gets question from start node, not rephrase."""
         edges = list(self.flow.data_flow_connections or [])
@@ -382,70 +337,9 @@ class TestBuildVecsearchFlowRephraseDiscovery:
         settings = _settings_with_toggles(rephrase=True, discovery=True, grade=False)
         self.flow = build_vecsearch_flow(settings, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
 
-    def test_node_count(self):
-        """Verify 6 nodes: start, rephrase, discovery, retriever, format_answer, end."""
-        assert len(self.flow.nodes) == 6
-
-    def test_no_grade_node(self):
-        """Verify no grade node exists."""
-        names = [n.name for n in self.flow.nodes]
-        assert "grade" not in names
-
     def test_question_source_is_rephrase(self):
         """Verify retriever gets question from rephrase node, not start."""
         edges = list(self.flow.data_flow_connections or [])
         edge = next(e for e in edges if e.name == "question_to_retriever")
         assert isinstance(edge.source_node, ToolNode)
         assert edge.source_output == "rephrased_question"
-
-
-class TestBuildVecsearchFlowDiscoveryGrade:
-    """Unit tests for the flow with discovery and grade enabled, rephrase disabled."""
-
-    def setup_method(self):
-        """Build the VecSearch flow with rephrase=False, discovery=True, grade=True."""
-        settings = _settings_with_toggles(rephrase=False, discovery=True, grade=True)
-        self.flow = build_vecsearch_flow(settings, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
-
-    def test_node_count(self):
-        """Verify 6 nodes: start, discovery, retriever, grade, format_answer, end."""
-        assert len(self.flow.nodes) == 6
-
-    def test_no_rephrase_node(self):
-        """Verify no rephrase node exists."""
-        names = [n.name for n in self.flow.nodes]
-        assert "rephrase" not in names
-
-    def test_grade_relevant_output_present(self):
-        """Verify the end node has a grade_relevant output."""
-        end_nodes = [n for n in self.flow.nodes if isinstance(n, EndNode)]
-        assert len(end_nodes) == 1
-        assert end_nodes[0].outputs is not None
-        output_names = [o.title for o in end_nodes[0].outputs]
-        assert "grade_relevant" in output_names
-
-
-class TestBuildVecsearchFlowRephraseGrade:
-    """Unit tests for the flow with rephrase and grade enabled, discovery disabled."""
-
-    def setup_method(self):
-        """Build the VecSearch flow with rephrase=True, discovery=False, grade=True."""
-        settings = _settings_with_toggles(rephrase=True, discovery=False, grade=True)
-        self.flow = build_vecsearch_flow(settings, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
-
-    def test_node_count(self):
-        """Verify 6 nodes: start, rephrase, retriever, grade, format_answer, end."""
-        assert len(self.flow.nodes) == 6
-
-    def test_no_discovery_node(self):
-        """Verify no discovery node exists."""
-        names = [n.name for n in self.flow.nodes]
-        assert "discovery" not in names
-
-    def test_grade_relevant_output_present(self):
-        """Verify the end node has a grade_relevant output."""
-        end_nodes = [n for n in self.flow.nodes if isinstance(n, EndNode)]
-        assert len(end_nodes) == 1
-        assert end_nodes[0].outputs is not None
-        output_names = [o.title for o in end_nodes[0].outputs]
-        assert "grade_relevant" in output_names

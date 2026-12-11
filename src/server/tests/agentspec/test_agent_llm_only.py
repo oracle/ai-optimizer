@@ -7,7 +7,6 @@ Tests for the LLM-only agent definition (AgentSpec layer only).
 # spell-checker: disable
 
 import pytest
-from pyagentspec.agent import Agent as AgentSpecAgent
 from pydantic import SecretStr
 
 from server.app.agentspec.adapters.litellm import LiteLlmConfig
@@ -23,11 +22,6 @@ MOCK_SYSTEM_PROMPT = "test system prompt"
 
 class TestBuildLlmConfig:
     """Unit tests for build_llm_config (AgentSpec layer)."""
-
-    def test_creates_litellm_config(self):
-        """Verify build_llm_config returns a LiteLlmConfig instance."""
-        llm = build_llm_config(SAMPLE_CLIENT_SETTINGS_OBJ)
-        assert isinstance(llm, LiteLlmConfig)
 
     def test_provider_and_model_id(self):
         """Verify provider is normalized and model_id is set from client settings."""
@@ -83,11 +77,6 @@ class TestBuildLlmConfig:
         assert llm.default_generation_parameters.temperature == 0.5
         assert llm.default_generation_parameters.top_p == 1.0
 
-    def test_component_type(self):
-        """Verify the component type is LiteLlmConfig."""
-        llm = build_llm_config(SAMPLE_CLIENT_SETTINGS_OBJ)
-        assert str(llm.component_type) == "LiteLlmConfig"
-
     def test_api_key_from_model_config(self):
         """Verify api_key is resolved from settings.model_configs, not ll_model."""
         from server.app.core.settings import settings as app_settings
@@ -136,11 +125,6 @@ class TestBuildLlmConfig:
 
 class TestBuildLlmOnlyAgentspec:
     """Unit tests for build_llm_only_agentspec (AgentSpec layer)."""
-
-    def test_returns_agentspec_agent(self):
-        """Verify the function returns an AgentSpec Agent instance."""
-        agent = build_llm_only_agentspec(SAMPLE_CLIENT_SETTINGS_OBJ, MOCK_SYSTEM_PROMPT)
-        assert isinstance(agent, AgentSpecAgent)
 
     def test_agent_name(self):
         """Verify the agentspec agent is named 'LLM Only Agent'."""

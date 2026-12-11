@@ -13,6 +13,7 @@ import logging
 import oracledb
 from langchain_oracledb.vectorstores.oraclevs import DistanceStrategy
 
+from server.app.agent_memory.capabilities import require_agent_memory_baseline
 from server.app.embed.schemas import VectorStoreConfig
 from server.app.models.schemas import ModelIdentity
 
@@ -203,6 +204,9 @@ async def init_core_database(
         if core_db_config.pool is None:
             raise CoreSchemaInitializationError("CORE connection did not publish a pool")
         async with core_db_config.pool.acquire() as conn:
+            stage = "Agent Memory capability check"
+            await require_agent_memory_baseline(conn)
+            stage = "schema initialization"
             conn.autocommit = True
             for rename in RENAME_DDL:
                 await execute_sql(conn, rename, ignored_error_codes=_STRICT_DDL_ERROR_CODES)

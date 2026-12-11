@@ -9,6 +9,21 @@ package_update: false
 # fires before the OCI VCN resolver is reliably ready.
 
 write_files:
+%{ if length(memory_oci) > 0 ~}
+  - path: /run/aio-memory-db-setup.sh
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      set -eu
+      export AIO_AUTH_SETUP_PRIV_USERNAME=ADMIN
+      export AIO_AUTH_SETUP_PRIV_PASSWORD=$(printf '%s' '${base64encode(db_password)}' | base64 -d)
+      export AIO_MEMORY_OCI_DB_APP_ID=$(printf '%s' '${base64encode(memory_oci.db_app_id)}' | base64 -d)
+      export AIO_MEMORY_OCI_DB_CLIENT_ID=$(printf '%s' '${base64encode(memory_oci.db_client_id)}' | base64 -d)
+      export AIO_MEMORY_OCI_DB_CLIENT_SECRET=$(printf '%s' '${base64encode(memory_oci.db_client_secret)}' | base64 -d)
+      cd /app
+      runuser -u oracleai -- env AIO_ENV=vm TNS_ADMIN=/app/tns_admin \
+        /app/.venv/bin/python -m server.app.auth.setup --memory-database-only
+%{ endif ~}
   - path: /tmp/db_priv_sql.sh
     permissions: '0755'
     content: |
@@ -98,33 +113,37 @@ write_files:
     permissions: '0755'
     content: |
       #!/bin/bash
+      set -e
 
       if [ ${db_type} == "ADB" ]; then
         export OCI_CLI_AUTH=instance_principal
-        mkdir -p /app/tns_admin
-        # Wait for Database and Download Wallet
-        echo "Downloading ADB Wallet..."
-        max_attempts=40
-        attempt=1
-        while [ $attempt -le $max_attempts ]; do
-          echo "Waiting for Database... ${db_name}"
-          STATE=$(oci db autonomous-database get --autonomous-database-id ${db_ocid} \
-            --query 'data."lifecycle-state"' --raw-output)
-          if [ "$STATE" == "AVAILABLE" ]; then
-            echo "Database Found; Downloading Wallet..."
-            oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid} --password '${db_password}' --file /app/tns_admin/wallet.zip
-            break
+        umask 077
+        wallet_dir=/app/tns_admin
+        mkdir -p "$wallet_dir"
+        wallet_tmp=$(mktemp -d "$wallet_dir/.wallet.XXXXXX")
+        trap 'rm -rf -- "$wallet_tmp"' EXIT
+
+        for attempt in {1..40}; do
+          echo "Downloading ADB Wallet for ${db_name} (attempt $attempt of 40)..."
+          if oci db autonomous-database generate-wallet --autonomous-database-id ${db_ocid} \
+            --password '${db_password}' --file "$wallet_tmp/wallet.zip"; then
+            unzip -o "$wallet_tmp/wallet.zip" -d "$wallet_dir"
+            mv -f "$wallet_tmp/wallet.zip" "$wallet_dir/wallet.zip"
+            exit 0
           fi
+          rm -f "$wallet_tmp/wallet.zip"
           sleep 15
-          ((attempt++))
         done
-        unzip -o /app/tns_admin/wallet.zip -d /app/tns_admin
+        echo "Could not download the ADB wallet for ${db_name}." >&2
+        exit 1
       else
         echo "Database is not ADB... skipping."
       fi
 
 runcmd:
-  - /tmp/install_packages.sh policycoreutils-python-utils python39-oci-cli jdk-26-headless sqlcl
-  - su - oracleai -c '/tmp/db_setup.sh'
-  - su - oracleai -c '/tmp/db_priv_sql.sh'
+  - /tmp/install_packages.sh policycoreutils-python-utils python39-oci-cli jdk-26-headless sqlcl || exit 1
+  - su - oracleai -c '/tmp/db_setup.sh && /tmp/db_priv_sql.sh' || exit 1
+%{ if length(memory_oci) > 0 ~}
+  - /run/aio-memory-db-setup.sh && rm /run/aio-memory-db-setup.sh || exit 1
+%{ endif ~}
   - rm /tmp/db_setup.sh /tmp/db_priv_sql.sh

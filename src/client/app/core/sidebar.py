@@ -4,7 +4,6 @@ Licensed under the Universal Permissive License v1.0 as shown at http://oss.orac
 """
 # spell-checker:ignore isin mult selectbox selectboxes subtools litellm subtool
 
-import contextlib
 import logging
 
 import httpx
@@ -12,7 +11,7 @@ import pandas as pd
 import streamlit as st
 from streamlit import session_state as state
 
-from client.app.core.api import api_get, api_patch, api_post
+from client.app.core.api import api_get, api_post
 from client.app.core.auth import is_admin
 from client.app.core.helpers import (
     enabled_models_lookup,
@@ -52,12 +51,6 @@ def _on_model_change() -> None:
 def _on_chat_history_change() -> None:
     """Callback when the chat history checkbox changes."""
     update_client_settings({"ll_model": {"chat_history": state.runtime_chat_history_enabled}})
-
-
-def _clear_server_history() -> None:
-    """Clear server-side chat history and local chat messages."""
-    with contextlib.suppress(Exception):
-        api_patch("chat/history", extra_headers={"client": state.optimizer_client})
 
 
 def _on_ll_model_param_change(field: str, widget_key: str) -> None:
@@ -467,14 +460,12 @@ def history_sidebar() -> None:
     ll_model = state["settings"]["client_settings"].get("ll_model", {})
 
     st.sidebar.subheader("History and Context", divider="red")
-    checkbox_col, button_col = st.sidebar.columns(2)
-    checkbox_col.checkbox(
+    st.sidebar.checkbox(
         "Enable?",
         value=ll_model.get("chat_history", True),
         key="runtime_chat_history_enabled",
         on_change=_on_chat_history_change,
     )
-    button_col.button("Clear", on_click=_clear_server_history)
 
 
 def lm_sidebar() -> list[str]:

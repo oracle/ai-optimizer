@@ -4,8 +4,8 @@ description: Configure environment variables.
 sidebar_position: 0
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 ## Getting Started
 
@@ -37,7 +37,7 @@ export AIO_DB_DSN=localhost:1521/FREEPDB1
 ```
 
 :::note[Required database connection]
-A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN`) is required before the Server can start. The Server uses this database for application settings, Testbed data, and background job state. The bare-metal client launcher can retain setup-page values in memory for the current process; the all-in-one container stores them in its configured application-data volume.
+A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN`) is required before the Server can start. The Server uses this database for application settings, Testbed data, background job state, saved conversations, and memory. The bare-metal client launcher can retain setup-page values in memory for the current process; the all-in-one container stores them in its configured application-data volume.
 :::
 
 ### Common Starting Configurations
@@ -103,47 +103,47 @@ Values supplied through `AIO_*` variables are reapplied at startup. Interface ch
 
 ### Authentication
 
-AI Optimizer Server uses Oracle database authentication when its OIDC resource-server variables are unset. Setting any Server OIDC variable selects OIDC and requires the complete Server configuration below. OAuth client registrations belong to individual clients.
+AI Optimizer Server uses Oracle AI Database authentication when its OIDC resource-server variables are unset. Setting any Server OIDC variable selects OIDC and requires the following Server configuration. OAuth client registrations belong to individual clients.
 
-| Variable | Description | Default |
-| --- | --- | --- |
-| `AIO_AUTH_SESSION_ABSOLUTE_SECONDS` | Maximum database-account bearer-session lifetime. | `28800` |
-| `AIO_AUTH_SESSION_IDLE_SECONDS` | Maximum session inactivity before rejection. | `1800` |
-| `AIO_AUTH_SESSION_MAX_PER_USER` | Maximum active sessions retained for one user. | `10` |
-| `AIO_AUTH_ACCOUNT_STATUS_CACHE_SECONDS` | Maximum delay for observing an out-of-band database account-state change. | `30` |
-| `AIO_OIDC_ISSUER` | Exact issuer accepted for OIDC access tokens. | _(none)_ |
-| `AIO_OIDC_DISCOVERY_URL` | Optional OpenID Provider configuration endpoint override. Defaults to the issuer plus `/.well-known/openid-configuration`. | Derived from `AIO_OIDC_ISSUER` |
-| `AIO_OIDC_AUDIENCE` | Audience required in access tokens issued for AI Optimizer Server. | _(none)_ |
-| `AIO_OIDC_REQUIRED_SCOPES` | JSON array of scopes required in access tokens. | _(none)_ |
-| `AIO_OIDC_ADMIN_SUBJECT` | Exact OIDC subject mapped to the reserved Admin user. | _(none)_ |
-| `AIO_OIDC_PUBLIC_SERVER_URL` | Public HTTPS URL of the OIDC-protected AI Optimizer resource server. | _(none)_ |
+| Variable                                | Description                                                                                                                | Default                        |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `AIO_AUTH_SESSION_ABSOLUTE_SECONDS`     | Maximum database-account bearer-session lifetime.                                                                          | `28800`                        |
+| `AIO_AUTH_SESSION_IDLE_SECONDS`         | Maximum session inactivity before rejection.                                                                               | `1800`                         |
+| `AIO_AUTH_SESSION_MAX_PER_USER`         | Maximum active sessions retained for one user.                                                                             | `10`                           |
+| `AIO_AUTH_ACCOUNT_STATUS_CACHE_SECONDS` | Maximum delay for observing an out-of-band database account-state change.                                                  | `30`                           |
+| `AIO_OIDC_ISSUER`                       | Exact issuer accepted for OIDC access tokens.                                                                              | _(none)_                       |
+| `AIO_OIDC_DISCOVERY_URL`                | Optional OpenID Provider configuration endpoint override. Defaults to the issuer plus `/.well-known/openid-configuration`. | Derived from `AIO_OIDC_ISSUER` |
+| `AIO_OIDC_AUDIENCE`                     | Audience required in access tokens issued for AI Optimizer Server.                                                         | _(none)_                       |
+| `AIO_OIDC_REQUIRED_SCOPES`              | JSON array of scopes required in access tokens.                                                                            | _(none)_                       |
+| `AIO_OIDC_ADMIN_SUBJECT`                | Exact OIDC subject used to bootstrap the initial administrator.                                                            | _(none)_                       |
+| `AIO_OIDC_PUBLIC_SERVER_URL`            | Public HTTPS URL of the OIDC-protected AI Optimizer resource server.                                                       | _(none)_                       |
 
 ### Client
 
-| Variable                   | Description                                                                                                                                                                                                    | Default     |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `AIO_CLIENT_ADDRESS`       | Client listen address                                                                                                                                                                                          | `localhost` |
-| `AIO_CLIENT_PORT`          | Client listen port                                                                                                                                                                                             | `8501`      |
-| `AIO_OIDC_CLIENT_ID`       | OIDC client identifier used by the optional Streamlit client.                                                                                                                                                  | _(none)_    |
-| `AIO_OIDC_CLIENT_SECRET`   | OIDC client secret used by the optional Streamlit client.                                                                                                                                                      | _(none)_    |
-| `AIO_OIDC_REDIRECT_URI`    | Public Streamlit callback URL ending in `/oauth2callback`.                                                                                                                                                      | _(none)_    |
-| `AIO_CLIENT_COOKIE_SECRET` | Signing key for Streamlit's signed cookies. Multi-replica deployments must provide the same value to every replica.                                                                                             | _(none)_    |
-| `AIO_CLIENT_SSL_CERT_FILE` | Path to the Client TLS certificate in PEM format. When both Client certificate paths are unset, a self-signed localhost certificate is generated.                                                              | _(none)_    |
-| `AIO_CLIENT_SSL_KEY_FILE`  | Path to the Client TLS private key in PEM format. Supply this with `AIO_CLIENT_SSL_CERT_FILE`.                                                                                                                  | _(none)_    |
+| Variable                   | Description                                                                                                                                       | Default     |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `AIO_CLIENT_ADDRESS`       | Client listen address                                                                                                                             | `localhost` |
+| `AIO_CLIENT_PORT`          | Client listen port                                                                                                                                | `8501`      |
+| `AIO_OIDC_CLIENT_ID`       | OIDC client identifier used by the optional Streamlit client.                                                                                     | _(none)_    |
+| `AIO_OIDC_CLIENT_SECRET`   | OIDC client secret used by the optional Streamlit client.                                                                                         | _(none)_    |
+| `AIO_OIDC_REDIRECT_URI`    | Public Streamlit callback URL ending in `/oauth2callback`.                                                                                        | _(none)_    |
+| `AIO_CLIENT_COOKIE_SECRET` | Signing key for Streamlit's signed cookies. Multi-replica deployments must provide the same value to every replica.                               | _(none)_    |
+| `AIO_CLIENT_SSL_CERT_FILE` | Path to the Client TLS certificate in PEM format. When both Client certificate paths are unset, a self-signed localhost certificate is generated. | _(none)_    |
+| `AIO_CLIENT_SSL_KEY_FILE`  | Path to the Client TLS private key in PEM format. Supply this with `AIO_CLIENT_SSL_CERT_FILE`.                                                    | _(none)_    |
 
 ### Server
 
-| Variable                   | Description                                                                                                                                                                            | Default            |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `AIO_SERVER_URL`           | HTTPS URL the client uses to reach the [**AI Optimizer Server**](../server/intro.mdx).                                                                                                  | `https://localhost` |
-| `AIO_SERVER_URL_PREFIX`    | URL path prefix for the [**AI Optimizer Server**](../server/intro.mdx), such as `/optimizer`                                                                                           | _(none)_           |
-| `AIO_SERVER_ADDRESS`       | [**AI Optimizer Server**](../server/intro.mdx) bind address. A standalone instance uses `0.0.0.0`; client autostart uses `127.0.0.1`. Clients should connect through `AIO_SERVER_URL`. | component-specific |
-| `AIO_SERVER_PORT`          | [**AI Optimizer Server**](../server/intro.mdx) listen port                                                                                                                             | `8000`             |
-| `AIO_SERVER_SSL_CERT_FILE` | Path to the Server TLS certificate in PEM format. When both Server certificate paths are unset, a self-signed localhost certificate is generated.                                     | _(none)_           |
-| `AIO_SERVER_SSL_KEY_FILE`  | Path to the TLS private key in PEM format                                                                                                                                              | _(none)_           |
-| `AIO_SERVER_READY_TIMEOUT` | Seconds the client waits for the [**AI Optimizer Server**](../server/intro.mdx) to become ready at startup                                                                             | `180`              |
-| `AIO_MAX_CLIENTS`          | Maximum number of distinct client sessions cached in memory                                                                                                                            | `64`               |
-| `AIO_MCP_CACHE_TTL_SECONDS` | Seconds modern MCP clients may retain cacheable responses in a private cache. Set to `0` for immediate refresh.                                                                        | `5`                |
+| Variable                    | Description                                                                                                                                                                            | Default             |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `AIO_SERVER_URL`            | HTTPS URL the client uses to reach the [**AI Optimizer Server**](../server/intro.mdx).                                                                                                 | `https://localhost` |
+| `AIO_SERVER_URL_PREFIX`     | URL path prefix for the [**AI Optimizer Server**](../server/intro.mdx), such as `/optimizer`                                                                                           | _(none)_            |
+| `AIO_SERVER_ADDRESS`        | [**AI Optimizer Server**](../server/intro.mdx) bind address. A standalone instance uses `0.0.0.0`; client autostart uses `127.0.0.1`. Clients should connect through `AIO_SERVER_URL`. | component-specific  |
+| `AIO_SERVER_PORT`           | [**AI Optimizer Server**](../server/intro.mdx) listen port                                                                                                                             | `8000`              |
+| `AIO_SERVER_SSL_CERT_FILE`  | Path to the Server TLS certificate in PEM format. When both Server certificate paths are unset, a self-signed localhost certificate is generated.                                      | _(none)_            |
+| `AIO_SERVER_SSL_KEY_FILE`   | Path to the TLS private key in PEM format                                                                                                                                              | _(none)_            |
+| `AIO_SERVER_READY_TIMEOUT`  | Seconds the client waits for the [**AI Optimizer Server**](../server/intro.mdx) to become ready at startup                                                                             | `180`               |
+| `AIO_MAX_CLIENTS`           | Maximum number of distinct client sessions cached in memory                                                                                                                            | `64`                |
+| `AIO_MCP_CACHE_TTL_SECONDS` | Seconds modern MCP clients may retain cacheable responses in a private cache. Set to `0` for immediate refresh.                                                                        | `5`                 |
 
 ### Database
 
@@ -157,6 +157,20 @@ These variables configure the required database connection. Username, password, 
 | `AIO_DB_WALLET_PASSWORD` | Wallet password for mTLS connections              | _(none)_ |
 | `AIO_DB_WALLET_LOCATION` | Path to the wallet directory for mTLS connections | _(none)_ |
 | `AIO_DB_POOL_SIZE`       | Maximum database connection pool size             | `5`      |
+
+#### Agent Memory with OCI IAM
+
+These variables are required together only when OCI IAM protects Agent Memory on Autonomous AI Database. They are separate from the Streamlit OIDC client and the privileged database-registration credentials used during setup. See [Access Control](./access-control#agent-memory-with-oci-iam-and-autonomous-ai-database) for the database authorization model and Helm configuration.
+
+| Variable                        | Description                                                                               | Default  |
+| ------------------------------- | ----------------------------------------------------------------------------------------- | -------- |
+| `AIO_MEMORY_OCI_DATABASE_SCOPE` | Database OAuth `connect` scope requested by the Server confidential client.               | _(none)_ |
+| `AIO_MEMORY_OCI_CLIENT_ID`      | Server confidential-client identifier used to obtain database-access tokens.              | _(none)_ |
+| `AIO_MEMORY_OCI_CLIENT_SECRET`  | Server confidential-client secret used to obtain database-access tokens.                  | _(none)_ |
+| `AIO_MEMORY_RUNTIME_USERNAME`   | Dedicated database runtime account with session and end-user security-context privileges. | _(none)_ |
+| `AIO_MEMORY_RUNTIME_PASSWORD`   | Password for the dedicated database runtime account.                                      | _(none)_ |
+
+The privileged setup command additionally consumes `AIO_MEMORY_OCI_DB_APP_ID`, `AIO_MEMORY_OCI_DB_CLIENT_ID`, and `AIO_MEMORY_OCI_DB_CLIENT_SECRET` while establishing database trust. Do not provide those registration credentials to the running Server.
 
 ### OCI CLI
 
@@ -181,14 +195,16 @@ These settings populate the DEFAULT OCI profile. See [OCI Configuration](./oracl
 | `AIO_GENAI_COMPARTMENT_ID` | Compartment OCID for OCI GenAI inference  | _(none)_ |
 | `AIO_GENAI_REGION`         | Region for the OCI GenAI service endpoint | _(none)_ |
 
+The OpenTofu stack sets `AIO_GENAI_COMPARTMENT_ID` to the deployment compartment for VM and OKE deployments.
+
 #### OCI Object Storage Source Lock
 
 Pin the Split & Embed tab's OCI source compartment and, optionally, its bucket for every user of the deployment. The compartment must resolve against the active OCI profile. The bucket applies when it exists in the resolved compartment.
 
-| Variable                               | Description                                                                                                                                            | Default  |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
-| `AIO_OCI_SOURCE_BUCKET_COMPARTMENT_ID` | Compartment OCID pinned as the Split & Embed source compartment. When the OCID resolves, the compartment selector is locked for all users.             | _(none)_ |
-| `AIO_OCI_SOURCE_BUCKET_NAME`           | Bucket pinned within the configured source compartment when the compartment resolves and contains the bucket. | _(none)_ |
+| Variable                               | Description                                                                                                                                | Default  |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
+| `AIO_OCI_SOURCE_BUCKET_COMPARTMENT_ID` | Compartment OCID pinned as the Split & Embed source compartment. When the OCID resolves, the compartment selector is locked for all users. | _(none)_ |
+| `AIO_OCI_SOURCE_BUCKET_NAME`           | Bucket pinned within the configured source compartment when the compartment resolves and contains the bucket.                              | _(none)_ |
 
 ### Models
 
@@ -216,20 +232,20 @@ These settings provide API keys or service URLs and enable matching built-in mod
 | ----------------------- | ---------------------------------------------------------------------- | ------- |
 | `AIO_OTEL_LOGS_ENABLED` | Enables application log export after OTLP tracing has been configured. | `false` |
 
-The **AI Optimizer** honors the standard [OpenTelemetry SDK environment variables](https://opentelemetry.io/docs/languages/sdk-configuration/). The most relevant ones for operators are listed below.
+The **AI Optimizer** honors the standard [OpenTelemetry SDK environment variables](https://opentelemetry.io/docs/languages/sdk-configuration/). The following tables list the variables most relevant to operators.
 
 #### Endpoint and protocol
 
-| Variable                             | Description                                                              | Default                   |
-| ------------------------------------ | ------------------------------------------------------------------------ | ------------------------- |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`        | OTLP receiver URL (all signals)                                          | _(unset = OTLP disabled)_ |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Trace-specific endpoint (overrides the generic one)                      | _(unset)_                 |
-| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`   | Log-specific endpoint (overrides the generic one)                        | _(unset)_                 |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`        | `grpc` or `http/protobuf` (all signals)                                  | `grpc`                    |
-| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | Trace-specific protocol (overrides the generic one)                      | _(unset)_                 |
-| `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`   | Log-specific protocol (overrides the generic one)                        | _(unset)_                 |
-| `OTEL_EXPORTER_OTLP_INSECURE`        | Forces plaintext gRPC transport. An `http://` endpoint selects plaintext automatically. | `false`                   |
-| `OTEL_EXPORTER_OTLP_HEADERS`         | Comma-separated `k=v` headers (for example, vendor authentication)       | _(unset)_                 |
+| Variable                             | Description                                                                             | Default                    |
+| ------------------------------------ | --------------------------------------------------------------------------------------- | -------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`        | OTLP receiver URL (all signals)                                                         | _(unset = no OTLP export)_ |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Trace-specific endpoint (overrides the generic one)                                     | _(unset)_                  |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`   | Log-specific endpoint (overrides the generic one)                                       | _(unset)_                  |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`        | `grpc` or `http/protobuf` (all signals)                                                 | `grpc`                     |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | Trace-specific protocol (overrides the generic one)                                     | _(unset)_                  |
+| `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`   | Log-specific protocol (overrides the generic one)                                       | _(unset)_                  |
+| `OTEL_EXPORTER_OTLP_INSECURE`        | Forces plaintext gRPC transport. An `http://` endpoint selects plaintext automatically. | `false`                    |
+| `OTEL_EXPORTER_OTLP_HEADERS`         | Comma-separated `k=v` headers (for example, vendor authentication)                      | _(unset)_                  |
 
 #### Exporter selection
 
@@ -242,7 +258,7 @@ The **AI Optimizer** honors the standard [OpenTelemetry SDK environment variable
 
 | Variable                   | Description                                                                                                              | Default               |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------- |
-| `OTEL_SERVICE_NAME`        | Service name shown in the backend                                                                                        | `ai-optimizer-server` |
+| `OTEL_SERVICE_NAME`        | Service name shown in the observability system                                                                           | `ai-optimizer-server` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Comma-separated `k=v` attributes attached to every span (for example, `deployment.environment=prd,service.namespace=ai`) | _(unset)_             |
 
 #### Sampling
@@ -258,7 +274,7 @@ The `OTEL_BSP_*` family (`OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`, a
 
 #### OpenInference payload visibility
 
-OpenInference payload fields are hidden by default. Set the relevant `OPENINFERENCE_HIDE_*` variables to `false` only for a backend approved to retain prompts, responses, or retrieved content. See [Full Payload Export](../advanced-guides/observability/intro#full-payload-export) for the supported variables and their effects.
+OpenInference payload fields are hidden by default. Set the relevant `OPENINFERENCE_HIDE_*` variables to `false` only for an observability system approved to retain prompts, responses, or retrieved content. See [Full Payload Export](../advanced-guides/observability/intro#full-payload-export) for the supported variables and their effects.
 
 For more information on observability in the **AI Optimizer**, see the [advanced guide](../advanced-guides/observability/intro).
 

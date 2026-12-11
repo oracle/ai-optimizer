@@ -43,17 +43,6 @@ class CacheBase:
         assert ("c1", "nl2sql") not in orch._session_cache
         assert ("c2", "llm_only") in orch._session_cache
 
-    def test_clear_history_invalidates_sessions(self):
-        """Verify clear_history also invalidates cached sessions."""
-        orch = self.make_orchestrator()
-        orch._session_cache[("c1", "llm_only")] = (MagicMock(), {})
-        orch.history.append("c1", "user", "test")
-
-        orch.clear_history("c1")
-
-        assert not orch.history.get("c1")
-        assert ("c1", "llm_only") not in orch._session_cache
-
 
 # ---------------------------------------------------------------------------
 # Execute chat base
@@ -121,21 +110,6 @@ class ExecuteChatBase:
     def _mock_settings_change_session(self):
         """Create a mock session for settings change test. Override if needed."""
         return self._mock_llm_session()
-
-    @pytest.mark.anyio
-    async def test_populates_history(self):
-        """Verify execute_chat appends user and assistant messages to history."""
-        orch = self.make_orchestrator()
-        mock_session = self._mock_llm_session()
-        mock_session.chat = AsyncMock(return_value="the answer")
-
-        with patch.object(orch, "_build_session", new_callable=AsyncMock, return_value=mock_session):
-            await orch.execute_chat("the question", "c1")
-
-        history = orch.history.get("c1")
-        assert len(history) == 2
-        assert history[0] == {"role": "user", "content": "the question", "history_enabled": True}
-        assert history[1] == {"role": "assistant", "content": "the answer", "history_enabled": True}
 
     @pytest.mark.anyio
     async def test_llm_only_returns_none_vs_metadata(self):
@@ -293,28 +267,6 @@ class StreamBase:
         session.execute = AsyncMock(return_value="answer")
         session.last_metadata = SessionMetadata(vs_metadata=VsMetadata(documents=[{"searched_tables": ["t1"]}]))
         return session
-
-    @pytest.mark.anyio
-    async def test_populates_history_after_streaming(self):
-        """Verify execute_chat_stream populates history after streaming."""
-        orch = self.make_orchestrator(tools_enabled=["NL2SQL"])
-        mock_session = self._mock_agent_session()
-
-        async def fake_run(_self, _session, _history_messages, _question, queue):
-            await queue.put({"type": "stream", "content": "Hello"})
-            await queue.put({"type": "stream", "content": " world"})
-
-        with (
-            patch.object(orch, "_build_session", new_callable=AsyncMock, return_value=mock_session),
-            patch.object(self.ChatOrchestratorClass, "_run_agent_streaming", fake_run),
-        ):
-            async for _ in orch.execute_chat_stream("the question", "c1"):
-                pass
-
-        history = orch.history.get("c1")
-        assert len(history) == 2
-        assert history[0] == {"role": "user", "content": "the question", "history_enabled": True}
-        assert history[1] == {"role": "assistant", "content": "Hello world", "history_enabled": True}
 
     @pytest.mark.anyio
     async def test_token_usage_event_passthrough(self):

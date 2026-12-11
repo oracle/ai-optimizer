@@ -10,10 +10,8 @@ users:
     homedir: /app
 
 package_update: false
-# Packages are installed via /tmp/install_packages.sh in runcmd (with DNS wait
-# and dnf retries). The cloud-config `packages:` module fires before the OCI
-# VCN resolver is reliably ready, causing intermittent metadata-download
-# failures against yum.<region>.oci.oraclecloud.com.
+# Install packages in runcmd so dnf can retry if the OCI resolver is still
+# coming up.
 
 write_files:
   - path: /etc/systemd/system/ai-optimizer.service
@@ -31,6 +29,7 @@ write_files:
       WorkingDirectory=/app/src
       Environment="HOME=/app"
       Environment="AIO_ENV=vm"
+      Environment="WEBSOCKETS_MAX_LINE_LENGTH=16384"
       Environment="TNS_ADMIN=/app/tns_admin"
       Environment="VIRTUAL_ENV=/app/.venv"
       Environment="PATH=/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
@@ -48,23 +47,10 @@ write_files:
     permissions: '0755'
     content: |
       #!/bin/bash
-      # Wait for DNS to be ready, then dnf install with retries.
-      # Works around an OCI cloud-init race where the VCN resolver isn't
-      # serving queries by the time dnf hits the regional yum mirror.
       set -u
-      PKGS="$@"
-      RESOLVE_HOST="yum.oracle.com"
-      REGION=$(curl -fsS -m 5 -H "Authorization: Bearer Oracle" \
-        http://169.254.169.254/opc/v2/instance/region 2>/dev/null || true)
-      if [ -n "$REGION" ]; then
-        RESOLVE_HOST="yum.$REGION.oci.oraclecloud.com"
-      fi
-      for i in $(seq 1 60); do
-        getent hosts "$RESOLVE_HOST" >/dev/null 2>&1 && break
-        sleep 2
-      done
+      echo "Installing packages: $*"
       for attempt in 1 2 3 4 5; do
-        dnf install -y $PKGS && exit 0
+        dnf install -y "$@" && exit 0
         echo "dnf install attempt $attempt failed; cleaning and retrying"
         dnf clean all || true
         sleep 10
@@ -126,7 +112,7 @@ write_files:
       fi
 
       # Wait for python modules to finish
-      wait $INSTALL_PID
+      wait "$INSTALL_PID" || exit 1
 
       # Create .env.vm for pydantic settings
       cat > /app/src/.env.vm << 'ENVEOF'
@@ -145,7 +131,15 @@ write_files:
       AIO_OIDC_ADMIN_SUBJECT=${oidc_admin_subject}
       AIO_OIDC_PUBLIC_SERVER_URL=${oidc_public_server_url}
       %{~ endif }
+      %{~ if length(memory_oci) > 0 }
+      AIO_MEMORY_OCI_DATABASE_SCOPE=${jsonencode(memory_oci.scope)}
+      AIO_MEMORY_OCI_CLIENT_ID=${jsonencode(memory_oci.client_id)}
+      AIO_MEMORY_OCI_CLIENT_SECRET=${jsonencode(memory_oci.client_secret)}
+      AIO_MEMORY_RUNTIME_USERNAME=${jsonencode(memory_oci.runtime_user)}
+      AIO_MEMORY_RUNTIME_PASSWORD=${jsonencode(memory_oci.runtime_password)}
+      %{~ endif }
       AIO_OCI_CLI_AUTH=instance_principal
+      AIO_GENAI_COMPARTMENT_ID=${compartment_id}
       AIO_CLIENT_ADDRESS=0.0.0.0
       AIO_CLIENT_COOKIE_SECRET=${client_cookie_secret}
       AIO_SERVER_ADDRESS=0.0.0.0
@@ -165,12 +159,4 @@ write_files:
 runcmd:
   - /tmp/install_packages.sh policycoreutils-python-utils python3-pip jdk-26-headless sqlcl zstd mesa-libGL
   - /tmp/root_setup.sh
-  - su - oracleai -c '/tmp/app_setup.sh'
-  - su - oracleai -c 'cd /app && AIO_ENV=vm /app/.venv/bin/python -m server.app.auth.setup'
-  - semanage fcontext -a -t bin_t "/app(/.*)?"
-  - restorecon -RF /app
-  - systemctl daemon-reexec
-  - systemctl daemon-reload
-  - systemctl enable ai-optimizer.service
-  - systemctl start ai-optimizer.service
-  - rm /tmp/app_setup.sh /tmp/root_setup.sh
+  - su - oracleai -c '/tmp/app_setup.sh' || exit 1

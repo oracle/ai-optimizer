@@ -60,7 +60,7 @@ The archive includes the project-local OCI provider packages under `terraform.d/
 
 - OpenTofu/Terraform 1.5+
 - OCI account with permission to create the selected infrastructure
-- Permission to read users and manage applications and grants in the deploying OCI user's identity domain
+- Permission to read users and manage applications, groups, and grants in the deploying OCI user's identity domain
 - OCI CLI configured (optional, for easier setup)
 
 ### 2. Configure Variables
@@ -159,7 +159,9 @@ To use this infrastructure in another project:
    tofu apply
    ```
 
-With the default `oci_oidc` selection, the apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user is granted the application and becomes AI Optimizer Admin.
+With the default `oci_oidc` selection, the apply enables public access to the selected identity domain's signing certificate and registers an access-controlled OAuth application. The applying user becomes AI Optimizer Admin and is the initial member of the stack's `AIO_<label>_Users` group. The group has access to the application. Manage additional members in OCI IAM.
+
+With a new Autonomous Database, the stack provisions the database OAuth resource, Server confidential client, and runtime account for Agent Memory. On first use, the Server provisions a passwordless Oracle end user for the signed-in OCI IAM user. Oracle applies the store's own-row policy to that database identity. The database owns these end users and data grants and removes them when the stack destroys the database.
 
 ## Testing
 

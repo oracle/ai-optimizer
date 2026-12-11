@@ -6,6 +6,7 @@ Unit tests for server.app.main (lifespan and _apply_configured_overlay).
 """
 # spell-checker: disable
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -237,6 +238,7 @@ class TestLifespan:
             patch(f"{MODULE}.apply_env_overrides"),
             patch(f"{MODULE}.load_factory_prompts"),
             patch(f"{MODULE}.persist_settings", new_callable=AsyncMock, side_effect=error),
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock),
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock) as mock_close_sqlcl,
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock) as mock_close_pool,
         ):
@@ -287,6 +289,8 @@ class TestLifespan:
             patch(f"{MODULE}.register_mcp_tools"),
             patch(f"{MODULE}.register_sqlcl_proxy", new_callable=AsyncMock, return_value=None),
             patch(f"{MODULE}.check_model_reachability", new_callable=AsyncMock),
+            patch(f"{MODULE}.initialize_agent_memory", new_callable=AsyncMock),
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock),
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock),
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock),
         ):
@@ -304,9 +308,13 @@ class TestLifespan:
             f"CONFIGURED persist must run after load_oci_profiles; got {call_order}"
         )
 
-    async def test_cleanup_on_exit(self):
+    async def test_cleanup_on_exit(self, monkeypatch):
         """Exiting lifespan should call close_sqlcl_proxy and close_pool."""
+        from server.app import main as main_module
+
         mock_transport = MagicMock()
+        mock_warm_sqlcl = AsyncMock()
+        monkeypatch.setattr(main_module, "warm_sqlcl_connections", mock_warm_sqlcl)
         saved_db_configs = list(settings.database_configs)
         with (
             patch(f"{MODULE}.require_core_database_config", return_value=MagicMock()),
@@ -324,14 +332,68 @@ class TestLifespan:
             patch(f"{MODULE}.register_mcp_tools"),
             patch(f"{MODULE}.register_sqlcl_proxy", new_callable=AsyncMock, return_value=mock_transport),
             patch(f"{MODULE}.check_model_reachability", new_callable=AsyncMock),
+            patch(f"{MODULE}.initialize_agent_memory", new_callable=AsyncMock) as mock_init_memory,
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock) as mock_close_memory,
             patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock) as mock_close_sqlcl,
             patch(f"{MODULE}.close_pool", new_callable=AsyncMock) as mock_close_pool,
         ):
             from server.app.main import lifespan
 
             async with lifespan(MagicMock()):
-                pass
+                await asyncio.sleep(0)
 
+            mock_init_memory.assert_awaited_once()
+            mock_warm_sqlcl.assert_awaited_once_with()
+            mock_close_memory.assert_awaited_once_with()
             mock_close_sqlcl.assert_awaited_once_with()
             # close_pool called once per database config
             assert mock_close_pool.await_count == len(saved_db_configs)
+
+    async def test_sqlcl_and_agent_memory_initialize_concurrently(self, monkeypatch):
+        """Independent runtime initialization overlaps without serving early."""
+        from server.app import main as main_module
+
+        monkeypatch.setattr(main_module, "warm_sqlcl_connections", AsyncMock())
+        sqlcl_started = asyncio.Event()
+        memory_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _initialize_sqlcl(*, prepare_connections):
+            assert prepare_connections is False
+            sqlcl_started.set()
+            await memory_started.wait()
+            await release.wait()
+            return MagicMock()
+
+        async def _initialize_memory(*_args):
+            memory_started.set()
+            await sqlcl_started.wait()
+            release.set()
+
+        with (
+            patch(f"{MODULE}.require_core_database_config", return_value=MagicMock()),
+            patch(f"{MODULE}.init_core_database", new_callable=AsyncMock),
+            patch(f"{MODULE}.load_default_models", new_callable=AsyncMock),
+            patch(f"{MODULE}.apply_env_overrides"),
+            patch(f"{MODULE}.load_factory_prompts"),
+            patch(f"{MODULE}.persist_settings", new_callable=AsyncMock),
+            patch(f"{MODULE}._apply_configured_overlay", new_callable=AsyncMock),
+            patch(f"{MODULE}.load_client_settings", new_callable=AsyncMock, return_value=None),
+            patch(f"{MODULE}.persist_client_settings", new_callable=AsyncMock),
+            patch(f"{MODULE}.load_oci_profiles", new_callable=AsyncMock),
+            patch(f"{MODULE}.load_ollama_models", new_callable=AsyncMock),
+            patch(f"{MODULE}.register_mcp_prompts"),
+            patch(f"{MODULE}.register_mcp_tools"),
+            patch(f"{MODULE}.register_sqlcl_proxy", side_effect=_initialize_sqlcl),
+            patch(f"{MODULE}.check_model_reachability", new_callable=AsyncMock),
+            patch(f"{MODULE}.initialize_agent_memory", side_effect=_initialize_memory),
+            patch(f"{MODULE}.close_agent_memory", new_callable=AsyncMock),
+            patch(f"{MODULE}.close_sqlcl_proxy", new_callable=AsyncMock),
+            patch(f"{MODULE}.close_pool", new_callable=AsyncMock),
+        ):
+            from server.app.main import lifespan
+
+            async with lifespan(MagicMock()):
+                assert sqlcl_started.is_set()
+                assert memory_started.is_set()
+                assert settings.nl2sql_available is True

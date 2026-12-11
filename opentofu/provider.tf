@@ -10,7 +10,7 @@ terraform {
     }
     oci-patched = {
       source  = "local.project/ai-optimizer/oci"
-      version = "= 9.15.0-patched.1"
+      version = "= 9-patched.1"
     }
     tls = {
       source  = "hashicorp/tls"

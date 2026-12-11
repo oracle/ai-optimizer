@@ -31,7 +31,14 @@ from pydantic import ValidationError
 from server.app.api.v1.endpoints._helpers import _safe_filename_or_400
 from server.app.api.v1.endpoints.chat import get_orchestrator
 from server.app.api.v1.schemas.chat import MessageResponse
-from server.app.api.v1.schemas.testbed import Evaluation, EvaluationReport, QASetData, QASets, RejectedFile
+from server.app.api.v1.schemas.testbed import (
+    Evaluation,
+    EvaluationReport,
+    GeneratedQASetData,
+    QASetData,
+    QASets,
+    RejectedFile,
+)
 from server.app.auth.dependencies import WorkspaceKey
 from server.app.core.error_detail import response_error_detail
 from server.app.core.file_utils import get_temp_directory
@@ -192,7 +199,7 @@ async def upload_testset(
         return await get_testset_qa(conn, db_id)
 
 
-@auth.post("/testset_generate", response_model=QASetData)
+@auth.post("/testset_generate", response_model=GeneratedQASetData)
 async def generate_testset_endpoint(
     files: Annotated[list[UploadFile], File()],
     name: Annotated[TestsetName, Form()],
@@ -244,7 +251,13 @@ async def generate_testset_endpoint(
         db_id = await _store_generated_testset(full_testsets, name, pool)
         async with pool.acquire() as conn:
             qa_result = await get_testset_qa(conn, db_id)
-        return QASetData(qa_data=qa_result["qa_data"], rejected_files=rejected)
+        generated_questions = len(qa_result["qa_data"])
+        return GeneratedQASetData(
+            qa_data=qa_result["qa_data"],
+            rejected_files=rejected,
+            requested_questions=questions,
+            generated_questions=generated_questions,
+        )
 
     except ValueError as ex:
         raise HTTPException(

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4, uuid5
 import oracledb
 from pydantic import SecretStr
 
-from server.app.auth.models import AuthAuthority, AuthSession, AuthUser
+from server.app.auth.models import AuthAuthority, AuthRole, AuthSession, AuthUser
 from server.app.core.settings import Settings, settings
 from server.app.database.config import require_core_pool
 from server.app.database.sql import execute_sql
@@ -87,6 +87,14 @@ async def _reset_authentication_realm(
     """Replace identity-owned state while preserving the installation."""
     if existing[1:4] != expected[1:4]:
         raise ValueError("Authentication authority does not match the configured deployment")
+    memory_rows = await execute_sql(
+        conn,
+        "SELECT 1 FROM aio_memory_active_threads "
+        "UNION ALL SELECT 1 FROM aio_memory_pending_turns FETCH FIRST 1 ROW ONLY",
+        max_rows=1,
+    )
+    if memory_rows:
+        raise ValueError("Authentication realm reset requires all user Agent Memory data to be deleted first")
     for table in ("aio_auth_sessions", "aio_auth_audit", "aio_users", "aio_settings", "aio_embed_jobs"):
         await execute_sql(conn, f"LOCK TABLE {table} IN EXCLUSIVE MODE")
     await execute_sql(conn, "DELETE FROM aio_auth_sessions")
@@ -260,17 +268,83 @@ async def get_user_by_id(user_id: UUID) -> AuthUser | None:
     return _auth_user_from_row(rows[0]) if rows else None
 
 
-async def list_database_users() -> list[AuthUser]:
+async def list_authentication_users(auth_source: str) -> list[AuthUser]:
     pool = require_core_pool()
     async with pool.acquire() as conn:
         rows = await execute_sql(
             conn,
             "SELECT user_id, username, auth_source, database_username, issuer, subject, "
             "display_name, email, role, status, created, updated, last_login "
-            "FROM aio_users WHERE auth_source = 'DATABASE_END_USER' ORDER BY username",
+            "FROM aio_users WHERE auth_source = :auth_source ORDER BY username",
+            {"auth_source": auth_source.upper()},
             max_rows=10_000,
         )
     return [_auth_user_from_row(row) for row in rows or []]
+
+
+async def set_oidc_user_role(actor_user_id: UUID, user_id: UUID, role: AuthRole) -> AuthUser:
+    """Set an existing OIDC user's role while preserving an active Admin."""
+    if role not in {"admin", "member"}:
+        raise ValueError("Authentication role is invalid")
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        previous_autocommit = conn.autocommit
+        conn.autocommit = False
+        try:
+            await _assert_runtime_authority(conn, settings, lock=True)
+            rows = await execute_sql(
+                conn,
+                "SELECT auth_source, role, status FROM aio_users WHERE user_id = :user_id FOR UPDATE",
+                {"user_id": user_id.bytes},
+                max_rows=1,
+            )
+            if not rows or rows[0][0] != "OIDC":
+                raise LookupError("OIDC user was not found")
+            _, current_role, user_status = rows[0]
+            requested_role = role.upper()
+            if user_status != "ACTIVE":
+                raise ValueError("Only active OIDC users can be assigned a role")
+            if current_role == requested_role:
+                await conn.commit()
+            else:
+                if current_role == "ADMIN" and requested_role == "MEMBER":
+                    admin_rows = await execute_sql(
+                        conn,
+                        "SELECT COUNT(*) FROM aio_users WHERE auth_source = 'OIDC' "
+                        "AND role = 'ADMIN' AND status = 'ACTIVE'",
+                        max_rows=1,
+                    )
+                    if not admin_rows or int(admin_rows[0][0]) <= 1:
+                        raise ValueError("The last active Admin cannot be revoked")
+                await execute_sql(
+                    conn,
+                    "UPDATE aio_users SET role = :role, updated = SYSTIMESTAMP WHERE user_id = :user_id",
+                    {"role": requested_role, "user_id": user_id.bytes},
+                )
+                await execute_sql(
+                    conn,
+                    "INSERT INTO aio_auth_audit "
+                    "(event_id, event_type, user_id, actor_user_id, old_identity, new_identity) "
+                    "VALUES (:event_id, :event_type, :user_id, :actor_user_id, :old_identity, :new_identity)",
+                    {
+                        "event_id": uuid4().bytes,
+                        "event_type": "ADMIN_GRANTED" if requested_role == "ADMIN" else "ADMIN_REVOKED",
+                        "user_id": user_id.bytes,
+                        "actor_user_id": actor_user_id.bytes,
+                        "old_identity": current_role,
+                        "new_identity": requested_role,
+                    },
+                )
+                await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            conn.autocommit = previous_autocommit
+    user = await get_user_by_id(user_id)
+    if user is None:
+        raise RuntimeError("Updated OIDC user is unavailable")
+    return user
 
 
 async def create_database_member(
@@ -430,38 +504,54 @@ async def revoke_user_sessions(user_id: UUID) -> None:
 
 
 async def recover_oidc_admin_subject(oidc_subject: str) -> None:
-    """Replace the reserved OIDC Admin subject and revoke its sessions."""
+    """Restore OIDC Admin access to a replacement subject."""
     if not oidc_subject:
         raise ValueError("Replacement OIDC Admin subject is required")
     pool = require_core_pool()
     async with pool.acquire() as conn:
         rows = await execute_sql(
             conn,
-            "SELECT auth_mode, oidc_admin_subject FROM aio_auth_authority WHERE authority_id = 1",
+            "SELECT auth_mode, oidc_admin_subject, oidc_issuer "
+            "FROM aio_auth_authority WHERE authority_id = 1 FOR UPDATE",
             max_rows=1,
         )
         if not rows:
             raise ValueError("Authentication authority was not found")
-        auth_mode, old_subject = rows[0]
+        auth_mode, old_subject, issuer = rows[0]
         if auth_mode != "OIDC":
             raise ValueError("OIDC Admin recovery requires OIDC mode")
+        target_rows = await execute_sql(
+            conn,
+            "SELECT user_id FROM aio_users WHERE issuer = :issuer AND subject = :subject",
+            {"issuer": issuer, "subject": oidc_subject},
+            max_rows=1,
+        )
+        recovered_user_id = UUID(bytes=bytes(target_rows[0][0])) if target_rows else ADMIN_USER_ID
         await execute_sql(
             conn,
             "UPDATE aio_auth_authority SET oidc_admin_subject = :replacement, "
             "last_validated = SYSTIMESTAMP WHERE authority_id = 1",
             {"replacement": oidc_subject},
         )
-        await execute_sql(
-            conn,
-            "UPDATE aio_users SET subject = :replacement, updated = SYSTIMESTAMP "
-            "WHERE user_id = :user_id AND role = 'ADMIN'",
-            {"replacement": oidc_subject, "user_id": ADMIN_USER_ID.bytes},
-        )
+        if target_rows:
+            await execute_sql(
+                conn,
+                "UPDATE aio_users SET role = 'ADMIN', status = 'ACTIVE', updated = SYSTIMESTAMP "
+                "WHERE user_id = :user_id",
+                {"user_id": recovered_user_id.bytes},
+            )
+        else:
+            await execute_sql(
+                conn,
+                "UPDATE aio_users SET subject = :replacement, role = 'ADMIN', status = 'ACTIVE', "
+                "updated = SYSTIMESTAMP WHERE user_id = :user_id",
+                {"replacement": oidc_subject, "user_id": recovered_user_id.bytes},
+            )
         await execute_sql(
             conn,
             "UPDATE aio_auth_sessions SET revoked = COALESCE(revoked, SYSTIMESTAMP) "
             "WHERE user_id = :user_id AND revoked IS NULL",
-            {"user_id": ADMIN_USER_ID.bytes},
+            {"user_id": recovered_user_id.bytes},
         )
         await execute_sql(
             conn,
@@ -469,7 +559,7 @@ async def recover_oidc_admin_subject(oidc_subject: str) -> None:
             "VALUES (:event_id, 'ADMIN_RECOVERY', :user_id, :old_identity, :new_identity)",
             {
                 "event_id": uuid4().bytes,
-                "user_id": ADMIN_USER_ID.bytes,
+                "user_id": recovered_user_id.bytes,
                 "old_identity": old_subject,
                 "new_identity": oidc_subject,
             },
@@ -575,7 +665,7 @@ async def bind_authority(app_settings: Settings = settings) -> AuthAuthority:
 
 
 async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
-    """Verify immutable authority, Admin identity, and session hygiene."""
+    """Verify immutable authority, active administration, and session hygiene."""
     identity = await authority_identity()
     expected = _configured_authority(app_settings, identity)
     pool = require_core_pool()
@@ -592,16 +682,25 @@ async def verify_authority(app_settings: Settings = settings) -> AuthAuthority:
         if len(rows) != 1 or tuple(rows[0][:6]) != expected:
             raise AuthAuthorityNotInitialized("Authentication authority does not match the configured deployment")
         authority_row = rows[0]
-        admin_rows = await execute_sql(
-            conn,
-            "SELECT database_username, auth_source, issuer, subject FROM aio_users "
-            "WHERE user_id = :user_id AND role = 'ADMIN' AND status = 'ACTIVE'",
-            {"user_id": ADMIN_USER_ID.bytes},
-            max_rows=1,
-        )
-        expected_admin = _configured_admin(app_settings)
-        if not admin_rows or tuple(admin_rows[0]) != expected_admin:
-            raise AuthAuthorityNotInitialized("Reserved Admin identity does not match authentication authority")
+        if app_settings.auth_mode == "oidc":
+            admin_rows = await execute_sql(
+                conn,
+                "SELECT COUNT(*) FROM aio_users WHERE auth_source = 'OIDC' AND role = 'ADMIN' AND status = 'ACTIVE'",
+                max_rows=1,
+            )
+            if not admin_rows or int(admin_rows[0][0]) < 1:
+                raise AuthAuthorityNotInitialized("Authentication authority has no active Admin")
+        else:
+            admin_rows = await execute_sql(
+                conn,
+                "SELECT database_username, auth_source, issuer, subject FROM aio_users "
+                "WHERE user_id = :user_id AND role = 'ADMIN' AND status = 'ACTIVE'",
+                {"user_id": ADMIN_USER_ID.bytes},
+                max_rows=1,
+            )
+            expected_admin = _configured_admin(app_settings)
+            if not admin_rows or tuple(admin_rows[0]) != expected_admin:
+                raise AuthAuthorityNotInitialized("Reserved Admin identity does not match authentication authority")
         await execute_sql(
             conn,
             "UPDATE aio_auth_authority SET last_validated = SYSTIMESTAMP WHERE authority_id = 1",
