@@ -366,7 +366,6 @@ async def test_bounded_context_uses_exact_user_and_agent_scope():
         "How should I answer?",
         user_id=str(context.principal.user_id),
         agent_id=AGENT_ID,
-        thread_id=None,
         exact_user_match=True,
         exact_agent_match=True,
         exact_thread_match=False,

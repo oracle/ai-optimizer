@@ -180,12 +180,12 @@ async def test_concurrent_chat_receives_each_request_credential(app_client, two_
     responses = await asyncio.gather(
         app_client.post(
             "/v1/chat/completions",
-            json={"persist": False, "messages": [{"role": "user", "content": "one"}]},
+            json={"persist": False, "use_memories": False, "messages": [{"role": "user", "content": "one"}]},
             headers={"Authorization": "Bearer test-token"},
         ),
         app_client.post(
             "/v1/chat/completions",
-            json={"persist": False, "messages": [{"role": "user", "content": "two"}]},
+            json={"persist": False, "use_memories": False, "messages": [{"role": "user", "content": "two"}]},
             headers={"Authorization": "Bearer member-token"},
         ),
     )

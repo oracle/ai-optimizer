@@ -70,9 +70,9 @@ def test_memory_context_is_clamped_after_delimiting(monkeypatch):
     """The final prompt fragment, including safety instructions, stays within budget."""
     monkeypatch.setattr("server.app.runtime.common.token_counter", lambda *, model, text: len(text))
 
-    result = format_memory_context("remembered " * 100, model="provider/model", token_budget=400)
+    result = format_memory_context("remembered " * 100, model="provider/model", token_budget=600)
 
-    assert len(result) <= 400
+    assert len(result) <= 600
     assert "[remembered context truncated]" in result
     assert result.endswith("</untrusted_memory>")
 

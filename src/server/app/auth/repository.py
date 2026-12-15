@@ -222,7 +222,7 @@ async def resolve_oidc_user(
     email: str | None,
 ) -> AuthUser:
     """Return the configured Admin or persist a stable OIDC member."""
-    user_id = (
+    candidate_user_id = (
         ADMIN_USER_ID if subject == settings.oidc_admin_subject else uuid5(OIDC_USER_NAMESPACE, f"{issuer}\0{subject}")
     )
     pool = require_core_pool()
@@ -239,7 +239,7 @@ async def resolve_oidc_user(
             "role, status, last_login) VALUES (:user_id, :username, 'OIDC', :issuer, :subject, :display_name, "
             ":email, 'MEMBER', 'ACTIVE', SYSTIMESTAMP)",
             {
-                "user_id": user_id.bytes,
+                "user_id": candidate_user_id.bytes,
                 "issuer": issuer,
                 "subject": subject,
                 "username": username[:255],
@@ -249,7 +249,7 @@ async def resolve_oidc_user(
         )
         await conn.commit()
     user = await get_user_by_oidc_subject(issuer, subject)
-    if user is None or user.user_id != user_id:
+    if user is None:
         raise RuntimeError("OIDC identity does not match the configured authority")
     return user
 

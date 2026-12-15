@@ -51,7 +51,7 @@ jobs:
 
       # Terraform validation steps
       - name: Install Cache Dependencies
-        run: apk add --no-cache tar zstd
+        run: apk add --no-cache bash curl openssl tar zstd
 
       - name: Cache Terraform Providers
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -75,6 +75,13 @@ jobs:
       - name: Check Terraform Formatting
         working-directory: ./opentofu
         run: tofu fmt -recursive -check
+
+      - uses: ./.github/actions/setup-helm
+
+      - name: Build Helm Dependencies
+        run: |
+          helm repo add --force-update signoz https://charts.signoz.io
+          helm dependency build helm/
 
       # Schema validation
       - name: Install Python and Dependencies

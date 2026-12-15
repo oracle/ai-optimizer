@@ -374,7 +374,20 @@ class AgentMemoryLifecycle:
             except Exception:
                 self._protected_embedders.pop(store.memory_store_id, None)
                 if client is not None:
-                    await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+                    try:
+                        await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "Agent Memory store rollback could not close its client; category=%s",
+                            type(exc).__name__,
+                        )
+                try:
+                    await asyncio.to_thread(_drop_memory_store, self._memory_pool, store.memory_store_id)
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Agent Memory store rollback could not drop the managed schema; category=%s",
+                        type(exc).__name__,
+                    )
                 raise
             state = MemoryStoreRuntimeState(persisted, True)
             if client is not None:

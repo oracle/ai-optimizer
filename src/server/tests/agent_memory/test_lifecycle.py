@@ -225,6 +225,32 @@ async def test_create_store_persists_only_after_managed_schema_initialization():
 
 
 @pytest.mark.unit
+async def test_create_store_drops_managed_schema_when_metadata_registration_fails():
+    conn = MagicMock()
+    memory_pool = MagicMock()
+    lifecycle = AgentMemoryLifecycle(_make_async_pool(conn), memory_pool)
+    lifecycle._accepting = True
+    store = MemoryStoreConfig(alias="Conflicting experiment")
+    client = MagicMock()
+    client.close_async = AsyncMock()
+    lifecycle._prepare_store = AsyncMock(return_value=client)
+
+    with (
+        patch(
+            "server.app.agent_memory.lifecycle.register_memory_store",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("metadata unavailable"),
+        ),
+        patch("server.app.agent_memory.lifecycle._drop_memory_store") as drop,
+        pytest.raises(RuntimeError, match="metadata unavailable"),
+    ):
+        await lifecycle.create_store(store, [], [])
+
+    client.close_async.assert_awaited_once_with(timeout=30.0)
+    drop.assert_called_once_with(memory_pool, store.memory_store_id)
+
+
+@pytest.mark.unit
 async def test_unavailable_vector_store_can_open_for_deletion_without_its_model_configuration():
     lifecycle = AgentMemoryLifecycle(MagicMock(), MagicMock())
     lifecycle._accepting = True

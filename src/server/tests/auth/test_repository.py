@@ -227,6 +227,38 @@ async def test_oidc_resolution_locks_and_checks_runtime_authority(monkeypatch):
     assert "MERGE INTO aio_users" in execute.await_args_list[1].args[1]
 
 
+async def test_oidc_resolution_accepts_recovered_admin_existing_identity(monkeypatch):
+    app_settings = _settings(
+        oidc_issuer="https://identity.example.test",
+        oidc_admin_subject="recovered-admin",
+    )
+    recovered_user_id = UUID("5b714e2f-69ea-46b0-834c-dff4d8c3e708")
+    recovered_user = SimpleNamespace(user_id=recovered_user_id, role="admin")
+    conn = SimpleNamespace(commit=AsyncMock())
+    execute = AsyncMock(
+        side_effect=[
+            [("OIDC", repository.SCHEMA_VERSION, app_settings.oidc_issuer, app_settings.oidc_admin_subject)],
+            None,
+        ]
+    )
+    monkeypatch.setattr(repository, "settings", app_settings)
+    monkeypatch.setattr(repository, "require_core_pool", lambda: _pool_for(conn))
+    monkeypatch.setattr(repository, "execute_sql", execute)
+    monkeypatch.setattr(repository, "get_user_by_oidc_subject", AsyncMock(return_value=recovered_user))
+    assert app_settings.oidc_issuer is not None
+    assert app_settings.oidc_admin_subject is not None
+
+    resolved = await repository.resolve_oidc_user(
+        issuer=app_settings.oidc_issuer,
+        subject=app_settings.oidc_admin_subject,
+        username="recovered-admin",
+        display_name=None,
+        email=None,
+    )
+
+    assert resolved is recovered_user
+
+
 async def test_oidc_resolution_rejects_stale_replica(monkeypatch):
     app_settings = _settings(
         oidc_issuer="https://identity.example.test",
