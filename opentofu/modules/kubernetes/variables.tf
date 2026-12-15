@@ -211,6 +211,12 @@ variable "oidc_client_secret" {
   sensitive = true
 }
 
+variable "memory_oci" {
+  type      = map(string)
+  sensitive = true
+  default   = {}
+}
+
 variable "oidc_redirect_uri" {
   type = string
 }

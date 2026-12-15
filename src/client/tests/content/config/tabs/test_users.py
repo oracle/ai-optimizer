@@ -55,6 +55,19 @@ def test_reset_password_uses_member_endpoint(mock_st):
     )
 
 
+def test_set_role_uses_oidc_role_endpoint(mock_st):
+    with patch(f"{MODULE}.st", mock_st), patch(f"{MODULE}.api_put") as put:
+        from client.app.content.config.tabs.users import _set_role
+
+        assert _set_role("member-id", "admin")
+
+    put.assert_called_once_with(
+        "users/member-id/role",
+        json={"role": "admin"},
+        toast="Administrator access granted.",
+    )
+
+
 def test_unavailable_member_administration_is_explained(mock_st):
     error = make_http_error(404, "Local user management is unavailable")
     with patch(f"{MODULE}.st", mock_st), patch(f"{MODULE}.api_get", side_effect=error):

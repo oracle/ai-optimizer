@@ -4,8 +4,8 @@ description: Run the Racing Championship demonstration.
 sidebar_position: 10
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 Before starting the demo, confirm that all [setup](./setup) steps have been completed:
 
@@ -59,7 +59,7 @@ The model's trained knowledge does not include this championship. The **AI Optim
 The model answers from that retrieved context rather than guessing from its trained knowledge. The following steps show how the answer changes as structured data, documents, and then both sources become available.
 
 :::tip[Please Remember Me!]
-After introducing your driver, leave **History and Context** enabled so later questions can resolve "I," "my," and "me." Before switching to another driver, select **Clear** to start a new conversation.
+After introducing your driver, leave **Include Previous Turns** enabled under **Context Window** so later questions can resolve "I," "my," and "me." Before switching to another driver, select **New** to start a new conversation.
 :::
 
 ### Step 2: Add NL2SQL
@@ -68,7 +68,7 @@ After introducing your driver, leave **History and Context** enabled so later qu
 **Vector Search:** Off; **NL2SQL:** On
 :::
 
-Ask again with **History and Context** on:
+Ask again with **Include Previous Turns** enabled:
 ```text
 What team am I on?
 ```

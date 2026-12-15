@@ -60,6 +60,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "ai-optimizer.client.cookieSecretName" . }}
                   key: {{ include "ai-optimizer.client.cookieSecretKey" . }}
+            - name: WEBSOCKETS_MAX_LINE_LENGTH
+              value: "16384"
             {{- if eq (include "ai-optimizer.authentication.isOidc" . | trim) "true" }}
             - name: AIO_OIDC_ISSUER
               value: {{ .Values.global.authentication.oidc.issuer | quote }}

@@ -48,6 +48,8 @@ def _make_state(extra=None):
                 "vector_search_discovery": "",
                 "vector_search_rephrase": "",
                 "vector_search_grade": "",
+                "context_window_history": "Previous turns help",
+                "memories": "Memories help",
             },
             "tool_box": {},
         }
@@ -118,33 +120,6 @@ class TestOnChatHistoryChange:
 
             _on_chat_history_change()
         mock_update.assert_called_once_with({"ll_model": {"chat_history": False}})
-
-
-class TestClearServerHistory:
-    """Tests for _clear_server_history."""
-
-    def test_calls_api_patch(self):
-        """Verify API patch is called to clear server history."""
-        state = _make_state()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.api_patch") as mock_patch,
-        ):
-            from client.app.core.sidebar import _clear_server_history
-
-            _clear_server_history()
-        mock_patch.assert_called_once()
-
-    def test_swallows_exception(self):
-        """Verify API exceptions are swallowed without propagating."""
-        state = _make_state()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.api_patch", side_effect=Exception("fail")),
-        ):
-            from client.app.core.sidebar import _clear_server_history
-
-            _clear_server_history()  # Should not raise
 
 
 class TestOnLlModelParamChange:
@@ -878,7 +853,15 @@ class TestHistorySidebar:
             from client.app.core.sidebar import history_sidebar
 
             history_sidebar()
-        mock_st.sidebar.subheader.assert_called_once()
+        mock_st.sidebar.subheader.assert_called_once_with("Context and Memories", divider="red")
+        assert [call.args[0] for call in mock_st.sidebar.checkbox.call_args_list] == [
+            "Include Previous Turns",
+            "Memories",
+        ]
+        assert mock_st.sidebar.checkbox.call_args_list[0].kwargs["help"] == "Previous turns help"
+        assert mock_st.sidebar.checkbox.call_args_list[1].kwargs["value"] is True
+        assert mock_st.sidebar.checkbox.call_args_list[1].kwargs["help"] == "Memories help"
+        mock_st.sidebar.container.assert_not_called()
 
 
 class TestLmSidebar:

@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from server.app.core.paths import PROJECT_ROOT
 from server.app.core.secrets import reveal
 from server.app.core.settings import settings
 from server.app.database.config import DdsConnectionError, resolve_effective_tool_alias
+from server.app.database.schemas import DatabaseConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -130,7 +132,22 @@ class _ReadOnlySQLTool(Tool):
             raise ToolError("NL2SQL requires a permitted database connection")
         if not _is_read_only_sql(arguments.get("sql")):
             raise ToolError("NL2SQL accepts one read-only SELECT statement")
-        return await self._delegate.run(arguments, context)
+        async with _track_sqlcl_call():
+            return await self._delegate.run(arguments, context)
+
+
+class _TrackedProxyTool(Tool):
+    _delegate: ProxyTool = PrivateAttr()
+
+    @classmethod
+    def from_proxy(cls, tool: ProxyTool) -> "_TrackedProxyTool":
+        wrapped = cls(**tool.model_dump())
+        wrapped._delegate = tool
+        return wrapped
+
+    async def run(self, arguments: dict[str, Any], context: Context | None = None) -> ToolResult:
+        async with _track_sqlcl_call():
+            return await self._delegate.run(arguments, context)
 
 
 class _AuthorizedConnectTool(Tool):
@@ -150,7 +167,17 @@ class _AuthorizedConnectTool(Tool):
             allowed = _member_sqlcl_alias()
             if allowed is None or requested.casefold() != allowed.casefold():
                 raise ToolError("The database connection is unavailable to this user")
-        return await self._delegate.run(arguments, context)
+        if requested.casefold() not in _saved_connection_aliases:
+            if not await ensure_sqlcl_saved_connection(requested):
+                raise ToolError("The database connection is unavailable")
+            delegate = _sqlcl_provider.delegate
+            current = await delegate.get_tool("connect") if delegate is not None else None
+            if not isinstance(current, ProxyTool):
+                raise ToolError("SQLcl is unavailable")
+            async with _track_sqlcl_call():
+                return await current.run(arguments, context)
+        async with _track_sqlcl_call():
+            return await self._delegate.run(arguments, context)
 
 
 def _mcp_claims() -> dict[str, Any]:
@@ -273,6 +300,8 @@ class _SQLclProvider(Provider):
                     tool = _AuthorizedConnectTool.from_proxy(tool)
                 elif tool.name == "sql_run":
                     tool = _ReadOnlySQLTool.from_proxy(tool)
+                else:
+                    tool = _TrackedProxyTool.from_proxy(tool)
             tool.auth = None if tool.name in _MEMBER_SQLCL_TOOLS else _ADMIN_TOOL_AUTH
         return tool
 
@@ -342,6 +371,44 @@ _DBTOOLS_HOME = _resolve_dbtools_home()
 _sqlcl_provider = _SQLclProvider()
 mcp.add_provider(_sqlcl_provider, namespace="sqlcl")
 _refresh_lock = asyncio.Lock()
+_saved_connection_aliases: set[str] = set()
+_stored_connection_aliases: set[str] = set()
+
+
+class _SQLclCallState:
+    def __init__(self) -> None:
+        self.condition = asyncio.Condition()
+        self.active_calls = 0
+        self.refresh_pending = False
+
+
+_sqlcl_call_state = _SQLclCallState()
+
+
+@asynccontextmanager
+async def _track_sqlcl_call():
+    async with _sqlcl_call_state.condition:
+        await _sqlcl_call_state.condition.wait_for(lambda: not _sqlcl_call_state.refresh_pending)
+        _sqlcl_call_state.active_calls += 1
+    try:
+        yield
+    finally:
+        async with _sqlcl_call_state.condition:
+            _sqlcl_call_state.active_calls -= 1
+            _sqlcl_call_state.condition.notify_all()
+
+
+@asynccontextmanager
+async def _pause_sqlcl_calls_for_refresh():
+    try:
+        async with _sqlcl_call_state.condition:
+            _sqlcl_call_state.refresh_pending = True
+            await _sqlcl_call_state.condition.wait_for(lambda: _sqlcl_call_state.active_calls == 0)
+        yield
+    finally:
+        async with _sqlcl_call_state.condition:
+            _sqlcl_call_state.refresh_pending = False
+            _sqlcl_call_state.condition.notify_all()
 
 
 def _clear_connection_store(dbtools_home: Path) -> None:
@@ -381,6 +448,10 @@ async def _preflight_check(sqlcl_binary: str, args: list[str], env: dict[str, st
     LOGGER.debug("Preflight: SQLcl spawned (pid=%s), waiting %ss for exit", proc.pid, _PREFLIGHT_TIMEOUT)
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_PREFLIGHT_TIMEOUT)
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
     except asyncio.TimeoutError:
         # Still running after timeout — process started successfully
         LOGGER.debug("Preflight: SQLcl still running — killing pid %s", proc.pid)
@@ -469,7 +540,7 @@ async def _create_connection_store(
     dsn: str,
     env: dict[str, str],
     dbtools_home: Path,
-) -> None:
+) -> bool:
     """Create a SQLcl connection store entry for a single database."""
     conn_parts = [
         "conn",
@@ -509,10 +580,36 @@ async def _create_connection_store(
     try:
         await asyncio.wait_for(proc.communicate(commands.encode()), timeout=_CONN_STORE_TIMEOUT)
         LOGGER.info("Established Connection Store for: %s", alias)
+        return True
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
         LOGGER.error("Timed out creating connection store for: %s", alias)
+        return False
+
+
+def _resolve_saved_connection(alias: str) -> tuple[DatabaseConfig, str, str, str, str] | None:
+    db_config = next((cfg for cfg in settings.database_configs if cfg.alias.casefold() == alias.casefold()), None)
+    if db_config is None:
+        LOGGER.warning("SQLcl saved connection cannot be recreated: alias %s is not configured", alias)
+        return None
+
+    db_username = db_config.username
+    db_password = reveal(db_config.password)
+    db_dsn = db_config.dsn
+    if not db_username or not db_password or not db_dsn:
+        LOGGER.warning("SQLcl saved connection cannot be recreated: alias %s is missing credentials", alias)
+        return None
+
+    sqlcl_binary = shutil.which("sql")
+    if not sqlcl_binary:
+        LOGGER.warning("SQLcl saved connection cannot be recreated: sql binary not found")
+        return None
+    return db_config, db_username, db_password, db_dsn, sqlcl_binary
 
 
 async def ensure_sqlcl_saved_connection(alias: str) -> bool:
@@ -525,39 +622,62 @@ async def ensure_sqlcl_saved_connection(alias: str) -> bool:
         return False
 
     async with _refresh_lock:
-        db_config = next((cfg for cfg in settings.database_configs if cfg.alias.lower() == alias.lower()), None)
-        if db_config is None:
-            LOGGER.warning("SQLcl saved connection cannot be recreated: alias %s is not configured", alias)
+        alias_key = alias.casefold()
+        if alias_key in _saved_connection_aliases:
+            return True
+        if not await _prepare_saved_connection_unlocked(alias):
             return False
-
-        db_password = reveal(db_config.password)
-        if not db_config.username or not db_password or not db_config.dsn:
-            LOGGER.warning("SQLcl saved connection cannot be recreated: alias %s is missing credentials", alias)
-            return False
-
-        sqlcl_binary = shutil.which("sql")
-        if not sqlcl_binary:
-            LOGGER.warning("SQLcl saved connection cannot be recreated: sql binary not found")
-            return False
-
-        tns_admin = os.environ.get("TNS_ADMIN") or str(_CORE_TNS_ADMIN)
-        env_vars = os.environ.copy()
-        env_vars["TNS_ADMIN"] = db_config.config_dir or tns_admin
-
-        await _create_connection_store(
-            sqlcl_binary=sqlcl_binary,
-            alias=db_config.alias,
-            username=db_config.username,
-            password=db_password,
-            dsn=db_config.dsn,
-            env=env_vars,
-            dbtools_home=_DBTOOLS_HOME,
-        )
-        if not await _refresh_sqlcl_proxy_unlocked():
+        if not await _refresh_sqlcl_proxy_unlocked(prepare_connections=False, reset_store=False):
             LOGGER.error("SQLcl saved connection was recreated but the proxy could not be refreshed")
             return False
-        LOGGER.info("Recreated SQLcl saved connection for alias %s", db_config.alias)
+        LOGGER.info("Published SQLcl saved connection for alias %s", alias)
         return True
+
+
+async def _prepare_saved_connection_unlocked(alias: str) -> bool:
+    """Create one store entry while the caller holds ``_refresh_lock``."""
+    alias_key = alias.casefold()
+    if alias_key in _stored_connection_aliases:
+        return True
+    resolved = _resolve_saved_connection(alias)
+    if resolved is None:
+        return False
+    db_config, db_username, db_password, db_dsn, sqlcl_binary = resolved
+
+    tns_admin = os.environ.get("TNS_ADMIN") or str(_CORE_TNS_ADMIN)
+    env_vars = os.environ.copy()
+    env_vars["TNS_ADMIN"] = db_config.config_dir or tns_admin
+    created = await _create_connection_store(
+        sqlcl_binary=sqlcl_binary,
+        alias=db_config.alias,
+        username=db_username,
+        password=db_password,
+        dsn=db_dsn,
+        env=env_vars,
+        dbtools_home=_DBTOOLS_HOME,
+    )
+    if created:
+        _stored_connection_aliases.add(alias_key)
+    return created
+
+
+async def warm_sqlcl_connections() -> None:
+    """Materialize configured SQLcl aliases after readiness, one at a time."""
+    aliases = tuple(db.alias for db in settings.database_configs if db.username and reveal(db.password) and db.dsn)
+    warmed = 0
+    for alias in aliases:
+        try:
+            async with _refresh_lock:
+                if await _prepare_saved_connection_unlocked(alias):
+                    warmed += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            LOGGER.warning("SQLcl connection warm-up failed for %s; category=%s", alias, type(ex).__name__)
+    async with _refresh_lock:
+        if _stored_connection_aliases != _saved_connection_aliases:
+            await _refresh_sqlcl_proxy_unlocked(prepare_connections=False, reset_store=False)
+    LOGGER.info("SQLcl connection warm-up complete aliases=%d configured=%d", warmed, len(aliases))
 
 
 async def _mount_sqlcl_proxy(
@@ -583,6 +703,10 @@ async def _mount_sqlcl_proxy(
         delegate = _sqlcl_provider.create_delegate()
         LOGGER.info("Prepared SQLcl MCP proxy")
         return transport, delegate
+    except asyncio.CancelledError:
+        if transport is not None:
+            await transport.close()
+        raise
     except Exception as ex:
         LOGGER.error("Failed to create SQLcl MCP proxy: %s", ex)
         if transport is not None:
@@ -590,7 +714,11 @@ async def _mount_sqlcl_proxy(
         return None
 
 
-async def _register_sqlcl_proxy_unlocked() -> tuple[StdioTransport, ProxyProvider] | None:
+async def _register_sqlcl_proxy_unlocked(
+    *,
+    prepare_connections: bool = True,
+    reset_store: bool = True,
+) -> tuple[StdioTransport, ProxyProvider] | None:
     """Discover SQLcl, set up connection stores, and prepare the MCP proxy.
 
     Caller must hold ``_refresh_lock``. Returns ``(transport, delegate)``
@@ -612,37 +740,43 @@ async def _register_sqlcl_proxy_unlocked() -> tuple[StdioTransport, ProxyProvide
 
     dbtools_home = _DBTOOLS_HOME
 
-    # 1. Clear and recreate the connection store in a writable location
-    try:
-        _clear_connection_store(dbtools_home)
-    except Exception as ex:
-        LOGGER.error("Failed to prepare connection store at %s: %s", dbtools_home, ex)
-        return None
-
-    # 2. Create connection stores for each database with valid credentials
-    for db in settings.database_configs:
-        # Reveal the SecretStr password before the guard so the narrowed
-        # local can flow into ``_create_connection_store`` without a second
-        # None-check at the call site.
-        db_password = reveal(db.password)
-        if not db.username or not db_password or not db.dsn:
-            continue
-
-        config_dir = db.config_dir or tns_admin
-        db_env = {**env_vars, "TNS_ADMIN": config_dir}
-
+    # 1. Clear and recreate the connection store in a writable location when requested.
+    if reset_store:
         try:
-            await _create_connection_store(
-                sqlcl_binary=sqlcl_binary,
-                alias=db.alias,
-                username=db.username,
-                password=db_password,
-                dsn=db.dsn,
-                env=db_env,
-                dbtools_home=dbtools_home,
-            )
+            _clear_connection_store(dbtools_home)
+            _saved_connection_aliases.clear()
+            _stored_connection_aliases.clear()
         except Exception as ex:
-            LOGGER.error("Failed to create connection store for %s: %s", db.alias, ex)
+            LOGGER.error("Failed to prepare connection store at %s: %s", dbtools_home, ex)
+            return None
+
+    # 2. Explicit refreshes populate all aliases; startup leaves them lazy.
+    if prepare_connections:
+        for db in settings.database_configs:
+            # Reveal the SecretStr password before the guard so the narrowed
+            # local can flow into ``_create_connection_store`` without a second
+            # None-check at the call site.
+            db_password = reveal(db.password)
+            if not db.username or not db_password or not db.dsn:
+                continue
+
+            config_dir = db.config_dir or tns_admin
+            db_env = {**env_vars, "TNS_ADMIN": config_dir}
+
+            try:
+                created = await _create_connection_store(
+                    sqlcl_binary=sqlcl_binary,
+                    alias=db.alias,
+                    username=db.username,
+                    password=db_password,
+                    dsn=db.dsn,
+                    env=db_env,
+                    dbtools_home=dbtools_home,
+                )
+                if created:
+                    _stored_connection_aliases.add(db.alias.casefold())
+            except Exception as ex:
+                LOGGER.error("Failed to create connection store for %s: %s", db.alias, ex)
 
     # 2b. Preflight — verify SQLcl -mcp can actually start
     LOGGER.debug("SQLcl proxy: starting preflight check")
@@ -665,21 +799,25 @@ async def _register_sqlcl_proxy_unlocked() -> tuple[StdioTransport, ProxyProvide
 
 
 async def _replace_active_unlocked(result: tuple[StdioTransport, ProxyProvider] | None) -> None:
-    """Swap the active delegate, then close the superseded transport."""
-    if result is None:
-        old_transport = _sqlcl_provider.clear()
-    else:
-        transport, delegate = result
-        old_transport = _sqlcl_provider.replace(transport, delegate)
-    if old_transport is not _sqlcl_provider.transport:
-        await _close_transport(old_transport)
+    """Drain active calls, swap the delegate, then close the old transport."""
+    async with _pause_sqlcl_calls_for_refresh():
+        if result is None:
+            old_transport = _sqlcl_provider.clear()
+            _saved_connection_aliases.clear()
+        else:
+            transport, delegate = result
+            old_transport = _sqlcl_provider.replace(transport, delegate)
+            _saved_connection_aliases.clear()
+            _saved_connection_aliases.update(_stored_connection_aliases)
+        if old_transport is not _sqlcl_provider.transport:
+            await _close_transport(old_transport)
 
 
-async def register_sqlcl_proxy() -> StdioTransport | None:
+async def register_sqlcl_proxy(*, prepare_connections: bool = True) -> StdioTransport | None:
     """Startup entrypoint: register the SQLcl proxy and cache the transport."""
     async with _refresh_lock:
         try:
-            result = await _register_sqlcl_proxy_unlocked()
+            result = await _register_sqlcl_proxy_unlocked(prepare_connections=prepare_connections)
         except Exception:
             await _replace_active_unlocked(None)
             raise
@@ -698,10 +836,17 @@ async def refresh_sqlcl_proxy() -> bool:
         return await _refresh_sqlcl_proxy_unlocked()
 
 
-async def _refresh_sqlcl_proxy_unlocked() -> bool:
+async def _refresh_sqlcl_proxy_unlocked(
+    *,
+    prepare_connections: bool = True,
+    reset_store: bool = True,
+) -> bool:
     """Refresh the SQLcl MCP proxy while the caller holds ``_refresh_lock``."""
     try:
-        result = await _register_sqlcl_proxy_unlocked()
+        result = await _register_sqlcl_proxy_unlocked(
+            prepare_connections=prepare_connections,
+            reset_store=reset_store,
+        )
     except Exception as ex:
         LOGGER.error("SQLcl proxy refresh failed: %s", ex)
         result = None

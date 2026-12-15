@@ -28,6 +28,31 @@ type: Opaque
 stringData:
   clientSecret: "${oidc_client_secret}"
 %{ endif ~}
+%{ if length(memory_oci) > 0 ~}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-optimizer-memory-runtime-${label}
+  namespace: ${label}
+type: Opaque
+stringData:
+  clientId: ${jsonencode(memory_oci.client_id)}
+  clientSecret: ${jsonencode(memory_oci.client_secret)}
+  username: ${jsonencode(memory_oci.runtime_user)}
+  password: ${jsonencode(memory_oci.runtime_password)}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-optimizer-memory-setup-${label}
+  namespace: ${label}
+type: Opaque
+stringData:
+  appId: ${jsonencode(memory_oci.db_app_id)}
+  clientId: ${jsonencode(memory_oci.db_client_id)}
+  clientSecret: ${jsonencode(memory_oci.db_client_secret)}
+%{ endif ~}
 %{ if deploy_optimizer ~}
 ---
 # Secret containing non-privileged DB User details.

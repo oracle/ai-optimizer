@@ -151,8 +151,14 @@ class TestRefreshSettings:
     """Tests for refresh_settings."""
 
     def test_updates_state_and_clears_runtime(self):
-        """Verify settings are updated and runtime keys are cleared."""
-        state = _make_state({"mcp_configs": {"tools": []}, "runtime_foo": "bar"})
+        """A successful refresh replaces settings, invalidates caches, and reports success."""
+        cache = {
+            "mcp_configs": {"tools": []},
+            "runtime_foo": "bar",
+            "_oci_sensitive_loaded": True,
+            "_template_export": {"x": 1},
+        }
+        state = _make_state(cache)
         server_data = {"database_configs": [], "client_settings": {}}
         with (
             patch(f"{MODULE}.state", state),
@@ -160,11 +166,10 @@ class TestRefreshSettings:
         ):
             from client.app.core.helpers import refresh_settings
 
-            refresh_settings()
+            assert refresh_settings() is True
         mock_get.assert_called_once_with()
         assert state["settings"] == server_data
-        assert "mcp_configs" not in state
-        assert "runtime_foo" not in state
+        assert cache.keys().isdisjoint(state)
 
     def test_skip_clear_runtime(self):
         """Verify runtime keys are preserved when clear_runtime is False."""
@@ -180,54 +185,9 @@ class TestRefreshSettings:
         assert "runtime_keep" in state
 
     def test_none_return_noop(self):
-        """Verify a None server response leaves settings unchanged."""
-        state = _make_state()
-        original_settings = state["settings"].copy()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.get_server_settings", return_value=None),
-        ):
-            from client.app.core.helpers import refresh_settings
-
-            refresh_settings()
-        assert state["settings"] == original_settings
-
-    def test_clears_per_profile_cache_flags(self):
-        """Refresh invalidates per-profile sensitive-field cache flags."""
-        state = _make_state({"_oci_sensitive_loaded": True, "_template_export": {"x": 1}})
-        server_data = {"database_configs": [], "client_settings": {}}
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.get_server_settings", return_value=server_data),
-        ):
-            from client.app.core.helpers import refresh_settings
-
-            refresh_settings()
-        assert not state.get("_oci_sensitive_loaded")
-        assert "_template_export" not in state
-
-    def test_returns_true_on_success(self):
-        """A successful refresh returns ``True``.
-
-        Callers (e.g. embed_status._maybe_refresh_on_idle) gate
-        flag-clearing on whether the refresh actually updated
-        ``state.settings``: prematurely clearing on a failed refresh
-        means later ticks have no signal to retry.
-        """
-        state = _make_state()
-        with (
-            patch(f"{MODULE}.state", state),
-            patch(f"{MODULE}.get_server_settings", return_value={"client_settings": {}}),
-        ):
-            from client.app.core.helpers import refresh_settings
-
-            assert refresh_settings() is True
-
-    def test_returns_false_on_failure(self):
-        """A failed refresh (server returned ``None``) returns ``False`` so
-        callers can leave any pending-refresh flags in place for retry.
-        """
-        state = _make_state()
+        """A failed refresh preserves settings and runtime keys so callers can retry."""
+        state = _make_state({"runtime_foo": "bar"})
+        original_settings = state["settings"]
         with (
             patch(f"{MODULE}.state", state),
             patch(f"{MODULE}.get_server_settings", return_value=None),
@@ -235,6 +195,8 @@ class TestRefreshSettings:
             from client.app.core.helpers import refresh_settings
 
             assert refresh_settings() is False
+        assert state["settings"] is original_settings
+        assert state["runtime_foo"] == "bar"
 
 
 class TestRefreshSettingsThrottled:
@@ -268,7 +230,7 @@ class TestSyncClientSetting:
         """Verify a successful PUT updates client settings from the response."""
         state = _make_state()
         state["settings"]["client_settings"] = {}
-        updated = {"database": {"alias": "db1"}}
+        updated = {"database": {"alias": "db1", "extra": "from_server"}}
         with (
             patch(f"{MODULE}.state", state),
             patch(f"{MODULE}.api_put", return_value=updated) as mock_put,
@@ -276,7 +238,7 @@ class TestSyncClientSetting:
             from client.app.core.helpers import sync_client_setting
 
             sync_client_setting("database", "alias", "db1")
-        mock_put.assert_called_once()
+        mock_put.assert_called_once_with("settings", json={"database": {"alias": "db1"}})
         assert state["settings"]["client_settings"] == updated
 
     def test_http_error_swallowed(self):

@@ -279,7 +279,6 @@ resource "oci_identity_domains_app" "optimizer" {
 
   provider = oci-patched.home_region
   lifecycle {
-    // cannot change from PRIVATE_ENDPOINT_ACCESS to SECURE_ACCESS
     ignore_changes = [schemas]
   }
 }
@@ -293,6 +292,43 @@ resource "oci_identity_domains_grant" "optimizer_admin" {
   grantee {
     type  = "User"
     value = local.optimizer_admin_user.id
+  }
+
+  app {
+    value = oci_identity_domains_app.optimizer[0].id
+  }
+
+  provider = oci.home_region
+}
+
+resource "oci_identity_domains_group" "optimizer_users" {
+  count         = local.uses_oci_oidc ? 1 : 0
+  idcs_endpoint = local.optimizer_identity_domain.url
+  schemas       = ["urn:ietf:params:scim:schemas:core:2.0:Group"]
+  display_name  = format("AIO_%s_Users", replace(local.label_prefix, "/[^a-z0-9_.:-]/", "_"))
+
+  members {
+    type  = "User"
+    value = local.optimizer_admin_user.id
+  }
+
+  lifecycle {
+    # OCI IAM administrators manage membership after the initial assignment.
+    ignore_changes = [members, schemas]
+  }
+
+  provider = oci.home_region
+}
+
+resource "oci_identity_domains_grant" "optimizer_users" {
+  count           = local.uses_oci_oidc ? 1 : 0
+  idcs_endpoint   = local.optimizer_identity_domain.url
+  grant_mechanism = "ADMINISTRATOR_TO_GROUP"
+  schemas         = ["urn:ietf:params:scim:schemas:oracle:idcs:Grant"]
+
+  grantee {
+    type  = "Group"
+    value = oci_identity_domains_group.optimizer_users[0].id
   }
 
   app {

@@ -2,9 +2,10 @@
 
 import httpx
 import streamlit as st
+from streamlit import session_state as state
 
 from client.app.core import helpers
-from client.app.core.api import api_get, api_patch, api_post
+from client.app.core.api import api_get, api_patch, api_post, api_put
 
 
 def _show_error(exc: httpx.HTTPStatusError, context: str) -> None:
@@ -55,6 +56,19 @@ def _reset_password(user_id: str, password: str) -> bool:
         )
     except httpx.HTTPStatusError as exc:
         _show_error(exc, "Password reset failed")
+        return False
+    return True
+
+
+def _set_role(user_id: str, role: str) -> bool:
+    try:
+        api_put(
+            f"users/{user_id}/role",
+            json={"role": role},
+            toast="Administrator access granted." if role == "admin" else "Administrator access revoked.",
+        )
+    except httpx.HTTPStatusError as exc:
+        _show_error(exc, "Role update failed")
         return False
     return True
 
@@ -133,10 +147,29 @@ def _render_member(user: dict) -> None:
                 st.rerun()
 
 
+def _render_oidc_user(user: dict) -> None:
+    user_id = str(user["user_id"])
+    label = user.get("display_name") or user.get("username") or "OIDC user"
+    role = str(user.get("role") or "member")
+    with st.container(border=True):
+        st.subheader(label)
+        st.caption(user.get("email") or user.get("username") or "")
+        st.write(f"Role: `{role}`")
+        st.write(f"Status: `{user.get('account_status', '')}`")
+        requested_role = "member" if role == "admin" else "admin"
+        label = "Revoke Admin" if role == "admin" else "Grant Admin"
+        if st.button(label, key=f"auth_role_{user_id}") and _set_role(user_id, requested_role):
+            st.rerun()
+
+
 def display_users() -> None:
-    """Render local member administration for the reserved Admin."""
+    """Render authentication user administration."""
     st.header("Users", divider="red")
-    st.write("Create and manage database-authenticated AI Optimizer members.")
+    oidc_mode = state.get("auth_mode") == "oidc"
+    if oidc_mode:
+        st.write("Grant or revoke Administrator access for OIDC users who have signed in.")
+    else:
+        st.write("Create and manage database-authenticated AI Optimizer members.")
     try:
         users = api_get("users")
     except httpx.HTTPStatusError as exc:
@@ -146,13 +179,16 @@ def display_users() -> None:
             _show_error(exc, "Unable to load users")
         return
 
-    _render_create_member()
+    if not oidc_mode:
+        _render_create_member()
     st.subheader("Existing users")
     if not users:
-        st.info("No users defined.")
+        st.info("No users have signed in." if oidc_mode else "No users defined.")
         return
     for user in users:
-        if user.get("role") == "admin":
+        if oidc_mode:
+            _render_oidc_user(user)
+        elif user.get("role") == "admin":
             _render_admin(user)
         else:
             _render_member(user)

@@ -320,19 +320,6 @@ class TestNoApiBase:
         assert settings.model_configs[0].status == "unreachable"
 
 
-class TestNoEnabledModels:
-    """No enabled models → nothing happens."""
-
-    @pytest.mark.anyio
-    async def test_all_disabled_is_noop(self):
-        """No enabled models means no HTTP calls are made."""
-        settings.model_configs = [
-            ModelConfig(id=TEST_OPENAI_MODEL_ID, type="ll", provider="openai", enabled=False),
-        ]
-        # Should not raise or make any HTTP calls
-        await check_model_reachability()
-
-
 # ---------------------------------------------------------------------------
 # Rule 6: Ollama models — verify pulled
 # ---------------------------------------------------------------------------

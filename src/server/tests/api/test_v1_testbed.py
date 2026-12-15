@@ -745,7 +745,10 @@ async def test_generate_testset_distributes_questions(app_client, auth_headers):
         Path("/tmp/b.pdf"),
         Path("/tmp/c.pdf"),
     ]
-    assert resp.json()["rejected_files"] == []
+    payload = resp.json()
+    assert payload["rejected_files"] == []
+    assert payload["requested_questions"] == 7
+    assert payload["generated_questions"] == 3
 
 
 @pytest.mark.unit

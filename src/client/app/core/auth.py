@@ -30,9 +30,20 @@ def _set_session(token: str, principal: dict) -> None:
 
 
 def _clear_session() -> None:
+    for key in list(state):
+        if isinstance(key, str) and key.startswith("_chat_cache_"):
+            state.pop(key, None)
     state.pop(_TOKEN_KEY, None)
     state.pop(_PRINCIPAL_KEY, None)
     state.pop("settings", None)
+    state.pop("private_chat_messages", None)
+    state.pop("persist_chat", None)
+    state.pop("memory_store_id", None)
+    state.pop("conversation_picker", None)
+    state.pop("creating_conversation", None)
+    state.pop("renaming_conversation", None)
+    state.pop("deleting_conversation", None)
+    state.pop("deleting_memory_store", None)
 
 
 def _validate_session() -> bool:

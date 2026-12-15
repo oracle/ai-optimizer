@@ -65,6 +65,7 @@ module "vm" {
   oidc_redirect_uri      = local.oidc_redirect_uri
   oidc_admin_subject     = local.oidc_admin_subject
   oidc_public_server_url = local.oidc_public_server_url
+  memory_oci             = local.memory_oci
   providers = {
     oci.home_region = oci.home_region
   }

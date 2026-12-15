@@ -1,6 +1,7 @@
 """Real Oracle checks for repeatable authentication schema installation."""
 
 from contextlib import asynccontextmanager, suppress
+from uuid import UUID
 
 import oracledb
 import pytest
@@ -251,6 +252,63 @@ async def test_authority_switch_resets_identity_realm_and_preserves_shared_state
             "DELETE FROM aio_settings WHERE client IN (:user_client, :shared_client)",
             {"user_client": user_client, "shared_client": shared_client},
         )
+
+
+async def test_oidc_admin_roles_are_persisted_and_last_admin_is_protected(async_oracle_connection, monkeypatch):
+    conn = async_oracle_connection
+    conn.autocommit = True
+    for ddl in SCHEMA_DDL:
+        await execute_sql(conn, ddl)
+    await execute_sql(conn, "DELETE FROM aio_auth_audit")
+    await execute_sql(conn, "DELETE FROM aio_auth_sessions")
+    await execute_sql(conn, "DELETE FROM aio_users")
+    await execute_sql(conn, "DELETE FROM aio_auth_authority")
+
+    @asynccontextmanager
+    async def _acquire():
+        yield conn
+
+    class Pool:
+        acquire = staticmethod(_acquire)
+
+    app_settings = Settings.model_validate(
+        {
+            "db_username": "AIO_M1_ADMIN",
+            "oidc_issuer": "https://identity.example.test",
+            "oidc_admin_subject": "bootstrap-admin",
+        }
+    )
+    promoted_id = UUID("5b714e2f-69ea-46b0-834c-dff4d8c3e708")
+    monkeypatch.setattr(repository, "require_core_pool", Pool)
+    monkeypatch.setattr(repository, "settings", app_settings)
+    try:
+        await repository.bind_authority(app_settings)
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_users (user_id, username, auth_source, issuer, subject, role) "
+            "VALUES (:user_id, 'member', 'OIDC', :issuer, 'member', 'MEMBER')",
+            {"user_id": promoted_id.bytes, "issuer": app_settings.oidc_issuer},
+        )
+
+        promoted = await repository.set_oidc_user_role(repository.ADMIN_USER_ID, promoted_id, "admin")
+        demoted = await repository.set_oidc_user_role(promoted_id, repository.ADMIN_USER_ID, "member")
+
+        assert promoted.role == "admin"
+        assert demoted.role == "member"
+        with pytest.raises(ValueError, match="last active Admin"):
+            await repository.set_oidc_user_role(promoted_id, promoted_id, "member")
+        audit_rows = await execute_sql(
+            conn,
+            "SELECT event_type, user_id, actor_user_id FROM aio_auth_audit "
+            "WHERE event_type IN ('ADMIN_GRANTED', 'ADMIN_REVOKED') ORDER BY created",
+        )
+        assert [row[0] for row in audit_rows or []] == ["ADMIN_GRANTED", "ADMIN_REVOKED"]
+    finally:
+        conn.autocommit = True
+        await execute_sql(conn, "DELETE FROM aio_auth_audit")
+        await execute_sql(conn, "DELETE FROM aio_auth_sessions")
+        await execute_sql(conn, "DELETE FROM aio_users")
+        await execute_sql(conn, "DELETE FROM aio_auth_authority")
 
 
 async def test_database_members_sessions_password_change_and_revocation(async_oracle_connection, monkeypatch):

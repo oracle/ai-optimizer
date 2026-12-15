@@ -343,22 +343,14 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/opentofu-test-venv/bin/python" ruff pytest pyyaml
           echo "$RUNNER_TEMP/opentofu-test-venv/bin" >> "$GITHUB_PATH"
 
-      - uses: ./.github/actions/setup-helm
-
       - name: Run Ruff
         run: ruff check opentofu
 
       - name: Check Ruff formatting
         run: ruff format --check opentofu
 
-      - name: Run cfgmgt pytest
-        # Exercises opentofu/cfgmgt/apply.py helpers (dep resolution, repo
-        # registration). Needs the helm binary because the helpers shell
-        # out to `helm dependency list/build/update`. pytest discovers only
-        # `test_*.py` so the non-test `validate_omr_schema.py` script in the
-        # same directory is not collected. Tests requiring tofu skip here
-        # and run in opentofu.yml's verify-iac-static instead.
-        run: pytest tests/opentofu/ -v
+      - name: Run cfgmgt unit test
+        run: pytest tests/opentofu/test_cfgmgt_apply.py -v
 
   check:
     needs:

@@ -87,6 +87,13 @@ utilities:
 # -----------------------
 # Server Configuration
 server:
+  # OCI IAM database scope and Secret references for protected Agent Memory.
+  # oci:
+  #   databaseScope: "https://<database-resource-audience>/connect"
+  #   runtimeSecret: memory-runtime # clientId, clientSecret, username, password
+  #   databaseSecret: memory-setup # optional setup job: appId, clientId, clientSecret
+  agentMemory:
+    oci: {}
   # -- Number of desired pod replicas for the Deployment when autoscaling is disabled
   # NOTE on multi-replica + the embed pipeline:
   #   * Embed JOB STATUS is shared via the AI Optimizer application database (aio_embed_jobs),
@@ -154,7 +161,6 @@ server:
 #      mode: Terminate
 #      certificateRefs:
 #        - kind: Secret
-#          group: ""
 #          name: default-cert
 
   # ingress: controls the Ingress resource to expose the service.
@@ -574,7 +580,6 @@ client:
   #      mode: Terminate
   #      certificateRefs:
   #        - kind: Secret
-  #          group: ""
   #          name: default-cert
 
   # ingress: controls the Ingress resource to expose the service.

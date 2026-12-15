@@ -37,6 +37,13 @@ class QASetData(BaseModel):
     )
 
 
+class GeneratedQASetData(QASetData):
+    """Generated Q&A data with the requested and accepted record counts."""
+
+    requested_questions: int = Field(ge=1, description="Number of Q&A records requested")
+    generated_questions: int = Field(ge=1, description="Number of valid Q&A records generated")
+
+
 class Evaluation(BaseModel):
     """Evaluation summary record."""
 

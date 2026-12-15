@@ -4,34 +4,42 @@ description: Configure database-account or OIDC authentication for AI Optimizer 
 sidebar_position: 10
 ---
 
-{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
-AI Optimizer supports Oracle database and OIDC authentication. Each deployment has one reserved `Admin` identity.
+AI Optimizer supports Oracle AI Database and OIDC authentication. Each deployment starts with an administrator identity.
 
-Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, and user-owned embedding jobs. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
-During a rollout, a server replica whose configured authority differs from the persisted authority fails readiness and rejects authentication. Complete the rollout before admitting traffic.
+Complete an authentication-authority rollout before admitting traffic. A Server replica whose configured authority differs from the persisted authority remains unready and does not accept authentication.
 
 ## Database authentication
 
-The Oracle account configured by `AIO_DB_USERNAME` is Admin. Database members require the `AIO_LOGIN_ROLE` data role.
+The Oracle account configured by `AIO_DB_USERNAME` is the administrator. Database members require the `AIO_LOGIN_ROLE` data role.
 
-With the [end-user administration privileges](./database#authentication-member-administration), Admin can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
+With the [end-user administration privileges](./database#authentication-member-administration), the administrator can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
+
+Agent Memory scopes local records to the verified application user. OCI IAM deployments add the database-enforced own-row policy described in [Agent Memory with OCI IAM and Autonomous AI Database](#agent-memory-with-oci-iam-and-autonomous-ai-database).
 
 ## OIDC authentication
 
-AI Optimizer Server validates bearer tokens from the configured identity provider. The configured Admin subject receives the Admin identity; other accepted subjects receive member identities.
+AI Optimizer Server validates bearer tokens from the configured identity provider. The configured administrator subject receives the initial administrator identity; other accepted subjects receive member identities when they first sign in. Administrators can grant or revoke administrator access from **Configuration → Users**. At least one active administrator must remain.
 
 `AIO_OIDC_ISSUER` is the exact token issuer. Discovery defaults to the issuer's `/.well-known/openid-configuration` endpoint. Set `AIO_OIDC_DISCOVERY_URL` when the provider publishes its configuration at another URL.
 
-REST and MCP clients use their own OAuth registrations. The optional Streamlit client uses an authorization-code registration.
+OCI OpenTofu deployments register the application in the deploying OCI user's identity domain and configure that user as the administrator. The stack creates an `AIO_<label>_Users` group, adds the deploying user, and grants the group access to the application. [Add members through the group in OCI IAM](https://docs.oracle.com/en-us/iaas/Content/Identity/groups/add-users-to-groups.htm).
 
-OCI OpenTofu deployments create the Streamlit client/resource-server registration in the deploying OCI user's identity domain, grant it to that user, and configure the user as Admin. Grant the generated IAM application to additional users or groups to admit members.
+### Agent Memory with OCI IAM and Autonomous AI Database
+
+Users sign in through OCI IAM. On first use of Agent Memory, the Server maps the verified application user to a passwordless Oracle end user and assigns the store's own-row policy. The Server authenticates to Oracle using its database-access token, and Oracle enforces memory row ownership for that end user. [Oracle application-mediated end-user authentication](https://docs.oracle.com/en/database/oracle/oracle-database/26/ddscg/configure-database-local-end-user-authentication.html).
+
+For a new Autonomous AI Database, the OCI OpenTofu stack creates a database OAuth resource and a confidential Server client scoped to it. Database setup establishes trust and creates a dedicated runtime account. For a supplied database or standalone Helm release, use existing registrations and prepare database trust and the runtime account before starting the Server. [Configure OCI IAM for database access](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/int-deep-data-security.html).
+
+In Helm, configure the database scope and separate runtime and database registration Secrets as described in [Kubernetes / Helm](../advanced-guides/k8s-helm#protect-agent-memory-with-oci-iam). For manual setup, grant the application schema owner `CREATE END USER` and `SELECT ON SYS.DBA_END_USERS` alongside the privileges for Agent Memory data roles and grants. Configure proxies and ingress controllers to accept OIDC callback and WebSocket headers up to 16 KB.
 
 ### Provider requirements
 
-An externally managed provider must supply:
+For an externally managed provider, supply:
 
 - OpenID Provider discovery metadata and a public JWKS endpoint;
 - authorization-code login for a confidential web client;
@@ -39,8 +47,6 @@ An externally managed provider must supply:
 - an immutable `sub` claim and every configured required scope;
 - the `openid`, `profile`, and `email` scopes used by the Streamlit client;
 - a registered callback URL ending in `/oauth2callback` and a registered post-logout return URL.
-
-AI Optimizer consumes this registration. It does not install, configure, or operate an external identity provider.
 
 ### Keycloak example
 
@@ -50,7 +56,7 @@ Keycloak is one tested external OIDC provider. In an externally operated Keycloa
 2. Create a client scope such as `invoke:optimizer`. Add an **Audience** mapper that includes `ai-optimizer-api` in the access-token audience.
 3. Create a confidential OIDC web client with **Standard flow** enabled. Assign `invoke:optimizer` as an optional client scope.
 4. Register `https://<client-host>/oauth2callback` as both a valid redirect URI and a valid post-logout redirect URI.
-5. Obtain the Admin user's immutable `sub` claim from a token issued by the realm.
+5. Obtain the administrator's immutable `sub` claim from a token issued by the realm.
 
 Configure AI Optimizer with values equivalent to:
 
@@ -60,10 +66,10 @@ audience: ai-optimizer-api
 required scopes: invoke:optimizer
 client ID: <confidential-web-client-id>
 client secret: <confidential-web-client-secret>
-Admin subject: <exact-sub-claim>
+administrator subject: <exact-sub-claim>
 ```
 
-The discovery URL is derived as `<issuer>/.well-known/openid-configuration` unless an explicit override is provided. The Keycloak audience mapper is required because AI Optimizer validates that the access token was issued for its API, rather than accepting a token intended only for another resource.
+The discovery URL is derived as `<issuer>/.well-known/openid-configuration` unless an explicit override is provided. The Keycloak audience mapper supplies the API audience that AI Optimizer validates in the access token.
 
 ## User settings
 
@@ -71,11 +77,11 @@ Each account has its own model, tool, database, and OCI selections, chat history
 
 ## Authorization
 
-Members can use their own settings, chat, history, and built-in tools, together with shared test sets and evaluations. Admin can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are restricted to Admin.
+Members can use their own settings, chat, history, and built-in tools, together with shared test sets and evaluations. Administrators can also change shared databases, models, OCI profiles, prompts, vector stores, Deep Data Security policy, and deployment settings. Sensitive configuration projections requested with `include_sensitive=true` are available to administrators.
 
-MCP uses the same bearer identity. Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one `SELECT` or `WITH` statement and rejects database-changing SQL. Other SQLcl tools require Admin.
+MCP uses the same bearer identity. Members can use the SQLcl connection, schema, read-only query, and request-status tools required by NL2SQL. The query tool accepts one read-only `SELECT` or `WITH` statement. Other SQLcl tools require administrator access.
 
-SQLcl includes CORE and runtime Deep Data Security connections. Admin can connect directly to CORE. A member can connect only to the effective database alias selected by that member's workspace. When CORE is selected, the member must enable Deep Data Security connect-as so SQLcl uses the governed end-user alias instead of the CORE schema owner.
+SQLcl includes CORE and runtime Deep Data Security connections. Administrators can connect directly to CORE. Members connect to the effective database alias selected in their workspace. When CORE is selected, enable Deep Data Security connect-as so SQLcl uses the governed end-user alias instead of the CORE schema owner.
 
 Database privileges remain the final boundary for objects and functions invoked by a query. Give member-accessible NL2SQL connections `SELECT` on the intended objects and no execution privileges for mutating functions or packages.
 
@@ -119,12 +125,12 @@ Use the external client's OAuth registration to obtain an access token for the c
 
 Database sessions use the configured absolute lifetime, idle timeout, and per-user limit. Account locks and password resets made through AI Optimizer revoke active sessions. External account-state changes are applied within `AIO_AUTH_ACCOUNT_STATUS_CACHE_SECONDS`.
 
-Authenticated members can change their own password with `POST /v1/auth/password-change`; password rules and failure accounting come from the database profile. Locked or expired accounts require Admin recovery. Admin password changes use database administration so `AIO_DB_PASSWORD` can be updated at the same time.
+Authenticated members can change their own password with `POST /v1/auth/password-change`; password rules and failure accounting come from the database profile. Locked or expired accounts require administrator recovery. Administrator password changes use database administration so `AIO_DB_PASSWORD` can be updated at the same time.
 
 Password changes made outside AI Optimizer leave existing sessions active until logout or expiry.
 
-## Admin credential recovery
+## Administrator credential recovery
 
 For database authentication, recover the `AIO_DB_USERNAME` account using database administration. Update `AIO_DB_PASSWORD`, or the backing Helm database Secret, and restart AI Optimizer.
 
-For OIDC, run `python -m server.app.auth.recovery` with `AIO_RECOVERY_OIDC_ADMIN_SUBJECT` from an environment with the deployment configuration and database access. Set `AIO_OIDC_ADMIN_SUBJECT` to the replacement subject before restarting AI Optimizer.
+For OIDC, use **Configuration → Users** for ordinary administrator role changes. If no administrator can sign in, run `python -m server.app.auth.recovery` with `AIO_RECOVERY_OIDC_ADMIN_SUBJECT` from an environment with the deployment configuration and database access. Set `AIO_OIDC_ADMIN_SUBJECT` to the replacement subject before restarting AI Optimizer.

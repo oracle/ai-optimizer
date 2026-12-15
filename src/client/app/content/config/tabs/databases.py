@@ -266,7 +266,7 @@ def _render_vector_stores(database_lookup: dict, selected: str) -> None:
             headers = ["\u200b", "Alias", "Model", "Chunk", "Overlap", "Dist. Strategy", "Index"]
 
             for col, header in zip(st.columns(col_widths), headers):
-                col.markdown(f"**<u>{header}</u>**", unsafe_allow_html=True)
+                col.markdown(f"**{header}**")
 
             for vs in vector_stores:
                 table_name = vs.get("vector_store", "")

@@ -382,6 +382,7 @@ def api_put(
 def api_patch(
     path: str,
     json: dict | None = None,
+    params: dict | None = None,
     toast: str | None = None,
     timeout: int = 10,
     api_prefix: str = "/v1",
@@ -394,7 +395,7 @@ def api_patch(
         _translate_transport_errors(url),
         httpx.Client(headers=headers, timeout=timeout, verify=verify_for_url(url)) as client,
     ):
-        resp = client.patch(url, json=json)
+        resp = client.patch(url, json=json, params=params)
         resp.raise_for_status()
         if toast:
             st.toast(toast, icon="✅")
@@ -403,6 +404,7 @@ def api_patch(
 
 def api_delete(
     path: str,
+    params: dict | None = None,
     toast: str | None = None,
     timeout: int = 10,
     api_prefix: str = "/v1",
@@ -415,7 +417,7 @@ def api_delete(
         _translate_transport_errors(url),
         httpx.Client(headers=headers, timeout=timeout, verify=verify_for_url(url)) as client,
     ):
-        resp = client.delete(url)
+        resp = client.delete(url, params=params)
         resp.raise_for_status()
         if toast:
             st.toast(toast, icon="✅")

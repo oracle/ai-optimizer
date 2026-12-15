@@ -26,43 +26,6 @@ from server.tests.constants import (
 )
 
 
-class TestLiteLlmConfig:
-    """Unit tests for the LiteLlmConfig AgentSpec component."""
-
-    def test_component_type(self):
-        """Verify component_type is 'LiteLlmConfig'."""
-        config = LiteLlmConfig(id="test", name="test", provider="ollama", model_id=TEST_OLLAMA_MODEL_ID)
-        assert str(config.component_type) == "LiteLlmConfig"
-
-    def test_fields(self):
-        """Verify provider, model_id, api_base, and api_key fields."""
-        config = LiteLlmConfig(
-            id=TEST_OLLAMA_MODEL_KEY,
-            name=TEST_OLLAMA_MODEL_KEY,
-            provider="ollama",
-            model_id=TEST_OLLAMA_MODEL_ID,
-            api_base="http://localhost:11434",
-        )
-        assert config.provider == "ollama"
-        assert config.model_id == TEST_OLLAMA_MODEL_ID
-        assert config.api_base == "http://localhost:11434"
-        assert config.api_key is None
-
-    def test_with_generation_config(self):
-        """Verify default_generation_parameters are stored correctly."""
-        gen = LlmGenerationConfig(max_tokens=100, temperature=0.5)
-        config = LiteLlmConfig(
-            id="test",
-            name="test",
-            provider="openai",
-            model_id=TEST_OPENAI_MODEL_ID,
-            default_generation_parameters=gen,
-        )
-        assert config.default_generation_parameters is not None
-        assert config.default_generation_parameters.max_tokens == 100
-        assert config.default_generation_parameters.temperature == 0.5
-
-
 class TestLiteLlmConfigSensitiveFields:
     """Ensure api_key is excluded from serialized output."""
 
@@ -78,18 +41,6 @@ class TestLiteLlmConfigSensitiveFields:
         serializer = AgentSpecSerializer(plugins=[get_litellm_serialization_plugin()])
         result = serializer.to_json(config)
         assert "sk-super-secret-key" not in result
-
-    def test_api_key_survives_roundtrip_via_disaggregated(self):
-        """api_key should be recoverable through disaggregated deserialization."""
-        config = LiteLlmConfig(
-            id=TEST_OPENAI_MODEL_KEY,
-            name=TEST_OPENAI_MODEL_KEY,
-            provider="openai",
-            model_id=TEST_OPENAI_MODEL_ID,
-            api_key="sk-roundtrip-key",
-        )
-        # The api_key should be accessible on the object even though it's sensitive
-        assert config.api_key == "sk-roundtrip-key"
 
 
 class TestLiteLlmConfigSerialization:

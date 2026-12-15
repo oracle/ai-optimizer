@@ -21,6 +21,13 @@ global:
 
 # -- API Server configuration
 server:
+%{ if memory_oci_scope != "" ~}
+  agentMemory:
+    oci:
+      databaseScope: ${jsonencode(memory_oci_scope)}
+      runtimeSecret: ai-optimizer-memory-runtime-${label}
+      databaseSecret: ai-optimizer-memory-setup-${label}
+%{ endif ~}
   serviceAccount:
     create: true
     name: "${label}-server"
@@ -51,6 +58,9 @@ server:
   ociConfig:
     oke: true
     region: "${oci_region}"
+  envSecret:
+    content:
+      AIO_GENAI_COMPARTMENT_ID: "${compartment_id}"
 
   # -- OpenTelemetry export to the in-cluster SigNoz collector.
   # Endpoint auto-populates from signoz.enabled below; otel must follow

@@ -556,6 +556,14 @@ def _process_testset_request(endpoint: Optional[str], api_params: dict, testset_
         if rejected:
             details = "\n".join(f"- **{r['filename']}**: {r['reason']}" for r in rejected)
             st.warning(f"Skipped {len(rejected)} file(s) during generation:\n\n{details}", icon="⚠️")
+        requested = response.get("requested_questions")
+        generated = response.get("generated_questions")
+        if isinstance(requested, int) and isinstance(generated, int) and generated < requested:
+            st.warning(
+                f"You requested {requested} Q&A records, but only {generated} valid records were generated. "
+                "Invalid model output was discarded.",
+                icon="⚠️",
+            )
         st.success(f"{len(state.runtime_testbed_qa)} Q&A Loaded.", icon="✅")
     except UnboundLocalError as ex:
         LOGGER.exception("Failed to load Tests: %s", ex)

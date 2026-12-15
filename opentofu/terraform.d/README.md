@@ -1,18 +1,25 @@
 # Project-local OCI provider
 
-OpenTofu uses `local.project/ai-optimizer/oci` for the resources that require fixes pending in the upstream OCI provider.
+OpenTofu resolves the `9-patched.1` pin for `local.project/ai-optimizer/oci` to
+`9.0.0-patched.1`. The [source patch](9.0.0-patched.1.patch) applies to upstream
+OCI provider commit `2e05bde70bf6bcd4d0820384e6baa860e3625d35` (v9.15.0) and
+contains three changes.
 
-Version `9.15.0-patched.1` was built from OCI provider commit `2e05bde70b` with fixes from:
+- Object Storage bucket cleanup before deletion from `b7403d8539`.
+- Imported certificate plan and lifecycle handling from `97a2cbc137`.
+- Identity Domains application deactivation before deletion, adapted from PR
+  #2469 to use App Status Changer.
 
-- `aa380753fb` from `2026-fixes`
-- `b7403d8539` and `a286bca197` from `2071-fixes`
-- `97a2cbc137` from `2671-fixes`
-- the current `2671-fixes` working-tree diagnostic for subject and SAN conflicts
-- `79510729ca4ff522d36fe0e461246807dd468be6` from PR `#2469`, using the App Status Changer API
+The main root uses this provider for the managed Object Storage bucket, the
+load balancer certificate, and the Optimizer and Agent Memory Identity Domains
+applications.
 
-Packages:
+| Package | SHA-256 |
+| --- | --- |
+| `darwin_arm64` | `c9de990b173087b5b798a5342f49bfde244611948761090959a5f6010a5723ea` |
+| `linux_amd64` | `efa5e298560b00b3e952b6e16603c592cf947378b27bd7b7947ed4380eac8213` |
 
-- `darwin_arm64`: `77352f95d15fc50131cb02b3efb47b0ebe738c18d4c2dca51c00fbeff1b79af1`
-- `linux_amd64`: `85137ad3eb4b727ff95d26d22c05bb1a9d196d08769fe4bd25ff3cf0f09856f9`
-
-The main root assigns the patched provider to `oci_objectstorage_bucket.bucket`, `oci_identity_domains_app.optimizer`, and `oci_certificates_management_certificate.lb_cert`.
+The archives were built with Go 1.27.5 using `CGO_ENABLED=0` and
+`go build -mod=vendor -buildvcs=false -trimpath -ldflags="-s -w"`
+for each platform. Each archive contains the executable
+`terraform-provider-oci_v9.0.0-patched.1` at its root.

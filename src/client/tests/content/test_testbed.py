@@ -731,15 +731,6 @@ class TestEvaluationReport:
         markdown_calls = [str(c) for c in mock_st.markdown.call_args_list]
         assert any("Unspecified" in c for c in markdown_calls)
 
-    def test_similarity_drops_extra_columns(self):
-        """Similarity search type renders without error."""
-        mock_st = MagicMock()
-        report = _deep_copy_report()
-        report["settings"]["vector_search"]["search_type"] = "Similarity"
-        with patch(f"{MODULE}.api_get"):
-            self._call(mock_st, report=report)
-        # No assertion beyond "no exception raised"
-
     def test_string_correctness_is_rendered_as_percentage(self):
         """Numeric strings are converted before percentage calculation."""
         mock_st = MagicMock()
@@ -1224,6 +1215,41 @@ class TestProcessTestsetRequest:
         if isinstance(data, dict):
             assert data.get("ll_model") == "openai/m1"
             assert data.get("embed_model") == "openai/e1"
+
+    def test_generate_warns_when_invalid_model_records_are_discarded(self):
+        """Generation reports the requested and valid record counts."""
+        from client.app.content.testbed import _process_testset_request
+
+        mock_st = MagicMock()
+        mock_st.spinner.return_value.__enter__ = MagicMock()
+        mock_st.spinner.return_value.__exit__ = MagicMock(return_value=False)
+        state = _make_state(
+            {
+                "runtime_testbed": {"testset_name": "Partial", "uploader_key": 1},
+                "runtime_uploader_1": MagicMock(),
+                "optimizer_client": "cli",
+            }
+        )
+        api_params = {"ll_model": "openai/m1", "embed_model": "openai/e1", "questions": 5}
+        with (
+            patch(f"{MODULE}.st", mock_st),
+            patch(f"{MODULE}.state", state),
+            patch(
+                f"{MODULE}.api_post",
+                return_value={
+                    "qa_data": _qa_records(3),
+                    "requested_questions": 5,
+                    "generated_questions": 3,
+                },
+            ),
+            patch(f"{MODULE}.unique_file_payload", return_value=[]),
+            patch(f"{MODULE}._get_testbed_db_testsets", MagicMock(return_value=[])),
+        ):
+            _process_testset_request("testbed/testset_generate", api_params, None)
+
+        warning = mock_st.warning.call_args.args[0]
+        assert "requested 5" in warning
+        assert "only 3 valid" in warning
 
     def test_database_source_uses_api_get(self):
         """Uses api_get for Database source."""

@@ -21,21 +21,15 @@ async def test_get_all_help_no_auth(app_client):
 
 
 @pytest.mark.unit
-async def test_get_all_help_returns_list(app_client, auth_headers):
-    """GET /v1/help returns a list matching the help_dict length."""
+async def test_get_all_help_returns_complete_list(app_client, auth_headers):
+    """GET /v1/help returns each help entry with the expected key and text."""
     resp = await app_client.get("/v1/help", headers=auth_headers)
     assert resp.status_code == 200
     body = resp.json()
     assert isinstance(body, list)
     assert len(body) == len(help_dict)
-
-
-@pytest.mark.unit
-async def test_get_all_help_keys_match_dict(app_client, auth_headers):
-    """Returned keys match help_dict keys exactly."""
-    resp = await app_client.get("/v1/help", headers=auth_headers)
-    returned_keys = {entry["key"] for entry in resp.json()}
-    assert returned_keys == set(help_dict.keys())
+    assert {entry["key"] for entry in body} == set(help_dict)
+    assert all(entry["text"] == help_dict[entry["key"]].strip() for entry in body)
 
 
 @pytest.mark.unit

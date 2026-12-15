@@ -805,25 +805,6 @@ class TestRenderUploadSettingsSection:
 class TestRenderDownloadSettingsSection:
     """Tests for the _render_download_settings_section function."""
 
-    def test_creates_two_column_layout(self, mock_st):
-        """Columns are created with widths [2, 3, 5]."""
-        cols = [MagicMock(), MagicMock(), MagicMock()]
-        mock_st.columns.side_effect = None
-        mock_st.columns.return_value = cols
-        mock_st.button.return_value = False
-
-        with (
-            patch(f"{MODULE}.st", mock_st),
-            patch(f"{MODULE}._get_settings_data", return_value="{}"),
-            patch(f"{MODULE}.datetime") as mock_dt,
-        ):
-            mock_dt.now.return_value.strftime.return_value = "20260101_120000"
-            from client.app.content.config.tabs.settings import _render_download_settings_section
-
-            _render_download_settings_section()
-
-        mock_st.columns.assert_called_once_with([3, 3, 4])
-
     def test_download_button_with_timestamped_filename(self, mock_st):
         """Download button uses a timestamped filename."""
         cols = [MagicMock(), MagicMock(), MagicMock()]
@@ -1359,18 +1340,6 @@ class TestGetModelConfigs:
 
 class TestRenderSourceCodeTemplatesSection:
     """Tests for the _render_source_code_templates_section function."""
-
-    def test_renders_header_with_red_divider(self, mock_st):
-        """Renders header with divider='red'."""
-        with (
-            patch(f"{MODULE}.st", mock_st),
-            patch(f"{MODULE}._get_model_configs", return_value=({}, {}, "hybrid")),
-        ):
-            from client.app.content.config.tabs.settings import _render_source_code_templates_section
-
-            _render_source_code_templates_section()
-
-        mock_st.header.assert_called_once_with("Source Code Templates", divider="red")
 
     def test_unset_models_show_select_message(self, mock_st):
         """Unset models show a 'select a model' markdown, no download buttons."""

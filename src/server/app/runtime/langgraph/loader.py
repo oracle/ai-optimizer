@@ -293,10 +293,13 @@ class LiteLlmAgentSpecLoader(LangGraphAgentSpecLoader, AgentSpecToLangGraphConve
                 model_kwargs["frequency_penalty"] = freq
             if pres is not None:
                 model_kwargs["presence_penalty"] = pres
+            generation_params = llm_config.default_generation_parameters
             return OracleChatLiteLLM(
                 model=model_key,
                 api_key=reveal(llm_config.api_key),
                 api_base=llm_config.api_base,
+                temperature=generation_params.temperature if generation_params else None,
+                top_p=generation_params.top_p if generation_params else None,
                 max_tokens=llm_config.max_tokens,
                 model_kwargs=model_kwargs,
                 # ``streaming=True`` makes ``_agenerate`` route through ``_astream`` when

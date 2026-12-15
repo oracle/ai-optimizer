@@ -222,7 +222,7 @@ class TestApiGet:
     def test_success(self):
         """Verify api_get returns parsed JSON on a 200 response."""
         resp = _resp(200, json_data={"key": "value"})
-        ctx, _ = _mock_client_ctx(response=resp)
+        ctx, client = _mock_client_ctx(response=resp)
         settings = _mock_settings()
         with (
             patch(f"{MODULE}.settings", settings),
@@ -251,7 +251,7 @@ class TestApiGet:
 
     def test_legacy_client_header_is_removed(self):
         resp = _resp(200, json_data={})
-        ctx, _ = _mock_client_ctx(response=resp)
+        ctx, client = _mock_client_ctx(response=resp)
         settings = _mock_settings()
         with (
             patch(f"{MODULE}.settings", settings),
@@ -476,7 +476,7 @@ class TestApiPatch:
     def test_success(self):
         """Verify api_patch returns parsed JSON on a 200 response."""
         resp = _resp(200, json_data={"updated": True})
-        ctx, _ = _mock_client_ctx(response=resp)
+        ctx, client = _mock_client_ctx(response=resp)
         settings = _mock_settings()
         with (
             patch(f"{MODULE}.settings", settings),
@@ -484,8 +484,13 @@ class TestApiPatch:
         ):
             from client.app.core.api import api_patch
 
-            result = api_patch("items/1", json={"field": "val"})
+            result = api_patch("items/1", json={"field": "val"}, params={"store": "memory"})
         assert result == {"updated": True}
+        client.patch.assert_called_once_with(
+            "https://localhost:8000/v1/items/1",
+            json={"field": "val"},
+            params={"store": "memory"},
+        )
 
     def test_204_returns_none(self):
         """Verify api_patch returns None on a 204 No Content response."""
@@ -528,7 +533,7 @@ class TestApiDelete:
     def test_success(self):
         """Verify api_delete completes without error on a 204 response."""
         resp = _resp(204, content=b"")
-        ctx, _ = _mock_client_ctx(response=resp)
+        ctx, client = _mock_client_ctx(response=resp)
         settings = _mock_settings()
         with (
             patch(f"{MODULE}.settings", settings),
@@ -536,7 +541,11 @@ class TestApiDelete:
         ):
             from client.app.core.api import api_delete
 
-            api_delete("items/1")
+            api_delete("items/1", params={"store": "memory"})
+        client.delete.assert_called_once_with(
+            "https://localhost:8000/v1/items/1",
+            params={"store": "memory"},
+        )
 
     def test_http_error_raised(self):
         """Verify api_delete raises HTTPStatusError on a 500 response."""

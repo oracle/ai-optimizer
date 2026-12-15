@@ -20,6 +20,7 @@ from server.app.api.v1.schemas.chat import TokenUsage
 from server.app.mcp.prompts.registry import require_factory_text
 from server.app.runtime.common import (
     CLASSIFIER_PROMPT_NAME,
+    INCOMPLETE_FINISH_REASONS,
     SYNTHESIS_PROMPT_NAME,
     ClassifierDecision,
     Route,
@@ -71,18 +72,24 @@ class CombinedSession:
         self.last_metadata = SessionMetadata()
 
     async def _handle_both_results(
-        self, query: str, vs_answer: str, nl2sql_answer: str
+        self,
+        query: str,
+        vs_answer: str,
+        nl2sql_answer: str,
+        memory_context: str = "",
     ) -> tuple[str, Optional[TokenUsage]]:
         """Post-process the 'both' route: check grade_relevant, optionally synthesize."""
         vs_relevant = self.vs_session.last_metadata.grade_relevant
         synth_tu = None
+        persistable = self.last_metadata.persistable and self.nl2sql_session.last_metadata.persistable
         self.last_metadata = self.vs_session.last_metadata.model_copy()
+        self.last_metadata.persistable &= persistable
         self.last_metadata.sql_metadata = self.nl2sql_session.last_metadata.sql_metadata
         outcome = self.vs_session.last_metadata.grade_outcome
         if vs_relevant == "no" or (outcome is not None and outcome.status == "error"):
             answer = nl2sql_answer
         else:
-            answer, synth_tu = await self.synthesize(query, vs_answer, nl2sql_answer)
+            answer, synth_tu = await self.synthesize(query, vs_answer, nl2sql_answer, memory_context=memory_context)
         return answer, synth_tu
 
     async def _ainvoke_text(
@@ -102,6 +109,8 @@ class CombinedSession:
             model_kwargs=self._model_kwargs,
         )
         result = await llm.ainvoke([HumanMessage(content=prompt)])
+        if result.response_metadata.get("finish_reason") in INCOMPLETE_FINISH_REASONS:
+            self.last_metadata.persistable = False
         text = extract_response_text(result.content)
         usage_metadata = result.usage_metadata if isinstance(result, AIMessage) else None
         return text, usage_metadata_to_token_usage(usage_metadata)
@@ -112,6 +121,7 @@ class CombinedSession:
         try:
             text, usage = await self._ainvoke_text(prompt, temperature=0.0, max_tokens=10)
         except Exception:
+            self.last_metadata.persistable = False
             LOGGER.exception("Classification failed, defaulting to %s", ClassifierDecision.BOTH)
             return ClassifierDecision.BOTH, None
         try:
@@ -125,6 +135,7 @@ class CombinedSession:
         query: str,
         vs_answer: str,
         nl2sql_answer: str,
+        memory_context: str = "",
     ) -> tuple[str, Optional[TokenUsage]]:
         """Synthesize answers from both sources into a single response."""
         prompt = self._synthesis_template.format(
@@ -133,9 +144,12 @@ class CombinedSession:
             sql_answer=nl2sql_answer,
             search_answer=vs_answer,
         )
+        if memory_context:
+            prompt = f"{prompt}\n\n{memory_context}"
         try:
             return await self._ainvoke_text(prompt)
         except Exception:
+            self.last_metadata.persistable = False
             LOGGER.exception("Synthesis failed, returning concatenated answers")
             return f"Database result:\n{nl2sql_answer}\n\nDocument result:\n{vs_answer}", None
 
@@ -145,30 +159,38 @@ class CombinedSession:
         thread_id: str,
         history_text: str = "",
         history_messages: Optional[list] = None,
+        memory_context: str = "",
     ) -> str:
         """Route and execute the query."""
-        route, classifier_tu = await self.classify(query)
         self.last_metadata = SessionMetadata()
+        route, classifier_tu = await self.classify(query)
         history_messages = history_messages or []
 
         if route == ClassifierDecision.VECSEARCH:
-            answer = await self.vs_session.execute(query, thread_id, history_text=history_text)
+            answer = await self.vs_session.execute(
+                query, thread_id, history_text=history_text, memory_context=memory_context
+            )
+            persistable = self.last_metadata.persistable
             self.last_metadata = self.vs_session.last_metadata.model_copy()
+            self.last_metadata.persistable &= persistable
             combined_tu = _sum_token_usage(self.last_metadata.token_usage, classifier_tu)
             if combined_tu:
                 self.last_metadata.token_usage = combined_tu
         elif route == ClassifierDecision.NL2SQL:
             answer = await self.nl2sql_session.chat(query, history_messages=history_messages)
+            self.last_metadata.persistable &= self.nl2sql_session.last_metadata.persistable
             self.last_metadata.sql_metadata = self.nl2sql_session.last_metadata.sql_metadata
             combined_tu = _sum_token_usage(self.nl2sql_session.last_metadata.token_usage, classifier_tu)
             if combined_tu:
                 self.last_metadata.token_usage = combined_tu
         else:
             vs_answer, nl2sql_answer = await asyncio.gather(
-                self.vs_session.execute(query, thread_id, history_text=history_text),
+                self.vs_session.execute(query, thread_id, history_text=history_text, memory_context=memory_context),
                 self.nl2sql_session.chat(query, history_messages=history_messages),
             )
-            answer, synth_tu = await self._handle_both_results(query, vs_answer, nl2sql_answer)
+            answer, synth_tu = await self._handle_both_results(
+                query, vs_answer, nl2sql_answer, memory_context=memory_context
+            )
             combined_tu = _sum_token_usage(
                 classifier_tu,
                 self.vs_session.last_metadata.token_usage,
@@ -187,31 +209,38 @@ class CombinedSession:
         history_text: str,
         history_messages: list,
         queue: asyncio.Queue,
-        stream_flow: Callable[..., Awaitable[None]],
-        stream_agent: Callable[..., Awaitable[None]],
-    ) -> None:
+        stream_flow: Callable[..., Awaitable[str]],
+        stream_agent: Callable[..., Awaitable[str]],
+        memory_context: str = "",
+    ) -> str:
         """Route and execute with streaming, pushing events to *queue*."""
-        route, classifier_tu = await self.classify(query)
         self.last_metadata = SessionMetadata()
+        route, classifier_tu = await self.classify(query)
 
         if classifier_tu:
             await queue.put({"type": "_token_usage", **classifier_tu.model_dump()})
 
         if route == ClassifierDecision.VECSEARCH:
-            await stream_flow(self.vs_session, Route.VECSEARCH, query, thread_id, queue, history_text)
+            flow_args = (self.vs_session, Route.VECSEARCH, query, thread_id, queue, history_text)
+            answer = await stream_flow(*flow_args, memory_context) if memory_context else await stream_flow(*flow_args)
+            persistable = self.last_metadata.persistable
             self.last_metadata = self.vs_session.last_metadata.model_copy()
+            self.last_metadata.persistable &= persistable
         elif route == ClassifierDecision.NL2SQL:
-            await stream_agent(self.nl2sql_session, history_messages, query, queue)
+            answer = await stream_agent(self.nl2sql_session, history_messages, query, queue)
+            self.last_metadata.persistable &= self.nl2sql_session.last_metadata.persistable
             self.last_metadata.sql_metadata = self.nl2sql_session.last_metadata.sql_metadata
         else:
             # Synthesis requires both branches' answers, so we can't stream tokens
             # before the synthesis. Run the branches in parallel and emit the
             # synthesized answer as a single stream event below.
             vs_answer, nl2sql_answer = await asyncio.gather(
-                self.vs_session.execute(query, thread_id, history_text=history_text),
+                self.vs_session.execute(query, thread_id, history_text=history_text, memory_context=memory_context),
                 self.nl2sql_session.chat(query, history_messages=history_messages),
             )
-            answer, synth_tu = await self._handle_both_results(query, vs_answer, nl2sql_answer)
+            answer, synth_tu = await self._handle_both_results(
+                query, vs_answer, nl2sql_answer, memory_context=memory_context
+            )
             await queue.put({"type": "stream", "content": answer})
 
             for tu in (
@@ -221,3 +250,5 @@ class CombinedSession:
             ):
                 if tu:
                     await queue.put({"type": "_token_usage", **tu.model_dump()})
+
+        return answer

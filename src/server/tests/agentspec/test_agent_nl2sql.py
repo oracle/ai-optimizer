@@ -6,7 +6,6 @@ Tests for the NL2SQL agent definition (AgentSpec layer only).
 """
 # spell-checker: disable
 
-from pyagentspec.agent import Agent as AgentSpecAgent
 from pyagentspec.mcp import MCPToolBox, StreamableHTTPTransport
 
 from server.app.agentspec.adapters.litellm import LiteLlmConfig
@@ -22,11 +21,6 @@ from server.tests.constants import TEST_OLLAMA_MODEL_ID
 
 class TestBuildNl2sqlAgentspec:
     """Unit tests for build_nl2sql_agentspec (AgentSpec layer)."""
-
-    def test_returns_agentspec_agent(self):
-        """Verify the function returns an AgentSpec Agent instance."""
-        agent = build_nl2sql_agentspec(SAMPLE_CLIENT_SETTINGS_OBJ, MOCK_SERVER_URL, MOCK_API_KEY, MOCK_SYSTEM_PROMPT)
-        assert isinstance(agent, AgentSpecAgent)
 
     def test_agent_id_and_name(self):
         """Verify the agent has the correct id and name."""

@@ -8,9 +8,10 @@ resource "oci_load_balancer_backend_set" "client_lb_backend_set" {
   name             = format("%s-client-lbbs", var.label_prefix)
   policy           = "LEAST_CONNECTIONS"
   health_checker {
-    port     = local.streamlit_client_port
-    protocol = "HTTPS"
-    url_path = "/_stcore/health"
+    port                = local.streamlit_client_port
+    protocol            = "HTTP"
+    is_force_plain_text = false
+    url_path            = "/_stcore/health"
   }
   ssl_configuration {
     verify_peer_certificate = false
@@ -22,12 +23,23 @@ resource "oci_load_balancer_backend_set" "server_lb_backend_set" {
   name             = format("%s-server-lbbs", var.label_prefix)
   policy           = "LEAST_CONNECTIONS"
   health_checker {
-    port     = local.fastapi_server_port
-    protocol = "HTTPS"
-    url_path = "/v1/liveness"
+    port                = local.fastapi_server_port
+    protocol            = "HTTP"
+    is_force_plain_text = false
+    url_path            = "/v1/liveness"
   }
   ssl_configuration {
     verify_peer_certificate = false
+  }
+}
+
+resource "oci_load_balancer_rule_set" "client_headers" {
+  load_balancer_id = var.lb_id
+  name             = format("%s_client_headers", var.label_prefix)
+
+  items {
+    action                       = "HTTP_HEADER"
+    http_large_header_size_in_kb = 16
   }
 }
 
@@ -37,6 +49,7 @@ resource "oci_load_balancer_listener" "client_https_lb_listener" {
   default_backend_set_name = oci_load_balancer_backend_set.client_lb_backend_set.name
   port                     = var.lb_client_https_port
   protocol                 = "HTTP"
+  rule_set_names           = [oci_load_balancer_rule_set.client_headers.name]
   ssl_configuration {
     certificate_ids         = [var.lb_certificate_ocid]
     verify_peer_certificate = false
@@ -94,6 +107,9 @@ resource "oci_core_instance" "instance" {
     source_type             = "image"
     source_id               = data.oci_core_images.images.images[0].id
     boot_volume_size_in_gbs = 100
+  }
+  instance_options {
+    are_legacy_imds_endpoints_disabled = true
   }
   agent_config {
     are_all_plugins_disabled = false

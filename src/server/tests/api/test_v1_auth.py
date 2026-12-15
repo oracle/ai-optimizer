@@ -1,6 +1,7 @@
 """Authentication API tests."""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -127,3 +128,48 @@ async def test_admin_database_mapping_endpoint_is_not_exposed(app_client, auth_h
     )
 
     assert response.status_code == 404
+
+
+async def test_oidc_admin_can_grant_admin_role(app_client, auth_headers, monkeypatch):
+    user_id = UUID("5b714e2f-69ea-46b0-834c-dff4d8c3e708")
+    user = SimpleNamespace(
+        user_id=user_id,
+        username="member",
+        auth_source="oidc",
+        database_username=None,
+        display_name="Member",
+        email="member@example.test",
+        role="admin",
+        status="active",
+    )
+    update = AsyncMock(return_value=user)
+    monkeypatch.setattr("server.app.auth.router.settings", SimpleNamespace(auth_mode="oidc"))
+    monkeypatch.setattr("server.app.auth.router.repository.set_oidc_user_role", update)
+
+    response = await app_client.put(
+        f"/v1/users/{user_id}/role",
+        headers=auth_headers,
+        json={"role": "admin"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "admin"
+    update.assert_awaited_once_with(_principal().user_id, user_id, "admin")
+
+
+async def test_oidc_last_admin_conflict_is_reported(app_client, auth_headers, monkeypatch):
+    user_id = UUID("f4304c28-4bf6-5e7d-a284-33cc0a5a6c01")
+    monkeypatch.setattr("server.app.auth.router.settings", SimpleNamespace(auth_mode="oidc"))
+    monkeypatch.setattr(
+        "server.app.auth.router.repository.set_oidc_user_role",
+        AsyncMock(side_effect=ValueError("The last active Admin cannot be revoked")),
+    )
+
+    response = await app_client.put(
+        f"/v1/users/{user_id}/role",
+        headers=auth_headers,
+        json={"role": "member"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "The last active Admin cannot be revoked"

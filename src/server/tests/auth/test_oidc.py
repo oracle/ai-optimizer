@@ -176,6 +176,28 @@ async def test_oidc_authenticator_accepts_valid_signed_access_token(monkeypatch,
     resolve_user.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("group_claim", "expected_group", "diagnostic"),
+    [
+        ({}, "Memory Test", "present=False expected_group_member=False"),
+        ({"group": ["Other Group"]}, "Memory Test", "present=True expected_group_member=False"),
+        ({"group": ["MEMORY TEST"]}, "Memory Test", "present=True expected_group_member=True"),
+        ({"group": ["MEMORY TEST"]}, None, None),
+    ],
+)
+async def test_oidc_diagnostic_reports_only_group_booleans(
+    monkeypatch, signing_key, caplog, group_claim, expected_group, diagnostic
+):
+    authenticator, _ = _real_jwt_authenticator(monkeypatch, signing_key.public_key())
+    monkeypatch.setattr(oidc.settings, "oidc_group_diagnostic", expected_group)
+    token = oidc.jwt.encode(_token_claims(**group_claim), signing_key, algorithm="RS256", headers={"kid": "current"})
+
+    with caplog.at_level("INFO", logger=oidc.__name__):
+        await authenticator.authenticate(RequestCredential(kind="bearer", value=token))
+
+    assert caplog.messages == ([f"OIDC group diagnostic {diagnostic}"] if diagnostic else [])
+
+
 async def test_oidc_authenticator_rejects_token_signed_by_untrusted_key(
     monkeypatch,
     signing_key,

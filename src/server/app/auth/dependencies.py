@@ -50,7 +50,7 @@ async def require_authenticated(
 
 
 async def require_admin(context: AuthContext = Depends(require_authenticated)) -> AuthContext:
-    """Require the reserved administrator role."""
+    """Require the administrator role."""
     if "admin" not in context.principal.roles:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator role required")
     return context

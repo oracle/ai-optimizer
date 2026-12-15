@@ -135,6 +135,11 @@ def configure_logging(log_level: str | None = None) -> None:
                     "level": "INFO",
                     "propagate": False,
                 },
+                "oracleagentmemory": {
+                    "handlers": ["console"],
+                    "level": "DEBUG" if debug else "INFO",
+                    "propagate": False,
+                },
                 "py.warnings": {
                     "handlers": ["console"],
                     "level": "DEBUG" if debug else "ERROR",

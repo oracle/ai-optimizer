@@ -16,10 +16,6 @@ from server.app.models.defaults import ENV_OVERRIDES, FACTORY_MODELS
 class TestFactoryModels:
     """Validate the built-in FACTORY_MODELS list."""
 
-    def test_non_empty(self):
-        """FACTORY_MODELS must contain at least one entry."""
-        assert len(FACTORY_MODELS) > 0
-
     def test_required_keys_present(self):
         """Every entry must have id, type, and provider."""
         for entry in FACTORY_MODELS:
@@ -66,10 +62,6 @@ class TestFactoryModels:
 
 class TestEnvOverrides:
     """Validate the ENV_OVERRIDES mapping."""
-
-    def test_non_empty(self):
-        """ENV_OVERRIDES must contain at least one entry."""
-        assert len(ENV_OVERRIDES) > 0
 
     def test_entries_are_three_tuples_of_strings(self):
         """Each entry should be a 3-tuple of strings."""

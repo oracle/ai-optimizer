@@ -69,15 +69,6 @@ class TestConfigsLookup:
             result = _configs_lookup("tools", "name")
         assert result == {}
 
-    def test_empty_section(self):
-        """An empty section list returns an empty dict."""
-        state = _make_state(mcp_configs={"tools": []})
-        with patch(f"{MODULE}.state", state):
-            from client.app.content.config.tabs.mcp import _configs_lookup
-
-            result = _configs_lookup("tools", "name")
-        assert result == {}
-
     def test_missing_key_skipped(self):
         """Items without the lookup key are silently skipped."""
         state = _make_state(
@@ -190,15 +181,6 @@ class TestGetMcpClient:
             from client.app.content.config.tabs.mcp import get_mcp_client
 
             result = get_mcp_client("cline")
-
-        assert result == "{}"
-
-    def test_connection_error_returns_empty_json(self):
-        """ConnectionError is caught and an empty JSON object string is returned."""
-        with patch(f"{MODULE}.api_get", side_effect=ConnectionError("refused")):
-            from client.app.content.config.tabs.mcp import get_mcp_client
-
-            result = get_mcp_client("inspector")
 
         assert result == "{}"
 

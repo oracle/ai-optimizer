@@ -43,6 +43,17 @@ spec:
                   key: {{ default "password" .Values.server.database.privAuthn.passwordKey }}
                   optional: true
             {{- include "ai-optimizer.server.database.authn" . | nindent 12 }}
+            {{- $memory := .Values.server.agentMemory.oci | default dict }}
+            {{- if $memory.databaseSecret }}
+            {{- include "ai-optimizer.server.agentMemory.runtimeEnv" . | nindent 12 }}
+            {{- range $var, $key := dict "AIO_MEMORY_OCI_DB_APP_ID" "appId" "AIO_MEMORY_OCI_DB_CLIENT_ID" "clientId" "AIO_MEMORY_OCI_DB_CLIENT_SECRET" "clientSecret" }}
+            - name: {{ $var }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $memory.databaseSecret | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
             {{- if eq (include "ai-optimizer.server.database.isADBS" .) "true" }}
             - name: AIO_DB_WALLET_PASSWORD
               valueFrom:

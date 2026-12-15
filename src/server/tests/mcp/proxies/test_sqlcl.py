@@ -26,6 +26,13 @@ from server.app.database.schemas import DatabaseConfig
 from server.app.mcp.proxies import sqlcl
 
 
+@pytest.fixture(autouse=True)
+def _isolate_saved_connection_aliases(monkeypatch):
+    monkeypatch.setattr(sqlcl, "_saved_connection_aliases", set())
+    monkeypatch.setattr(sqlcl, "_stored_connection_aliases", set())
+    monkeypatch.setattr(sqlcl, "_sqlcl_call_state", sqlcl._SQLclCallState())
+
+
 class _DummyClient:
     """Async client stub returning configurable resources."""
 
@@ -131,7 +138,7 @@ async def test_create_connection_store_success(monkeypatch):
 
     monkeypatch.setattr(sqlcl.asyncio, "wait_for", AsyncMock(side_effect=_passthrough))
 
-    await sqlcl._create_connection_store(
+    created = await sqlcl._create_connection_store(
         sqlcl_binary="/usr/bin/sql",
         alias="TEST",
         username="scott",
@@ -151,6 +158,7 @@ async def test_create_connection_store_success(monkeypatch):
     assert "-home" in exec_args
     assert str(sqlcl._DBTOOLS_HOME) in exec_args
     assert not dummy_proc.killed
+    assert created is True
 
 
 async def test_create_connection_store_special_chars(monkeypatch):
@@ -276,7 +284,7 @@ async def test_create_connection_store_timeout(monkeypatch, caplog):
 
     monkeypatch.setattr(sqlcl.asyncio, "wait_for", AsyncMock(side_effect=_raise_timeout))
 
-    await sqlcl._create_connection_store(
+    created = await sqlcl._create_connection_store(
         sqlcl_binary="/usr/bin/sql",
         alias="TEST",
         username="scott",
@@ -288,6 +296,7 @@ async def test_create_connection_store_timeout(monkeypatch, caplog):
 
     assert dummy_proc.killed is True
     assert "Timed out creating connection store" in caplog.text
+    assert created is False
 
 
 @pytest.fixture
@@ -378,6 +387,7 @@ async def test_register_sqlcl_proxy_success(reset_sqlcl_provider, monkeypatch):
 
     async def _fake_store(**kwargs):
         store_calls.append(kwargs)
+        return True
 
     monkeypatch.setattr(sqlcl, "_create_connection_store", _fake_store)
 
@@ -429,6 +439,24 @@ async def test_register_sqlcl_proxy_success(reset_sqlcl_provider, monkeypatch):
     assert len(mcp.providers) == provider_count
 
 
+async def test_register_sqlcl_proxy_can_defer_saved_connections(reset_sqlcl_provider, monkeypatch):
+    monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
+    monkeypatch.setattr(sqlcl, "_clear_connection_store", MagicMock())
+    create = AsyncMock(return_value=True)
+    monkeypatch.setattr(sqlcl, "_create_connection_store", create)
+    monkeypatch.setattr(sqlcl, "_preflight_check", AsyncMock(return_value=True))
+    monkeypatch.setattr(sqlcl, "_mount_sqlcl_proxy", AsyncMock(return_value=(MagicMock(), MagicMock())))
+    settings.database_configs = [
+        DatabaseConfig(alias="APP", username="scott", password=SecretStr("tiger"), dsn="db"),
+    ]
+
+    result = await sqlcl.register_sqlcl_proxy(prepare_connections=False)
+
+    assert result is not None
+    create.assert_not_awaited()
+    assert sqlcl._saved_connection_aliases == set()
+
+
 async def test_register_sqlcl_proxy_store_error(reset_sqlcl_provider, monkeypatch, caplog):
     """register_sqlcl_proxy logs errors from connection store creation."""
     monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
@@ -457,7 +485,7 @@ async def test_ensure_sqlcl_saved_connection_recreates_alias(monkeypatch):
     """ensure_sqlcl_saved_connection recreates one saved alias from live settings."""
     sqlcl_binary = "/usr/bin/sql"
     monkeypatch.setattr(sqlcl.shutil, "which", lambda name: sqlcl_binary)
-    create_mock = AsyncMock()
+    create_mock = AsyncMock(return_value=True)
     refresh_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(sqlcl, "_create_connection_store", create_mock)
     monkeypatch.setattr(sqlcl, "_refresh_sqlcl_proxy_unlocked", refresh_mock)
@@ -487,7 +515,7 @@ async def test_ensure_sqlcl_saved_connection_recreates_alias(monkeypatch):
     assert call["dsn"] == "db"
     assert call["env"]["TNS_ADMIN"] == "/tmp/custom"
     assert call["dbtools_home"] == sqlcl._DBTOOLS_HOME
-    refresh_mock.assert_awaited_once()
+    refresh_mock.assert_awaited_once_with(prepare_connections=False, reset_store=False)
 
 
 async def test_ensure_sqlcl_saved_connection_returns_false_when_alias_unknown(monkeypatch):
@@ -505,7 +533,7 @@ async def test_ensure_sqlcl_saved_connection_returns_false_when_alias_unknown(mo
 
 async def test_ensure_sqlcl_saved_connection_restores_core_and_managed_aliases(monkeypatch):
     monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
-    create_mock = AsyncMock()
+    create_mock = AsyncMock(return_value=True)
     refresh_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(sqlcl, "_create_connection_store", create_mock)
     monkeypatch.setattr(sqlcl, "_refresh_sqlcl_proxy_unlocked", refresh_mock)
@@ -524,6 +552,49 @@ async def test_ensure_sqlcl_saved_connection_restores_core_and_managed_aliases(m
     assert await sqlcl.ensure_sqlcl_saved_connection("MANAGED") is True
     assert {call.kwargs["alias"] for call in create_mock.await_args_list} == {"CORE", "MANAGED"}
     assert refresh_mock.await_count == 2
+    assert all(
+        call.kwargs == {"prepare_connections": False, "reset_store": False} for call in refresh_mock.await_args_list
+    )
+
+
+async def test_ensure_sqlcl_saved_connection_coalesces_repeated_requests(monkeypatch):
+    monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
+    create_mock = AsyncMock(return_value=True)
+
+    async def _refresh(**_kwargs):
+        sqlcl._saved_connection_aliases.update(sqlcl._stored_connection_aliases)
+        return True
+
+    refresh_mock = AsyncMock(side_effect=_refresh)
+    monkeypatch.setattr(sqlcl, "_create_connection_store", create_mock)
+    monkeypatch.setattr(sqlcl, "_refresh_sqlcl_proxy_unlocked", refresh_mock)
+    settings.database_configs = [
+        DatabaseConfig(alias="APP", username="scott", password=SecretStr("tiger"), dsn="db"),
+    ]
+
+    assert await sqlcl.ensure_sqlcl_saved_connection("APP") is True
+    assert await sqlcl.ensure_sqlcl_saved_connection("app") is True
+
+    create_mock.assert_awaited_once()
+    refresh_mock.assert_awaited_once()
+
+
+async def test_warm_sqlcl_connections_materializes_complete_aliases(monkeypatch):
+    monkeypatch.setattr(sqlcl.shutil, "which", lambda name: "/usr/bin/sql")
+    create = AsyncMock(return_value=True)
+    refresh = AsyncMock(return_value=True)
+    monkeypatch.setattr(sqlcl, "_create_connection_store", create)
+    monkeypatch.setattr(sqlcl, "_refresh_sqlcl_proxy_unlocked", refresh)
+    settings.database_configs = [
+        DatabaseConfig(alias="APP", username="scott", password=SecretStr("tiger"), dsn="db"),
+        DatabaseConfig(alias="INCOMPLETE", username="scott", dsn="db"),
+        DatabaseConfig(alias="MANAGED", username="member", password=SecretStr("secret"), dsn="db"),
+    ]
+
+    await sqlcl.warm_sqlcl_connections()
+
+    assert [call.kwargs["alias"] for call in create.await_args_list] == ["APP", "MANAGED"]
+    refresh.assert_awaited_once_with(prepare_connections=False, reset_store=False)
 
 
 async def test_register_sqlcl_proxy_creation_failure(reset_sqlcl_provider, monkeypatch, caplog):
@@ -819,7 +890,8 @@ async def test_refresh_sqlcl_proxy_closes_old_and_mounts_new(reset_sqlcl_provide
     new_delegate = MagicMock(spec=ProxyProvider)
     sqlcl._sqlcl_provider.replace(old_transport, old_delegate)
 
-    async def _fake_unlocked():
+    async def _fake_unlocked(**kwargs):
+        assert kwargs == {"prepare_connections": True, "reset_store": True}
         return (new_transport, new_delegate)
 
     monkeypatch.setattr(sqlcl, "_register_sqlcl_proxy_unlocked", _fake_unlocked)
@@ -834,13 +906,67 @@ async def test_refresh_sqlcl_proxy_closes_old_and_mounts_new(reset_sqlcl_provide
     assert settings.nl2sql_available is True
 
 
+async def test_proxy_replacement_waits_for_active_sqlcl_calls(reset_sqlcl_provider):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    old_transport = MagicMock(close=AsyncMock())
+    sqlcl._sqlcl_provider.replace(old_transport, MagicMock(spec=ProxyProvider))
+    new_transport = MagicMock(close=AsyncMock())
+    new_delegate = MagicMock(spec=ProxyProvider)
+
+    async def _active_call():
+        async with sqlcl._track_sqlcl_call():
+            entered.set()
+            await release.wait()
+
+    call_task = asyncio.create_task(_active_call())
+    await entered.wait()
+    replace_task = asyncio.create_task(sqlcl._replace_active_unlocked((new_transport, new_delegate)))
+    await asyncio.sleep(0)
+
+    assert sqlcl._sqlcl_call_state.refresh_pending is True
+    assert replace_task.done() is False
+    old_transport.close.assert_not_awaited()
+
+    release.set()
+    await call_task
+    await replace_task
+
+    old_transport.close.assert_awaited_once_with()
+    assert sqlcl._sqlcl_provider.transport is new_transport
+
+
+async def test_cancelled_proxy_replacement_reopens_the_call_gate(reset_sqlcl_provider):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _active_call():
+        async with sqlcl._track_sqlcl_call():
+            entered.set()
+            await release.wait()
+
+    call_task = asyncio.create_task(_active_call())
+    await entered.wait()
+    replace_task = asyncio.create_task(sqlcl._replace_active_unlocked((MagicMock(), MagicMock())))
+    await asyncio.sleep(0)
+    assert sqlcl._sqlcl_call_state.refresh_pending is True
+
+    replace_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await replace_task
+
+    assert sqlcl._sqlcl_call_state.refresh_pending is False
+    release.set()
+    await call_task
+
+
 async def test_refresh_sqlcl_proxy_handles_register_failure(reset_sqlcl_provider, monkeypatch, caplog):
     """A failed rebuild leaves state cleared and nl2sql_available False, but never raises."""
     caplog.set_level("ERROR")
     old_transport = MagicMock(close=AsyncMock())
     sqlcl._sqlcl_provider.replace(old_transport, MagicMock(spec=ProxyProvider))
 
-    async def _boom():
+    async def _boom(**_kwargs):
         raise RuntimeError("register boom")
 
     monkeypatch.setattr(sqlcl, "_register_sqlcl_proxy_unlocked", _boom)
@@ -860,7 +986,7 @@ async def test_refresh_sqlcl_proxy_unlocked_returns_none(reset_sqlcl_provider, m
     old_transport = MagicMock(close=AsyncMock())
     sqlcl._sqlcl_provider.replace(old_transport, MagicMock(spec=ProxyProvider))
 
-    async def _none():
+    async def _none(**_kwargs):
         return None
 
     monkeypatch.setattr(sqlcl, "_register_sqlcl_proxy_unlocked", _none)
@@ -879,7 +1005,8 @@ async def test_refresh_sqlcl_proxy_serializes_concurrent_calls(reset_sqlcl_provi
     overlap = {"max_inflight": 0, "inflight": 0}
     gate = asyncio.Event()
 
-    async def _slow_register():
+    async def _slow_register(**kwargs):
+        assert kwargs == {"prepare_connections": True, "reset_store": True}
         overlap["inflight"] += 1
         overlap["max_inflight"] = max(overlap["max_inflight"], overlap["inflight"])
         # First call blocks until released; second should not start meanwhile
@@ -1035,6 +1162,7 @@ async def test_member_connect_is_scoped_to_workspace_and_dds_alias(monkeypatch):
     )
     selected = {"alias": "CORE::GOVERNED_USER"}
     monkeypatch.setattr(sqlcl, "resolve_effective_tool_alias", lambda workspace: selected["alias"])
+    sqlcl._saved_connection_aliases.add("core::governed_user")
     frontend = FastMCP("frontend")
 
     result = await tool.run({"connection_name": "core::governed_user"}, context=Context(frontend))
@@ -1065,7 +1193,44 @@ async def test_admin_can_connect_directly_to_core(monkeypatch):
         "get_access_token",
         lambda: SimpleNamespace(claims={"roles": ["admin"], "workspace": "user:admin"}),
     )
+    sqlcl._saved_connection_aliases.add("core")
 
     result = await tool.run({"connection_name": "CORE"}, context=Context(FastMCP("frontend")))
     assert isinstance(result.content[0], TextContent)
     assert result.content[0].text == "CORE"
+
+
+async def test_connect_materializes_a_cold_alias_before_delegating(monkeypatch):
+    backend = FastMCP("sqlcl")
+
+    @backend.tool(name="connect")
+    def connect(connection_name: str) -> str:
+        return connection_name
+
+    provider = sqlcl._SQLclProvider()
+    provider.replace(cast(StdioTransport, backend), provider.create_delegate())
+    tool = await provider.get_tool("connect")
+    assert isinstance(tool, sqlcl._AuthorizedConnectTool)
+
+    expected = MagicMock()
+    current_tool = MagicMock(spec=ProxyTool)
+    current_tool.run = AsyncMock(return_value=expected)
+    current_delegate = MagicMock()
+    current_delegate.get_tool = AsyncMock(return_value=current_tool)
+    monkeypatch.setattr(sqlcl, "_sqlcl_provider", SimpleNamespace(delegate=current_delegate))
+    ensure = AsyncMock(return_value=True)
+    monkeypatch.setattr(sqlcl, "ensure_sqlcl_saved_connection", ensure)
+    monkeypatch.setattr(
+        sqlcl,
+        "get_access_token",
+        lambda: SimpleNamespace(claims={"roles": ["admin"], "workspace": "user:admin"}),
+    )
+    arguments = {"connection_name": "CORE"}
+    context = Context(FastMCP("frontend"))
+
+    result = await tool.run(arguments, context=context)
+
+    assert result is expected
+    ensure.assert_awaited_once_with("CORE")
+    current_delegate.get_tool.assert_awaited_once_with("connect")
+    current_tool.run.assert_awaited_once_with(arguments, context)

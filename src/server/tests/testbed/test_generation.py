@@ -6,9 +6,17 @@ Tests for testbed generation utilities.
 """
 # spell-checker:disable
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
-from server.app.testbed.generation import _extract_json_object, _select_diverse_chunks, jsonl_to_json_content
+from server.app.testbed.generation import (
+    _parse_qa_jsonl,
+    _select_diverse_chunks,
+    generate_qa_records,
+    jsonl_to_json_content,
+)
 
 # ---------------------------------------------------------------------------
 # jsonl_to_json_content
@@ -83,13 +91,56 @@ def test_select_diverse_chunks_caps_to_available_passages():
 
 
 @pytest.mark.unit
-def test_extract_json_object_allows_surrounding_text():
-    """JSON extraction accepts provider text before and after the object."""
-    assert _extract_json_object('Result: {"qa_pairs": []} done') == {"qa_pairs": []}
+def test_parse_qa_jsonl_allows_fenced_independent_records():
+    """JSONL parsing accepts complete objects and ignores markdown fences."""
+    assert _parse_qa_jsonl('```json\n{"index": 1}\n{"index": 2}\n```') == [{"index": 1}, {"index": 2}]
 
 
 @pytest.mark.unit
-def test_extract_json_object_rejects_invalid_content():
-    """Malformed model output has a clear generation error."""
-    with pytest.raises(ValueError, match="invalid JSON"):
-        _extract_json_object("No JSON here")
+def test_parse_qa_jsonl_discards_malformed_lines():
+    """One malformed object does not invalidate independently framed records."""
+    assert _parse_qa_jsonl('{"index": 1}\n{"index" 2}\n{"index": 3}') == [{"index": 1}, {"index": 3}]
+
+
+@pytest.mark.unit
+async def test_generate_qa_records_discards_only_invalid_jsonl_records():
+    """Valid independent records survive one malformed record without another model call."""
+    embedding_client = MagicMock()
+    embedding_client.aembed_documents = AsyncMock(return_value=[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+    response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=(
+                        '{"index": 0, "question": "Capital?", "reference_answer": "Paris", '
+                        '"topic": "France", "question_type": "simple"}\n'
+                        '{"index": 1, "question": "Broken" "reference_answer": "Missing comma"}\n'
+                        '{"index": 2, "question": "Language?", "reference_answer": "French", '
+                        '"topic": "France", "question_type": "simple"}'
+                    )
+                )
+            )
+        ]
+    )
+
+    with (
+        patch("server.app.testbed.generation._embedding_client", return_value=embedding_client),
+        patch(
+            "server.app.testbed.generation.litellm.acompletion", new_callable=AsyncMock, return_value=response
+        ) as call,
+    ):
+        records = await generate_qa_records(
+            [
+                SimpleNamespace(text="The capital of France is Paris."),
+                SimpleNamespace(text="Paris is in France."),
+                SimpleNamespace(text="A primary language of France is French."),
+            ],
+            3,
+            {"model": "provider/model"},
+            {"model": "provider/embed"},
+        )
+
+    call.assert_awaited_once()
+    assert call.await_args is not None
+    assert call.await_args.kwargs["temperature"] == 0
+    assert [record["question"] for record in records] == ["Capital?", "Language?"]

@@ -33,3 +33,24 @@ def test_factory_prompts_are_cleaned():
             assert lines[0] == lines[0].lstrip()
         for line in lines:
             assert line == line.lstrip()
+
+
+def test_chat_factory_prompts_allow_memory_without_weakening_source_grounding():
+    prompts = {item["name"]: item["text"] for item in defaults.FACTORY_PROMPTS}
+
+    tools = prompts["optimizer_tools-default"]
+    assert "user's preferences" in tools
+    assert "external or current information" in tools
+    assert "only information from tools" in tools
+
+    vector_search = prompts["optimizer_vs-tools-default"]
+    assert "user's preferences" in vector_search
+    assert "provided documentation for subject-matter claims" in vector_search
+
+    nl2sql = prompts["optimizer_nl2sql-tools-default"]
+    assert "user's preferences" in nl2sql
+    assert "Never treat saved memory as evidence" in nl2sql
+    assert "For database questions, answer only from the SQL result" in nl2sql
+
+    classifier = prompts["optimizer_combined-classify"]
+    assert "user preferences" in classifier
