@@ -18,6 +18,7 @@ from server.app.embed.schemas import VectorStoreConfig
 from server.app.models.schemas import ModelIdentity
 
 from .config import close_pool, create_pool
+from .migrations import run_schema_migrations
 from .objects import RENAME_DDL, REQUIRED_SCHEMA_INDEXES, REQUIRED_SCHEMA_TABLES, SCHEMA_DDL
 from .schemas import DatabaseConfig
 from .sql import execute_sql, validate_vs_table_name
@@ -212,6 +213,7 @@ async def init_core_database(
                 await execute_sql(conn, rename, ignored_error_codes=_STRICT_DDL_ERROR_CODES)
             for ddl in SCHEMA_DDL:
                 await execute_sql(conn, ddl, ignored_error_codes=_STRICT_DDL_ERROR_CODES)
+            await run_schema_migrations(conn)
             await verify_core_schema(conn)
         LOGGER.info("Oracle schema initialized")
         return core_db_config.pool

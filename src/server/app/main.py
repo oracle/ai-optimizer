@@ -25,6 +25,7 @@ from server.app.auth.local import initialize_database_authenticator
 from server.app.auth.oidc import initialize_oidc_authenticator
 from server.app.auth.repository import AuthAuthorityNotInitialized, verify_authority
 from server.app.auth.service import AuthAuthorityUnavailable, authenticator_ready
+from server.app.automation.factory import seed_factory_definitions
 from server.app.core.etc import apply_overlay, load_config_file
 from server.app.core.mcp import MCPOriginMiddleware, mcp
 from server.app.core.settings import _client_store, require_core_database_config, settings, validate_auth_configuration
@@ -174,6 +175,7 @@ async def lifespan(_app: FastAPI):
         await load_ollama_models()
         register_mcp_prompts()
         register_mcp_tools()
+        await seed_factory_definitions()
 
         # Persist after OCI loading so the saved GenAI overlay is retained.
         await persist_settings("CONFIGURED", is_current=True)

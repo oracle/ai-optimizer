@@ -1,0 +1,83 @@
+---
+title: Automation Definitions
+description: Author and inspect versioned agents, tasks, pipelines, and supporting definitions.
+sidebar_position: 10
+---
+
+{/* Copyright (c) 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+
+Automation definitions are shared deployment configuration stored in the CORE database. Administrators can create and revise definitions. Members can inspect enabled definitions so they can understand the agents, tasks, and pipelines made available to them.
+
+The first storage and API milestone provides the versioned definition registry. The **Agents** authoring page and durable job execution arrive in later milestones.
+
+## Definition types
+
+The registry accepts these strict definition types:
+
+- `agent` describes a reusable role and its instructions;
+- `task` defines typed input and output, an instruction template, model and capability bindings, guardrails, evaluations, timeout, and retry policy;
+- `pipeline` connects exact task revisions in an acyclic graph;
+- `skill` contains reusable instruction material;
+- `guardrail` defines deterministic, LLM-judge, or sandboxed Python checks;
+- `evaluation` defines metrics that measure completed output;
+- `execution_profile` names an immutable container image and its runtime limits.
+
+Every reference pins both a definition ID and a revision. Updating a definition appends a revision instead of changing an existing one. Archived definitions remain available to retained history but disappear from ordinary member selectors.
+
+## Permissions
+
+Definition reads and writes use the authenticated application identity:
+
+| Operation                                                                               | Member | Administrator |
+| --------------------------------------------------------------------------------------- | -----: | ------------: |
+| List and inspect enabled definitions                                                    |    Yes |           Yes |
+| Inspect disabled or archived definitions                                                |     No |           Yes |
+| Create, revise, clone, validate, or archive definitions                                 |     No |           Yes |
+| Inspect the safe model, tool, vector-store, Agent Memory, and execution-profile catalog |    Yes |           Yes |
+
+The Server derives the actor from the verified principal. Requests cannot select another user or workspace. Definition revisions record content hashes, while the mutable envelope records the administrator who created or most recently edited it. Factory definitions have no user actor and carry factory provenance in their immutable specification.
+
+## REST API
+
+Authenticated definition routes are under `/v1/automation`:
+
+```text
+GET    /v1/automation/definitions
+POST   /v1/automation/definitions
+GET    /v1/automation/definitions/{definition_id}
+PUT    /v1/automation/definitions/{definition_id}
+GET    /v1/automation/definitions/{definition_id}/revisions
+GET    /v1/automation/definitions/{definition_id}/revisions/{revision}/dependencies
+POST   /v1/automation/definitions/{definition_id}/validate
+POST   /v1/automation/definitions/{definition_id}/clone
+POST   /v1/automation/definitions/{definition_id}/archive
+GET    /v1/automation/catalog
+```
+
+Create an agent with an administrator bearer token:
+
+```shell
+curl -X POST https://localhost:8000/v1/automation/definitions \
+  -H "Authorization: Bearer $AIO_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Research assistant",
+    "description": "Investigates a question and reports evidence",
+    "spec": {
+      "kind": "agent",
+      "role": "Research assistant",
+      "instructions": "Distinguish sourced facts from inference."
+    }
+  }'
+```
+
+To revise it, send the complete replacement specification and the revision you observed. A stale `observed_revision` returns HTTP 409 instead of overwriting another administrator's change.
+
+Task templates accept simple `{{ name }}` placeholders. Each placeholder must correspond to a required input-schema property or a property with a default. Control blocks and arbitrary template expressions are rejected.
+
+## Catalog and secrets
+
+`GET /v1/automation/catalog` assembles safe projections directly from the current in-process model, MCP tool, database vector-store, Agent Memory, and execution-profile registries. Tool entries include a canonical input-schema hash so publication can detect a changed contract.
+
+Definitions store identities, exact revisions, schema hashes, and named secret references. They do not contain resolved model keys, database passwords, OCI credentials, or bearer tokens.
