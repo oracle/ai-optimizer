@@ -241,6 +241,7 @@ def _clear_automation_cache() -> None:
     state.pop("automation_definitions", None)
     state.pop("automation_catalog", None)
     state.pop("automation_detail", None)
+    state.pop("automation_jobs", None)
 
 
 def _load_definitions(force: bool = False) -> list[dict[str, Any]]:
@@ -664,9 +665,7 @@ def _render_editor(
         )
 
 
-def main() -> None:
-    st.title("Agents")
-    st.caption("Create and inspect versioned agents, tasks, pipelines, and their supporting definitions.")
+def _render_definitions() -> None:
     try:
         definitions = _load_definitions()
         catalog = _load_catalog()
@@ -730,6 +729,158 @@ def main() -> None:
                 st.error(helpers.format_error(exc, context="Could not load revision history"), icon="🚨")
         else:
             st.info("Save or select a definition to inspect its revisions.")
+
+
+def _job_targets(definitions: list[dict[str, Any]]) -> tuple[list[str], dict[str, str]]:
+    available = [
+        item
+        for item in definitions
+        if item["kind"] in {"agent", "task", "pipeline"} and item.get("enabled") and not item.get("archived")
+    ]
+    return (
+        [item["definition_id"] for item in available],
+        {item["definition_id"]: f"{item['name']} · {item['kind']} · r{item['current_revision']}" for item in available},
+    )
+
+
+def _render_job_submit() -> None:
+    try:
+        definitions = _load_definitions()
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load job targets"), icon="🚨")
+        return
+    options, labels = _job_targets(definitions)
+    if not options:
+        st.info("Create and enable an agent, LLM task, or pipeline before submitting a job.")
+        return
+    target = st.selectbox("Agent, task, or pipeline", options, format_func=lambda value: labels[value])
+    selected = next(item for item in definitions if item["definition_id"] == target)
+    default_input = {"prompt": ""} if selected["kind"] == "agent" else {}
+    raw_input = st.text_area("Input (JSON)", value=_json_text(default_input), height=220)
+    if st.button("Submit job", type="primary"):
+        try:
+            job_input = _parse_json_object(raw_input, "Job input")
+            job = api_post(
+                "automation/jobs",
+                json={
+                    "target_definition_id": target,
+                    "target_revision": selected["current_revision"],
+                    "input": job_input,
+                },
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        except httpx.HTTPStatusError as exc:
+            st.error(_error_message(exc, "Job submission failed"), icon="🚨")
+            return
+        state.pop("automation_jobs", None)
+        state.automation_selected_job = job["job_id"]
+        st.success(f"Job {job['job_id']} was queued.")
+
+
+def _load_jobs(force: bool = False) -> dict[str, Any]:
+    if force or "automation_jobs" not in state:
+        state.automation_jobs = api_get("automation/jobs")
+    return state.automation_jobs
+
+
+def _render_job_history() -> None:
+    refresh, _space = st.columns([0.25, 0.75])
+    if refresh.button("Refresh jobs"):
+        state.pop("automation_jobs", None)
+        st.rerun()
+    try:
+        result = _load_jobs()
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load jobs"), icon="🚨")
+        return
+    workers = result["workers"]
+    if workers["available"]:
+        st.caption(
+            f"{workers['ready_workers']} worker(s) ready · "
+            f"{workers['active_tasks']} of {workers['capacity']} slots active"
+        )
+    else:
+        st.warning("No automation worker has reported ready recently. Queued jobs will remain durable in Oracle.")
+    if workers.get("exception_messages"):
+        st.error(
+            f"Oracle reports {workers['exception_messages']} automation message(s) in retry-expired or "
+            "exception state. Inspect the TXEventQ exception queue before removing them."
+        )
+    jobs = result["jobs"]
+    if not jobs:
+        st.info("No jobs have been submitted.")
+        return
+    labels = {
+        item["job_id"]: f"{item['created']} · {item['status']} · {item['target_kind']} · {item['job_id']}"
+        for item in jobs
+    }
+    selected = state.get("automation_selected_job")
+    if selected not in labels:
+        selected = jobs[0]["job_id"]
+    job_id = st.selectbox(
+        "Job",
+        list(labels),
+        index=list(labels).index(selected),
+        format_func=lambda value: labels[value],
+        key="automation_job_picker",
+    )
+    if job_id is None:  # Streamlit's selectbox type includes None for an empty option sequence.
+        return
+    state.automation_selected_job = job_id
+    _render_job_detail(job_id)
+
+
+def _render_job_detail(job_id: str) -> None:
+    try:
+        detail = api_get(f"automation/jobs/{job_id}")
+        events = api_get(f"automation/jobs/{job_id}/events")
+        artifacts = api_get(f"automation/jobs/{job_id}/artifacts")
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load job detail"), icon="🚨")
+        return
+    st.subheader(f"{detail['target_kind'].title()} job · {detail['status']}")
+    st.json({"input": detail["input"], "output": detail.get("output"), "error": detail.get("error")})
+    action_one, action_two, action_three = st.columns(3)
+    if detail["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"} and action_one.button("Cancel"):
+        try:
+            api_post(f"automation/jobs/{job_id}/cancel")
+        except httpx.HTTPStatusError as exc:
+            st.error(_error_message(exc, "Cancellation failed"), icon="🚨")
+        else:
+            state.pop("automation_jobs", None)
+            st.rerun()
+    rerun_pinned = action_two.button("Rerun saved revision")
+    rerun_current = action_three.button("Rerun current revision")
+    if rerun_pinned or rerun_current:
+        try:
+            rerun = api_post(f"automation/jobs/{job_id}/rerun", params={"use_current_revision": rerun_current})
+        except httpx.HTTPStatusError as exc:
+            st.error(_error_message(exc, "Rerun failed"), icon="🚨")
+        else:
+            state.pop("automation_jobs", None)
+            state.automation_selected_job = rerun["job_id"]
+            state.pop("automation_job_picker", None)
+            st.rerun()
+    st.markdown("#### Steps")
+    st.dataframe(detail["steps"], width="stretch", hide_index=True)
+    with st.expander("Events"):
+        st.dataframe(events, width="stretch", hide_index=True)
+    with st.expander("Artifacts"):
+        st.dataframe(artifacts, width="stretch", hide_index=True)
+
+
+def main() -> None:
+    st.title("Agents")
+    st.caption("Create versioned automation definitions, submit durable work, and inspect execution history.")
+    definitions_tab, submit_tab, jobs_tab = st.tabs(["Definitions", "Submit job", "Job history"])
+    with definitions_tab:
+        _render_definitions()
+    with submit_tab:
+        _render_job_submit()
+    with jobs_tab:
+        _render_job_history()
 
 
 if __name__ == "__main__":

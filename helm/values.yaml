@@ -94,6 +94,15 @@ server:
   #   databaseSecret: memory-setup # optional setup job: appId, clientId, clientSecret
   agentMemory:
     oci: {}
+  # -- Durable automation worker backed by Oracle Transactional Event Queues.
+  automation:
+    worker:
+      enabled: true
+      replicaCount: 1
+      concurrency: 2
+      dequeueWaitSeconds: 5
+      heartbeatSeconds: 10
+      resources: {}
   # -- Number of desired pod replicas for the Deployment when autoscaling is disabled
   # NOTE on multi-replica + the embed pipeline:
   #   * Embed JOB STATUS is shared via the AI Optimizer application database (aio_embed_jobs),

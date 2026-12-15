@@ -151,6 +151,29 @@ helm install ai-optimizer . \
 > orphaned row `failed` within ~3 minutes so polling clients
 > observe a terminal state instead of polling indefinitely.
 
+Agent, task, and pipeline jobs use a different execution path. The chart creates
+an Oracle Transactional Event Queue during privileged database initialization
+and runs a separate `automation-worker` Deployment. Oracle owns competing-worker
+delivery and rollback redelivery; job state and history remain in CORE tables.
+Scale that worker independently from the API:
+
+```yaml
+server:
+  automation:
+    worker:
+      enabled: true
+      replicaCount: 2
+      concurrency: 3
+      dequeueWaitSeconds: 5
+      heartbeatSeconds: 10
+      resources: {}
+```
+
+Set the CORE database pool size to at least the worker concurrency plus two.
+Disabling the worker does not discard submitted work: messages remain durable in
+TXEventQ, and the Agents job-history view reports that no worker is currently
+available.
+
 ### Example 5b: OKE Hands-On Demo with 50 Attendees
 
 For a workshop where attendees concurrently use chat, Vector Search, NL2SQL,

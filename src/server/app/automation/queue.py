@@ -1,0 +1,96 @@
+"""Oracle Transactional Event Queue integration for automation work."""
+
+import json
+import math
+from typing import Any, cast
+
+import oracledb
+
+from server.app.database.sql import execute_sql
+
+from .job_schemas import QueueEnvelope
+
+WORK_QUEUE = "AIO_JOB_WORK_QUEUE"
+EXCEPTION_QUEUE = "AIO_JOB_WORK_EXCEPTION_QUEUE"
+
+
+class WorkQueueUnavailable(RuntimeError):
+    """Raised when the required TXEventQ is absent or unusable."""
+
+
+async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
+    """Fail with an actionable error unless both persistent queues are started."""
+    rows = await execute_sql(
+        conn,
+        """
+        SELECT name, queue_type, enqueue_enabled, dequeue_enabled
+          FROM user_queues
+         WHERE name IN (:work_queue, :exception_queue)
+        """,
+        binds={"work_queue": WORK_QUEUE, "exception_queue": EXCEPTION_QUEUE},
+    )
+    queues = {str(row[0]).upper(): row for row in rows or []}
+    missing = sorted({WORK_QUEUE, EXCEPTION_QUEUE} - set(queues))
+    if missing:
+        raise WorkQueueUnavailable("Automation TXEventQ bootstrap is incomplete; missing " + ", ".join(missing))
+    work = queues[WORK_QUEUE]
+    if str(work[1]).upper() != "NORMAL_QUEUE":
+        raise WorkQueueUnavailable(f"{WORK_QUEUE} is not a normal persistent queue")
+    if str(work[2]).strip().upper() != "YES" or str(work[3]).strip().upper() != "YES":
+        raise WorkQueueUnavailable(f"{WORK_QUEUE} must be started for enqueue and dequeue")
+    exception = queues[EXCEPTION_QUEUE]
+    if str(exception[1]).upper() != "EXCEPTION_QUEUE" or str(exception[3]).strip().upper() != "YES":
+        raise WorkQueueUnavailable(f"{EXCEPTION_QUEUE} must be an enabled exception queue")
+    try:
+        await execute_sql(
+            conn,
+            "DECLARE options SYS.DBMS_AQ.ENQUEUE_OPTIONS_T; BEGIN options.visibility := SYS.DBMS_AQ.ON_COMMIT; END;",
+            ignored_error_codes=frozenset(),
+        )
+    except oracledb.DatabaseError as exc:
+        raise WorkQueueUnavailable("Grant EXECUTE ON SYS.DBMS_AQ to the runtime database identity") from exc
+
+
+async def _exception_queue_name(conn: oracledb.AsyncConnection) -> str:
+    rows = await execute_sql(
+        conn,
+        "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
+        max_rows=1,
+    )
+    if not rows or not rows[0][0]:
+        raise WorkQueueUnavailable("The current database schema could not be resolved")
+    return f"{str(rows[0][0]).upper()}.{EXCEPTION_QUEUE}"
+
+
+async def enqueue_work(
+    conn: oracledb.AsyncConnection,
+    envelope: QueueEnvelope,
+    *,
+    delay_seconds: float = 0,
+) -> bytes | None:
+    """Enqueue a small persistent RAW envelope in the caller's transaction."""
+    queue = cast(oracledb.AsyncQueue, conn.queue(WORK_QUEUE))
+    queue.enqoptions.visibility = oracledb.ENQ_ON_COMMIT
+    payload = envelope.model_dump_json().encode("utf-8")
+    properties = conn.msgproperties(payload=payload)
+    properties.exceptionq = await _exception_queue_name(conn)
+    properties.delay = max(0, math.ceil(delay_seconds))
+    await cast(Any, queue.enqone)(properties)
+    return bytes(properties.msgid) if properties.msgid is not None else None
+
+
+def decode_envelope(payload: bytes | str | None) -> QueueEnvelope:
+    """Validate a dequeued RAW message without trusting queue contents."""
+    if payload is None:
+        raise ValueError("Automation work message has no payload")
+    raw = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+    value = json.loads(raw)
+    return QueueEnvelope.model_validate(value)
+
+
+def dequeue_queue(conn: oracledb.AsyncConnection, wait_seconds: int) -> oracledb.AsyncQueue:
+    """Return a competing-consumer queue configured for transactional ownership."""
+    queue = cast(oracledb.AsyncQueue, conn.queue(WORK_QUEUE))
+    queue.deqoptions.visibility = oracledb.DEQ_ON_COMMIT
+    queue.deqoptions.wait = wait_seconds
+    return queue

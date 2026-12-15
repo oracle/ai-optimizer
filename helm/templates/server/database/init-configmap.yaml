@@ -43,11 +43,54 @@ data:
       SELECT default_tablespace INTO l_tblspace FROM dba_users WHERE username = '$AIO_DB_USERNAME';
       EXECUTE IMMEDIATE 'ALTER USER "$AIO_DB_USERNAME" QUOTA UNLIMITED ON ' || l_tblspace;
       EXECUTE IMMEDIATE 'GRANT DB_DEVELOPER_ROLE TO "$AIO_DB_USERNAME"';
+      EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQ TO "$AIO_DB_USERNAME"';
       {{- if eq (include "ai-optimizer.server.database.isADB" .) "true" }}
       EXECUTE IMMEDIATE 'GRANT EXECUTE ON DBMS_CLOUD_AI TO "$AIO_DB_USERNAME"';
       EXECUTE IMMEDIATE 'GRANT EXECUTE ON DBMS_CLOUD_PIPELINE TO "$AIO_DB_USERNAME"';
       {{- end }}
       EXECUTE IMMEDIATE 'ALTER USER "$AIO_DB_USERNAME" DEFAULT ROLE ALL';
+    END;
+    /
+    -- Persistent transactional work queue. The privileged bootstrap identity owns
+    -- administration; the application identity receives only DBMS_AQ runtime access.
+    DECLARE
+      l_count PLS_INTEGER;
+      l_enqueue_enabled VARCHAR2(8);
+      l_dequeue_enabled VARCHAR2(8);
+      l_queue CONSTANT VARCHAR2(511) := '"$AIO_DB_USERNAME".AIO_JOB_WORK_QUEUE';
+    BEGIN
+      SELECT COUNT(*) INTO l_count
+        FROM all_queues
+       WHERE owner = UPPER('$AIO_DB_USERNAME')
+         AND name = 'AIO_JOB_WORK_QUEUE';
+      IF l_count = 0 THEN
+        DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+          queue_name => l_queue,
+          queue_payload_type => 'RAW',
+          multiple_consumers => FALSE,
+          max_retries => 3,
+          comment => 'AI Optimizer durable automation work'
+        );
+      END IF;
+
+      SELECT COUNT(*) INTO l_count
+        FROM all_queues
+       WHERE owner = UPPER('$AIO_DB_USERNAME')
+         AND name = 'AIO_JOB_WORK_EXCEPTION_QUEUE';
+      IF l_count = 0 THEN
+        DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+          queue_name => l_queue,
+          exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
+        );
+      END IF;
+      SELECT enqueue_enabled, dequeue_enabled
+        INTO l_enqueue_enabled, l_dequeue_enabled
+        FROM all_queues
+       WHERE owner = UPPER('$AIO_DB_USERNAME')
+         AND name = 'AIO_JOB_WORK_QUEUE';
+      IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
+        DBMS_AQADM.START_QUEUE(queue_name => l_queue);
+      END IF;
     END;
     /
     -- Deep Data Security privileges (Oracle AI Database 26ai). Applied independently and tolerant

@@ -71,6 +71,15 @@ _MEMBER_ENDPOINTS = {
     "list_automation_definition_revisions",
     "list_automation_definition_dependencies",
     "get_automation_catalog",
+    "submit_automation_job",
+    "list_automation_jobs",
+    "get_automation_job",
+    "cancel_automation_job",
+    "rerun_automation_job",
+    "list_automation_job_events",
+    "stream_automation_job_events",
+    "list_automation_job_artifacts",
+    "get_automation_artifact",
 }
 
 _ADMIN_ENDPOINTS = {

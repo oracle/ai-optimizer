@@ -73,6 +73,11 @@ class Settings(SettingsBase, BaseSettings):
     db_wallet_location: Optional[str] = Field(default=None, exclude=True)
     db_pool_size: int = Field(default=5, ge=1, exclude=True)
 
+    automation_worker_concurrency: int = Field(default=2, ge=1, le=64, exclude=True)
+    automation_dequeue_wait_seconds: int = Field(default=5, ge=1, le=60, exclude=True)
+    automation_worker_heartbeat_seconds: int = Field(default=10, ge=1, le=300, exclude=True)
+    automation_agent_timeout_seconds: int = Field(default=900, ge=1, le=86_400, exclude=True)
+
     auth_session_absolute_seconds: int = Field(default=28_800, ge=300, exclude=True)
     auth_session_idle_seconds: int = Field(default=1_800, ge=60, exclude=True)
     auth_session_max_per_user: int = Field(default=10, ge=1, le=100, exclude=True)

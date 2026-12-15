@@ -158,11 +158,28 @@ BEGIN
 
     EXECUTE IMMEDIATE 'GRANT DB_DEVELOPER_ROLE TO ' ||
         DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
+    EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQ TO ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
     EXECUTE IMMEDIATE 'ALTER USER ' ||
         DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' DEFAULT ROLE ALL';
     EXECUTE IMMEDIATE 'ALTER USER ' ||
         DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' QUOTA UNLIMITED ON ' ||
         DBMS_ASSERT.ENQUOTE_NAME(v_default_perm, FALSE);
+
+    DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE',
+        queue_payload_type => 'RAW',
+        multiple_consumers => FALSE,
+        max_retries => 3,
+        comment => 'AI Optimizer durable automation work'
+    );
+    DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE',
+        exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
+    );
+    DBMS_AQADM.START_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE'
+    );
 END;
 /
 EXIT;
@@ -173,6 +190,60 @@ EXIT;
 Creating multiple users in the same database allows developers to separate their experiments by changing the Database User.
 
 :::
+
+The transactional event queue allocates its own partitioned storage. Allow at least 64 MB beyond the space required by the application tables, indexes, Agent Memory, and vector stores. Server startup reports an automation TXEventQ capability error when either queue is missing, stopped, or unavailable to the application identity.
+
+### Automation Transactional Event Queue
+
+The Helm and OpenTofu deployment paths create the automation queues during privileged database initialization. For an existing externally managed database, run the following equivalent setup as a privileged identity after replacing `<DATABASE_USER>`. It is safe to run again during an upgrade:
+
+```sql
+GRANT EXECUTE ON SYS.DBMS_AQ TO "<DATABASE_USER>";
+
+DECLARE
+    c_owner CONSTANT VARCHAR2(128) := UPPER('<DATABASE_USER>');
+    l_queue CONSTANT VARCHAR2(511) :=
+        DBMS_ASSERT.ENQUOTE_NAME(c_owner, FALSE) || '.AIO_JOB_WORK_QUEUE';
+    l_count PLS_INTEGER;
+    l_enqueue_enabled VARCHAR2(8);
+    l_dequeue_enabled VARCHAR2(8);
+BEGIN
+    SELECT COUNT(*) INTO l_count
+    FROM all_queues
+    WHERE owner = c_owner AND name = 'AIO_JOB_WORK_QUEUE';
+
+    IF l_count = 0 THEN
+        DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+            queue_name => l_queue,
+            queue_payload_type => 'RAW',
+            multiple_consumers => FALSE,
+            max_retries => 3,
+            comment => 'AI Optimizer durable automation work'
+        );
+    END IF;
+
+    SELECT COUNT(*) INTO l_count
+    FROM all_queues
+    WHERE owner = c_owner AND name = 'AIO_JOB_WORK_EXCEPTION_QUEUE';
+
+    IF l_count = 0 THEN
+        DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+            queue_name => l_queue,
+            exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
+        );
+    END IF;
+
+    SELECT enqueue_enabled, dequeue_enabled
+    INTO l_enqueue_enabled, l_dequeue_enabled
+    FROM all_queues
+    WHERE owner = c_owner AND name = 'AIO_JOB_WORK_QUEUE';
+
+    IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
+        DBMS_AQADM.START_QUEUE(queue_name => l_queue);
+    END IF;
+END;
+/
+```
 
 ### Local End-User and Data-Role Foundation
 

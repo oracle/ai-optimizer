@@ -72,11 +72,12 @@ def _write_startup_scripts(temp_dir: Path) -> None:
     alter system set vector_memory_size=512M scope=spfile;
 
     alter session set container=FREEPDB1;
-    CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 100M;
+    CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 512M;
     CREATE USER IF NOT EXISTS "{TEST_DB_CONFIG["db_username"]}" IDENTIFIED BY {TEST_DB_CONFIG["db_password"]}
         DEFAULT TABLESPACE "USERS"
         TEMPORARY TABLESPACE "TEMP";
     GRANT "DB_DEVELOPER_ROLE" TO "{TEST_DB_CONFIG["db_username"]}";
+    GRANT EXECUTE ON SYS.DBMS_AQ TO "{TEST_DB_CONFIG["db_username"]}";
     ALTER USER "{TEST_DB_CONFIG["db_username"]}" DEFAULT ROLE ALL;
     ALTER USER "{TEST_DB_CONFIG["db_username"]}" QUOTA UNLIMITED ON USERS;
 
@@ -96,6 +97,47 @@ def _write_startup_scripts(temp_dir: Path) -> None:
     GRANT CREATE SESSION TO AIO_DDS_ROLE;
     GRANT AIO_DDS_ROLE TO "{TEST_DB_CONFIG["db_username"]}" WITH ADMIN OPTION;
     GRANT GRANT ANY DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
+
+    DECLARE
+        l_count PLS_INTEGER;
+        l_enqueue_enabled VARCHAR2(8);
+        l_dequeue_enabled VARCHAR2(8);
+        l_queue CONSTANT VARCHAR2(255) := '"{TEST_DB_CONFIG["db_username"]}".AIO_JOB_WORK_QUEUE';
+    BEGIN
+        SELECT COUNT(*) INTO l_count
+          FROM all_queues
+         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
+           AND name = 'AIO_JOB_WORK_QUEUE';
+        IF l_count = 0 THEN
+            DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+                queue_name => l_queue,
+                queue_payload_type => 'RAW',
+                multiple_consumers => FALSE,
+                max_retries => 3,
+                comment => 'AI Optimizer durable automation work'
+            );
+        END IF;
+
+        SELECT COUNT(*) INTO l_count
+          FROM all_queues
+         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
+           AND name = 'AIO_JOB_WORK_EXCEPTION_QUEUE';
+        IF l_count = 0 THEN
+            DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+                queue_name => l_queue,
+                exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
+            );
+        END IF;
+        SELECT enqueue_enabled, dequeue_enabled
+          INTO l_enqueue_enabled, l_dequeue_enabled
+          FROM all_queues
+         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
+           AND name = 'AIO_JOB_WORK_QUEUE';
+        IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
+            DBMS_AQADM.START_QUEUE(queue_name => l_queue);
+        END IF;
+    END;
+    /
 
     EXIT;
     """

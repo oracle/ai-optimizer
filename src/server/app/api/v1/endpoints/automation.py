@@ -1,17 +1,28 @@
 """Authenticated automation definition and catalog endpoints."""
 
+import asyncio
 import hashlib
 import json
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
 from fastmcp import Client
 from pydantic import ValidationError
 
 from server.app.agent_memory.lifecycle import get_agent_memory_lifecycle
 from server.app.auth.dependencies import require_admin, require_authenticated
 from server.app.auth.models import AuthContext
+from server.app.automation import jobs as job_repository
 from server.app.automation import repository
+from server.app.automation.job_schemas import (
+    JobArtifact,
+    JobDetail,
+    JobEvent,
+    JobList,
+    JobSubmit,
+)
 from server.app.automation.schemas import (
     AutomationCatalog,
     CatalogEntry,
@@ -44,6 +55,16 @@ def _translate_repository_error(exc: Exception) -> HTTPException:
     if isinstance(exc, repository.DefinitionConflictError):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, repository.DefinitionReferenceError):
+        return HTTPException(status_code=422, detail=str(exc))
+    raise exc
+
+
+def _translate_job_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, job_repository.JobNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, job_repository.JobConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, job_repository.JobSubmissionError):
         return HTTPException(status_code=422, detail=str(exc))
     raise exc
 
@@ -283,4 +304,168 @@ async def get_automation_catalog(
         vector_stores=_safe_vector_entries(),
         memory_stores=_safe_memory_entries(),
         execution_profiles=tuple(profiles),
+    )
+
+
+@auth.post("/jobs", response_model=JobDetail, status_code=status.HTTP_202_ACCEPTED)
+async def submit_automation_job(
+    body: JobSubmit,
+    context: AuthContext = Depends(require_authenticated),
+) -> JobDetail:
+    try:
+        return await job_repository.submit_job(body, context.principal.user_id, context.principal.roles)
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.get("/jobs", response_model=JobList)
+async def list_automation_jobs(
+    context: AuthContext = Depends(require_authenticated),
+    limit: PageLimit = 100,
+    offset: PageOffset = 0,
+) -> JobList:
+    return await job_repository.list_jobs(
+        context.principal.user_id,
+        is_admin="admin" in context.principal.roles,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@auth.get("/jobs/{job_id}", response_model=JobDetail)
+async def get_automation_job(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+) -> JobDetail:
+    try:
+        return await job_repository.get_job(
+            job_id,
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.post("/jobs/{job_id}/cancel", response_model=JobDetail)
+async def cancel_automation_job(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+) -> JobDetail:
+    try:
+        return await job_repository.cancel_job(
+            job_id,
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.post("/jobs/{job_id}/rerun", response_model=JobDetail, status_code=status.HTTP_202_ACCEPTED)
+async def rerun_automation_job(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+    use_current_revision: bool = False,
+) -> JobDetail:
+    try:
+        return await job_repository.rerun_job(
+            job_id,
+            context.principal.user_id,
+            context.principal.roles,
+            use_current_revision=use_current_revision,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.get("/jobs/{job_id}/events", response_model=tuple[JobEvent, ...])
+async def list_automation_job_events(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+    after: int = Query(default=0, ge=0),
+    limit: PageLimit = 200,
+) -> tuple[JobEvent, ...]:
+    try:
+        return await job_repository.list_events(
+            job_id,
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+            after=after,
+            limit=limit,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.get("/jobs/{job_id}/events/stream", response_class=StreamingResponse)
+async def stream_automation_job_events(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+    after: int = Query(default=0, ge=0),
+) -> StreamingResponse:
+    is_admin = "admin" in context.principal.roles
+    try:
+        await job_repository.get_job(job_id, context.principal.user_id, is_admin=is_admin)
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+    async def event_stream():
+        cursor = after
+        while True:
+            events = await job_repository.list_events(
+                job_id,
+                context.principal.user_id,
+                is_admin=is_admin,
+                after=cursor,
+                limit=200,
+            )
+            for event in events:
+                cursor = event.event_sequence
+                data = event.model_dump_json()
+                yield f"id: {cursor}\nevent: {event.event_type}\ndata: {data}\n\n"
+            detail = await job_repository.get_job(job_id, context.principal.user_id, is_admin=is_admin)
+            if detail.status in {"SUCCEEDED", "FAILED", "CANCELLED"} and not events:
+                return
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@auth.get("/jobs/{job_id}/artifacts", response_model=tuple[JobArtifact, ...])
+async def list_automation_job_artifacts(
+    job_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+) -> tuple[JobArtifact, ...]:
+    try:
+        return await job_repository.list_artifacts(
+            job_id,
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+
+
+@auth.get("/artifacts/{artifact_id}", response_class=Response)
+async def get_automation_artifact(
+    artifact_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+) -> Response:
+    try:
+        artifact = await job_repository.get_artifact(
+            artifact_id,
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+        )
+    except Exception as exc:
+        raise _translate_job_error(exc) from None
+    return Response(
+        content=artifact.content,
+        media_type=artifact.media_type,
+        headers={"Content-Disposition": f'inline; filename="{artifact.name}"'},
     )

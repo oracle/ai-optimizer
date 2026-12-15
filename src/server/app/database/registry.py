@@ -14,6 +14,7 @@ import oracledb
 from langchain_oracledb.vectorstores.oraclevs import DistanceStrategy
 
 from server.app.agent_memory.capabilities import require_agent_memory_baseline
+from server.app.automation.queue import WorkQueueUnavailable, verify_work_queue
 from server.app.embed.schemas import VectorStoreConfig
 from server.app.models.schemas import ModelIdentity
 
@@ -215,6 +216,8 @@ async def init_core_database(
                 await execute_sql(conn, ddl, ignored_error_codes=_STRICT_DDL_ERROR_CODES)
             await run_schema_migrations(conn)
             await verify_core_schema(conn)
+            stage = "automation TXEventQ capability check"
+            await verify_work_queue(conn)
         LOGGER.info("Oracle schema initialized")
         return core_db_config.pool
     except Exception as exc:
@@ -224,5 +227,7 @@ async def init_core_database(
         core_db_config.pool = None
         if isinstance(exc, CoreSchemaInitializationError):
             raise
+        if isinstance(exc, WorkQueueUnavailable):
+            raise CoreDatabaseInitializationError(str(exc)) from None
         LOGGER.error("CORE database %s failed; category=%s", stage, type(exc).__name__)
         raise CoreDatabaseInitializationError(f"CORE database {stage} failed") from None

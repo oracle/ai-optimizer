@@ -1,0 +1,729 @@
+"""Transactional repository for durable automation jobs and history."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import oracledb
+from jsonschema import Draft202012Validator
+
+from server.app.database.config import require_core_pool
+from server.app.database.sql import execute_sql
+from server.app.models.litellm_utils import find_model
+
+from .job_schemas import (
+    JobArtifact,
+    JobArtifactContent,
+    JobAttempt,
+    JobDetail,
+    JobEvent,
+    JobList,
+    JobStep,
+    JobSubmit,
+    JobSummary,
+    QueueEnvelope,
+    WorkerAvailability,
+)
+from .queue import enqueue_work
+from .schemas import (
+    AgentDefinition,
+    DefinitionKind,
+    DefinitionSpec,
+    ModelBinding,
+    PipelineDefinition,
+    TaskDefinition,
+    parse_definition_spec,
+)
+
+_JSON_SIZE = {"input": oracledb.DB_TYPE_JSON, "snapshot": oracledb.DB_TYPE_JSON}
+_TERMINAL_JOB_STATUSES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
+_MAX_JOB_INPUT_BYTES = 1024 * 1024
+_MAX_EXECUTION_SNAPSHOT_BYTES = 8 * 1024 * 1024
+
+
+class JobNotFoundError(LookupError):
+    """Raised when a job is absent or not visible to its caller."""
+
+
+class JobSubmissionError(ValueError):
+    """Raised when an exact definition revision cannot be executed."""
+
+
+class JobConflictError(RuntimeError):
+    """Raised when an operation is incompatible with current job state."""
+
+
+def _uuid(value: Any) -> UUID:
+    return UUID(bytes=bytes(value))
+
+
+def _optional_uuid(value: Any) -> UUID | None:
+    return _uuid(value) if value is not None else None
+
+
+async def _definition_revision(
+    conn: oracledb.AsyncConnection,
+    definition_id: str,
+    revision: int | None,
+    *,
+    require_enabled: bool = True,
+) -> tuple[str, str, int, DefinitionSpec]:
+    revision_clause = "d.current_revision" if revision is None else ":revision"
+    rows = await execute_sql(
+        conn,
+        f"""
+        SELECT d.name, d.kind, r.revision, r.spec, d.enabled, d.archived
+          FROM aio_definitions d
+          JOIN aio_definition_revisions r
+            ON r.definition_id = d.definition_id
+           AND r.revision = {revision_clause}
+         WHERE d.definition_id = :definition_id
+        """,
+        binds={"definition_id": definition_id, **({"revision": revision} if revision is not None else {})},
+        max_rows=1,
+    )
+    if not rows:
+        raise JobSubmissionError(f"Definition revision {definition_id}@{revision or 'current'} was not found")
+    name, kind, resolved_revision, raw_spec, enabled, archived = rows[0]
+    if require_enabled and (not enabled or archived):
+        raise JobSubmissionError("The selected definition is disabled or archived")
+    return str(name), str(kind).lower(), int(resolved_revision), parse_definition_spec(raw_spec)
+
+
+def _validate_instance(instance: dict[str, Any], schema: dict[str, Any], field: str) -> None:
+    errors = sorted(Draft202012Validator(schema).iter_errors(instance), key=lambda error: list(error.path))
+    if not errors:
+        return
+    error = errors[0]
+    path = ".".join(str(part) for part in error.path)
+    location = f"{field}.{path}" if path else field
+    raise JobSubmissionError(f"{location}: {error.message}")
+
+
+def _unsupported_task_capabilities(spec: TaskDefinition) -> tuple[str, ...]:
+    capabilities = []
+    if spec.tools:
+        capabilities.append("tools")
+    if spec.skills:
+        capabilities.append("skills")
+    if spec.vector_stores:
+        capabilities.append("vector stores")
+    if spec.agent_memory:
+        capabilities.append("Agent Memory")
+    if spec.guardrails:
+        capabilities.append("guardrails")
+    if spec.evaluations:
+        capabilities.append("evaluations")
+    if spec.execution_profile:
+        capabilities.append("execution profiles")
+    return tuple(capabilities)
+
+
+def _resolved_model(binding: ModelBinding) -> dict[str, Any]:
+    configured = find_model(binding.provider, binding.id, model_type="ll", enabled_only=True, case_insensitive=True)
+    if configured is None or configured.status != "available":
+        raise JobSubmissionError(f"Model {binding.provider}/{binding.id} is not enabled and available")
+    parameters = {
+        name: binding.parameters.get(name, getattr(configured, name))
+        for name in ("temperature", "top_p", "max_tokens", "frequency_penalty", "presence_penalty")
+        if binding.parameters.get(name, getattr(configured, name)) is not None
+    }
+    return {"provider": binding.provider, "id": binding.id, "parameters": parameters}
+
+
+async def _snapshot_task(
+    conn: oracledb.AsyncConnection,
+    definition_id: str,
+    revision: int,
+) -> dict[str, Any]:
+    name, kind, resolved_revision, spec = await _definition_revision(conn, definition_id, revision)
+    if kind != "task" or not isinstance(spec, TaskDefinition):
+        raise JobSubmissionError(f"{definition_id}@{revision} is not a task")
+    if spec.agent is None or spec.model is None:
+        raise JobSubmissionError("Milestone 3 executes LLM tasks; this task has no agent and model")
+    unsupported = _unsupported_task_capabilities(spec)
+    if unsupported:
+        raise JobSubmissionError(
+            "This task uses capabilities introduced by later milestones: " + ", ".join(unsupported)
+        )
+    agent_name, agent_kind, agent_revision, agent_spec = await _definition_revision(
+        conn,
+        spec.agent.definition_id,
+        spec.agent.revision,
+    )
+    if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
+        raise JobSubmissionError("The task's exact agent revision is invalid")
+    return {
+        "definition_id": definition_id,
+        "revision": resolved_revision,
+        "name": name,
+        "spec": spec.model_dump(mode="json", exclude_none=True, by_alias=True),
+        "resolved_model": _resolved_model(spec.model),
+        "agent": {
+            "definition_id": spec.agent.definition_id,
+            "revision": agent_revision,
+            "name": agent_name,
+            "spec": agent_spec.model_dump(mode="json", exclude_none=True, by_alias=True),
+        },
+    }
+
+
+async def _build_snapshot(
+    conn: oracledb.AsyncConnection,
+    target_definition_id: str,
+    target_revision: int | None,
+    submitted_by: UUID,
+    submitted_roles: frozenset[str],
+) -> tuple[dict[str, Any], DefinitionSpec, int, str]:
+    name, kind, revision, spec = await _definition_revision(conn, target_definition_id, target_revision)
+    if kind not in {"agent", "task", "pipeline"}:
+        raise JobSubmissionError("Jobs can target only an agent, task, or pipeline")
+    snapshot: dict[str, Any] = {
+        "schema_version": 1,
+        "submitted_by": {"user_id": str(submitted_by), "roles": sorted(submitted_roles)},
+        "target": {
+            "definition_id": target_definition_id,
+            "revision": revision,
+            "kind": kind,
+            "name": name,
+            "spec": spec.model_dump(mode="json", exclude_none=True, by_alias=True),
+        },
+        "tasks": {},
+    }
+    if isinstance(spec, AgentDefinition):
+        if spec.default_model is None:
+            raise JobSubmissionError("Direct agent execution requires a default model")
+        snapshot["target"]["resolved_model"] = _resolved_model(spec.default_model)
+    elif isinstance(spec, TaskDefinition):
+        snapshot["tasks"]["task"] = await _snapshot_task(conn, target_definition_id, revision)
+    elif isinstance(spec, PipelineDefinition):
+        for node in spec.nodes:
+            snapshot["tasks"][node.name] = await _snapshot_task(
+                conn,
+                node.task.definition_id,
+                node.task.revision,
+            )
+    return snapshot, spec, revision, kind
+
+
+def _pipeline_step_inputs(spec: PipelineDefinition, job_input: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    values: dict[str, dict[str, Any]] = {node.name: {} for node in spec.nodes}
+    for edge in spec.edges:
+        if edge.source == "$input" and edge.source_output in job_input:
+            values[edge.target][edge.target_input] = job_input[edge.source_output]
+    return values
+
+
+def _initial_nodes(spec: PipelineDefinition) -> set[str]:
+    dependent = {edge.target for edge in spec.edges if edge.source != "$input"}
+    return {node.name for node in spec.nodes} - dependent
+
+
+async def record_event(
+    conn: oracledb.AsyncConnection,
+    job_id: UUID,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    step_id: UUID | None = None,
+) -> None:
+    await execute_sql(
+        conn,
+        """
+        INSERT INTO aio_job_events (event_id, job_id, step_id, event_type, payload)
+        VALUES (:event_id, :job_id, :step_id, :event_type, :payload)
+        """,
+        binds={
+            "event_id": uuid4().bytes,
+            "job_id": job_id.bytes,
+            "step_id": step_id.bytes if step_id else None,
+            "event_type": event_type,
+            "payload": payload,
+        },
+        input_sizes={"payload": oracledb.DB_TYPE_JSON},
+        ignored_error_codes=frozenset(),
+    )
+
+
+async def _resolve_submission(
+    conn: oracledb.AsyncConnection,
+    body: JobSubmit | None,
+    user_id: UUID,
+    roles: frozenset[str],
+    rerun_of_job_id: UUID | None,
+    use_current_revision: bool,
+) -> tuple[JobSubmit, dict[str, Any], DefinitionSpec, int, str]:
+    if rerun_of_job_id is not None:
+        original = await _get_job_with_connection(conn, rerun_of_job_id, user_id, "admin" in roles)
+        body = JobSubmit(target_definition_id=original.target_definition_id, input=original.input)
+        if not use_current_revision:
+            snapshot = {
+                **original.execution_snapshot,
+                "submitted_by": {"user_id": str(user_id), "roles": sorted(roles)},
+            }
+            spec = parse_definition_spec(snapshot["target"]["spec"])
+            return body, snapshot, spec, original.target_revision, original.target_kind
+    if body is None:
+        raise JobSubmissionError("Job input is required")
+    snapshot, spec, revision, kind = await _build_snapshot(
+        conn, body.target_definition_id, body.target_revision, user_id, roles
+    )
+    return body, snapshot, spec, revision, kind
+
+
+async def submit_job(
+    body: JobSubmit | None,
+    user_id: UUID,
+    roles: frozenset[str],
+    *,
+    rerun_of_job_id: UUID | None = None,
+    use_current_revision: bool = False,
+) -> JobDetail:
+    """Freeze an exact execution graph and enqueue its runnable steps atomically."""
+    pool = require_core_pool()
+    job_id = uuid4()
+    async with pool.acquire() as conn:
+        previous_autocommit = conn.autocommit
+        conn.autocommit = False
+        try:
+            body, snapshot, spec, revision, kind = await _resolve_submission(
+                conn, body, user_id, roles, rerun_of_job_id, use_current_revision
+            )
+            if len(json.dumps(body.input, ensure_ascii=False).encode("utf-8")) > _MAX_JOB_INPUT_BYTES:
+                raise JobSubmissionError("Job input exceeds the 1 MB limit")
+            if len(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")) > _MAX_EXECUTION_SNAPSHOT_BYTES:
+                raise JobSubmissionError("The resolved execution snapshot exceeds the 8 MB limit")
+            if isinstance(spec, AgentDefinition):
+                if set(body.input) != {"prompt"} or not isinstance(body.input.get("prompt"), str):
+                    raise JobSubmissionError(
+                        "Direct agent input must be an object containing only string field 'prompt'"
+                    )
+            elif isinstance(spec, (TaskDefinition, PipelineDefinition)):
+                _validate_instance(body.input, spec.input_schema, "input")
+
+            await execute_sql(
+                conn,
+                """
+                INSERT INTO aio_jobs
+                    (job_id, submitted_by_user_id, target_definition_id, target_revision,
+                     target_kind, status, input, execution_snapshot, rerun_of_job_id, queued)
+                VALUES
+                    (:job_id, :user_id, :definition_id, :revision,
+                     :kind, 'QUEUED', :input, :snapshot, :rerun_of_job_id, SYSTIMESTAMP)
+                """,
+                binds={
+                    "job_id": job_id.bytes,
+                    "user_id": user_id.bytes,
+                    "definition_id": body.target_definition_id,
+                    "revision": revision,
+                    "kind": kind,
+                    "input": body.input,
+                    "snapshot": snapshot,
+                    "rerun_of_job_id": rerun_of_job_id.bytes if rerun_of_job_id else None,
+                },
+                input_sizes=_JSON_SIZE,
+                ignored_error_codes=frozenset(),
+            )
+
+            if isinstance(spec, AgentDefinition):
+                step_specs = [("agent", body.target_definition_id, revision, body.input, True)]
+            elif isinstance(spec, TaskDefinition):
+                step_specs = [("task", body.target_definition_id, revision, body.input, True)]
+            elif isinstance(spec, PipelineDefinition):
+                inputs = _pipeline_step_inputs(spec, body.input)
+                ready = _initial_nodes(spec)
+                step_specs = [
+                    (node.name, node.task.definition_id, node.task.revision, inputs[node.name], node.name in ready)
+                    for node in spec.nodes
+                ]
+            else:  # pragma: no cover - _build_snapshot rejects other kinds
+                raise JobSubmissionError("Unsupported job target")
+
+            for node_name, definition_id, step_revision, step_input, ready in step_specs:
+                step_id = uuid4()
+                if ready and isinstance(spec, PipelineDefinition):
+                    task_spec = TaskDefinition.model_validate(snapshot["tasks"][node_name]["spec"])
+                    _validate_instance(step_input, task_spec.input_schema, f"steps.{node_name}.input")
+                await execute_sql(
+                    conn,
+                    """
+                    INSERT INTO aio_job_steps
+                        (step_id, job_id, node_name, definition_id, revision, status, input, queued)
+                    VALUES
+                        (:step_id, :job_id, :node_name, :definition_id, :revision,
+                         :status, :input, CASE WHEN :ready = 1 THEN SYSTIMESTAMP END)
+                    """,
+                    binds={
+                        "step_id": step_id.bytes,
+                        "job_id": job_id.bytes,
+                        "node_name": node_name,
+                        "definition_id": definition_id,
+                        "revision": step_revision,
+                        "status": "QUEUED" if ready else "WAITING",
+                        "input": step_input,
+                        "ready": int(ready),
+                    },
+                    input_sizes={"input": oracledb.DB_TYPE_JSON},
+                    ignored_error_codes=frozenset(),
+                )
+                if ready:
+                    await enqueue_work(conn, QueueEnvelope(job_id=job_id, step_id=step_id))
+                    await record_event(conn, job_id, "STEP_QUEUED", {"node_name": node_name}, step_id=step_id)
+            await record_event(
+                conn,
+                job_id,
+                "JOB_SUBMITTED",
+                {"target_definition_id": body.target_definition_id, "target_revision": revision},
+            )
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+        finally:
+            conn.autocommit = previous_autocommit
+    return await get_job(job_id, user_id, is_admin="admin" in roles)
+
+
+async def rerun_job(
+    job_id: UUID, user_id: UUID, roles: frozenset[str], *, use_current_revision: bool = False
+) -> JobDetail:
+    """Submit a visible job's saved inputs against its snapshot or the current revision."""
+    return await submit_job(None, user_id, roles, rerun_of_job_id=job_id, use_current_revision=use_current_revision)
+
+
+def _summary(row: tuple) -> JobSummary:
+    return JobSummary(
+        job_id=_uuid(row[0]),
+        submitted_by_user_id=_uuid(row[1]),
+        target_definition_id=row[2],
+        target_revision=int(row[3]),
+        target_kind=cast(DefinitionKind, str(row[4]).lower()),
+        status=row[5],
+        cancel_requested=bool(row[6]),
+        rerun_of_job_id=_optional_uuid(row[7]),
+        created=row[8],
+        queued=row[9],
+        started=row[10],
+        finished=row[11],
+    )
+
+
+_SUMMARY_COLUMNS = (
+    "job_id, submitted_by_user_id, target_definition_id, target_revision, target_kind, status, "
+    "cancel_requested, rerun_of_job_id, created, queued, started, finished"
+)
+
+
+async def worker_availability(conn: oracledb.AsyncConnection, stale_seconds: int = 30) -> WorkerAvailability:
+    rows = await execute_sql(
+        conn,
+        """
+        SELECT COUNT(*), COALESCE(SUM(concurrency), 0), COALESCE(SUM(active_tasks), 0)
+          FROM aio_worker_heartbeats
+         WHERE status = 'READY'
+           AND updated >= SYSTIMESTAMP - NUMTODSINTERVAL(:stale_seconds, 'SECOND')
+        """,
+        binds={"stale_seconds": stale_seconds},
+        max_rows=1,
+    )
+    if not rows:  # pragma: no cover - aggregate SELECT always returns one row
+        raise RuntimeError("Worker availability query returned no row")
+    ready, capacity, active = rows[0]
+    exception_rows = await execute_sql(
+        conn,
+        """
+        SELECT COUNT(*)
+          FROM "AQ$AIO_JOB_WORK_QUEUE"
+         WHERE (queue = 'AIO_JOB_WORK_EXCEPTION_QUEUE' AND msg_state = 'READY')
+            OR (queue = 'AIO_JOB_WORK_QUEUE' AND msg_state = 'RETRYEXPIRED')
+        """,
+        max_rows=1,
+    )
+    if not exception_rows:  # pragma: no cover - aggregate SELECT always returns one row
+        raise RuntimeError("TXEventQ exception query returned no row")
+    return WorkerAvailability(
+        available=int(ready) > 0,
+        ready_workers=int(ready),
+        capacity=int(capacity),
+        active_tasks=int(active),
+        exception_messages=int(exception_rows[0][0]),
+    )
+
+
+async def list_jobs(
+    user_id: UUID,
+    *,
+    is_admin: bool,
+    limit: int = 100,
+    offset: int = 0,
+) -> JobList:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        where = "" if is_admin else "WHERE submitted_by_user_id = :user_id"
+        rows = await execute_sql(
+            conn,
+            f"SELECT {_SUMMARY_COLUMNS} FROM aio_jobs {where} ORDER BY created DESC "
+            "OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY",
+            binds={
+                **({} if is_admin else {"user_id": user_id.bytes}),
+                "offset": offset,
+                "limit": limit,
+            },
+            max_rows=limit,
+        )
+        workers = await worker_availability(conn)
+    return JobList(jobs=tuple(_summary(row) for row in rows or []), workers=workers)
+
+
+def _step(row: tuple) -> JobStep:
+    return JobStep(
+        step_id=_uuid(row[0]),
+        node_name=row[1],
+        definition_id=row[2],
+        revision=int(row[3]),
+        status=row[4],
+        input=row[5],
+        output=row[6],
+        error=row[7],
+        attempt_count=int(row[8]),
+        created=row[9],
+        queued=row[10],
+        started=row[11],
+        finished=row[12],
+    )
+
+
+def _attempt(row: tuple) -> JobAttempt:
+    return JobAttempt(
+        attempt_id=_uuid(row[0]),
+        step_id=_uuid(row[1]),
+        attempt_number=int(row[2]),
+        worker_id=row[3],
+        queue_message_id=bytes(row[4]).hex() if row[4] is not None else None,
+        status=row[5],
+        usage=row[6],
+        error=row[7],
+        started=row[8],
+        finished=row[9],
+    )
+
+
+async def _get_job_with_connection(
+    conn: oracledb.AsyncConnection,
+    job_id: UUID,
+    user_id: UUID,
+    is_admin: bool,
+) -> JobDetail:
+    owner_clause = "" if is_admin else "AND submitted_by_user_id = :user_id"
+    rows = await execute_sql(
+        conn,
+        f"SELECT {_SUMMARY_COLUMNS}, JSON_SERIALIZE(input RETURNING CLOB), output, error, "
+        "JSON_SERIALIZE(execution_snapshot RETURNING CLOB) "
+        f"FROM aio_jobs WHERE job_id = :job_id {owner_clause}",
+        binds={"job_id": job_id.bytes, **({} if is_admin else {"user_id": user_id.bytes})},
+        max_rows=1,
+    )
+    if not rows:
+        raise JobNotFoundError("Job was not found")
+    row = rows[0]
+    summary = _summary(row[:12])
+    step_rows = await execute_sql(
+        conn,
+        """
+        SELECT step_id, node_name, definition_id, revision, status, input, output, error,
+               attempt_count, created, queued, started, finished
+          FROM aio_job_steps
+         WHERE job_id = :job_id
+         ORDER BY created, node_name
+        """,
+        binds={"job_id": job_id.bytes},
+    )
+    attempt_rows = await execute_sql(
+        conn,
+        """
+        SELECT a.attempt_id, a.step_id, a.attempt_number, a.worker_id, a.queue_message_id,
+               a.status, a.usage, a.error, a.started, a.finished
+          FROM aio_job_attempts a
+          JOIN aio_job_steps s ON s.step_id = a.step_id
+         WHERE s.job_id = :job_id
+         ORDER BY a.started, a.attempt_number
+        """,
+        binds={"job_id": job_id.bytes},
+    )
+    return JobDetail(
+        **summary.model_dump(),
+        input=json.loads(row[12]),
+        output=row[13],
+        error=row[14],
+        execution_snapshot=json.loads(row[15]),
+        steps=tuple(_step(item) for item in step_rows or []),
+        attempts=tuple(_attempt(item) for item in attempt_rows or []),
+    )
+
+
+async def get_job(job_id: UUID, user_id: UUID, *, is_admin: bool) -> JobDetail:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        return await _get_job_with_connection(conn, job_id, user_id, is_admin)
+
+
+async def cancel_job(job_id: UUID, user_id: UUID, *, is_admin: bool) -> JobDetail:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        previous_autocommit = conn.autocommit
+        conn.autocommit = False
+        try:
+            owner_clause = "" if is_admin else "AND submitted_by_user_id = :user_id"
+            rows = await execute_sql(
+                conn,
+                f"SELECT status FROM aio_jobs WHERE job_id = :job_id {owner_clause} FOR UPDATE",
+                binds={"job_id": job_id.bytes, **({} if is_admin else {"user_id": user_id.bytes})},
+            )
+            if not rows:
+                raise JobNotFoundError("Job was not found")
+            job_status = rows[0][0]
+            if job_status in _TERMINAL_JOB_STATUSES:
+                raise JobConflictError(f"Job is already {job_status.lower()}")
+            await execute_sql(
+                conn,
+                """
+                UPDATE aio_jobs
+                   SET cancel_requested = TRUE,
+                       status = CASE WHEN EXISTS (
+                           SELECT 1 FROM aio_job_steps s WHERE s.job_id = :job_id AND s.status = 'RUNNING'
+                       ) THEN 'CANCEL_REQUESTED' ELSE 'CANCELLED' END,
+                       finished = CASE WHEN NOT EXISTS (
+                           SELECT 1 FROM aio_job_steps s WHERE s.job_id = :job_id AND s.status = 'RUNNING'
+                       ) THEN SYSTIMESTAMP ELSE finished END
+                 WHERE job_id = :job_id
+                """,
+                binds={"job_id": job_id.bytes},
+                ignored_error_codes=frozenset(),
+            )
+            await execute_sql(
+                conn,
+                """
+                UPDATE aio_job_steps
+                   SET status = 'CANCELLED', finished = SYSTIMESTAMP
+                 WHERE job_id = :job_id AND status IN ('WAITING', 'QUEUED')
+                """,
+                binds={"job_id": job_id.bytes},
+                ignored_error_codes=frozenset(),
+            )
+            await record_event(conn, job_id, "JOB_CANCEL_REQUESTED", {})
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+        finally:
+            conn.autocommit = previous_autocommit
+    return await get_job(job_id, user_id, is_admin=is_admin)
+
+
+async def list_events(
+    job_id: UUID,
+    user_id: UUID,
+    *,
+    is_admin: bool,
+    after: int = 0,
+    limit: int = 200,
+) -> tuple[JobEvent, ...]:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        await _get_job_with_connection(conn, job_id, user_id, is_admin)
+        rows = await execute_sql(
+            conn,
+            """
+            SELECT event_sequence, event_id, job_id, step_id, event_type, payload, created
+              FROM aio_job_events
+             WHERE job_id = :job_id AND event_sequence > :after
+             ORDER BY event_sequence
+             FETCH FIRST :limit ROWS ONLY
+            """,
+            binds={"job_id": job_id.bytes, "after": after, "limit": limit},
+            max_rows=limit,
+        )
+    return tuple(
+        JobEvent(
+            event_sequence=int(row[0]),
+            event_id=_uuid(row[1]),
+            job_id=_uuid(row[2]),
+            step_id=_optional_uuid(row[3]),
+            event_type=row[4],
+            payload=row[5],
+            created=row[6],
+        )
+        for row in rows or []
+    )
+
+
+async def list_artifacts(
+    job_id: UUID,
+    user_id: UUID,
+    *,
+    is_admin: bool,
+) -> tuple[JobArtifact, ...]:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        await _get_job_with_connection(conn, job_id, user_id, is_admin)
+        rows = await execute_sql(
+            conn,
+            """
+            SELECT artifact_id, job_id, step_id, name, media_type, size_bytes, created
+              FROM aio_job_artifacts WHERE job_id = :job_id ORDER BY created
+            """,
+            binds={"job_id": job_id.bytes},
+        )
+    return tuple(
+        JobArtifact(
+            artifact_id=_uuid(row[0]),
+            job_id=_uuid(row[1]),
+            step_id=_optional_uuid(row[2]),
+            name=row[3],
+            media_type=row[4],
+            size_bytes=int(row[5]),
+            created=row[6],
+        )
+        for row in rows or []
+    )
+
+
+async def get_artifact(
+    artifact_id: UUID,
+    user_id: UUID,
+    *,
+    is_admin: bool,
+) -> JobArtifactContent:
+    pool = require_core_pool()
+    async with pool.acquire() as conn:
+        owner_clause = "" if is_admin else "AND j.submitted_by_user_id = :user_id"
+        rows = await execute_sql(
+            conn,
+            f"""
+            SELECT a.artifact_id, a.job_id, a.step_id, a.name, a.media_type,
+                   a.size_bytes, a.created, a.content
+              FROM aio_job_artifacts a
+              JOIN aio_jobs j ON j.job_id = a.job_id
+             WHERE a.artifact_id = :artifact_id {owner_clause}
+            """,
+            binds={
+                "artifact_id": artifact_id.bytes,
+                **({} if is_admin else {"user_id": user_id.bytes}),
+            },
+            max_rows=1,
+        )
+    if not rows:
+        raise JobNotFoundError("Artifact was not found")
+    row = rows[0]
+    return JobArtifactContent(
+        artifact_id=_uuid(row[0]),
+        job_id=_uuid(row[1]),
+        step_id=_optional_uuid(row[2]),
+        name=row[3],
+        media_type=row[4],
+        size_bytes=int(row[5]),
+        created=row[6],
+        content=row[7],
+    )

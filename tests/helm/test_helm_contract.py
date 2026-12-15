@@ -464,6 +464,46 @@ def test_authentication_setup_runs_after_database_initialization():
     assert 'GRANT DROP END USER TO "$AIO_DB_USERNAME"' not in database_script
 
 
+def test_automation_worker_and_txeq_bootstrap_render_by_default():
+    result = _render(
+        "client.cookieSecret=cccccccccccccccccccccccccccccccc",
+        "server.database.type=SIDB-FREE",
+        "server.database.image.repository=database/free",
+        "server.database.image.tag=1.0.0",
+        "server.automation.worker.replicaCount=2",
+        "server.automation.worker.concurrency=3",
+    )
+    assert result.returncode == 0, result.stderr
+    documents = _docs(result.stdout)
+    worker = next(
+        document
+        for document in documents
+        if document.get("kind") == "Deployment"
+        and document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+    )
+    assert worker["spec"]["replicas"] == 2
+    assert worker["spec"]["template"]["spec"]["containers"][0]["args"] == ["worker"]
+    environment = _server_env_content(documents)
+    assert "AIO_AUTOMATION_WORKER_CONCURRENCY=3" in environment
+    database_script = next(
+        document
+        for document in documents
+        if document.get("kind") == "ConfigMap" and "db-init" in document["metadata"]["name"]
+    )["data"]["init.sh"]
+    assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" in database_script
+    assert "AIO_JOB_WORK_EXCEPTION_QUEUE" in database_script
+
+
+def test_automation_worker_can_be_disabled():
+    result = _render("server.automation.worker.enabled=false")
+    assert result.returncode == 0, result.stderr
+    assert not any(
+        document.get("kind") == "Deployment"
+        and document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+        for document in _docs(result.stdout)
+    )
+
+
 def test_external_database_authentication_setup_has_zero_touch_privileged_fallback():
     result = _render()
     assert result.returncode == 0, result.stderr
