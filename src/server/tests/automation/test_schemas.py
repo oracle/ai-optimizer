@@ -124,6 +124,48 @@ def test_pipeline_rejects_cycles_and_invalid_output_mapping():
             }
         )
 
+    pipeline = PipelineDefinition.model_validate(
+        {
+            "kind": "pipeline",
+            "input_schema": _object_schema("software"),
+            "nodes": (first,),
+            "edges": (
+                {
+                    "source": "$input",
+                    "source_output": "software",
+                    "target": "first",
+                    "target_input": "software",
+                },
+            ),
+            "outputs": {"result": "first.result"},
+        }
+    )
+    assert pipeline.edges[0].source == "$input"
+
+    with pytest.raises(ValidationError, match="only one mapping"):
+        PipelineDefinition.model_validate(
+            {
+                "kind": "pipeline",
+                "input_schema": _object_schema("software", "repository"),
+                "nodes": (first,),
+                "edges": (
+                    {
+                        "source": "$input",
+                        "source_output": "software",
+                        "target": "first",
+                        "target_input": "software",
+                    },
+                    {
+                        "source": "$input",
+                        "source_output": "repository",
+                        "target": "first",
+                        "target_input": "software",
+                    },
+                ),
+                "outputs": {"result": "first.result"},
+            }
+        )
+
     with pytest.raises(ValidationError, match="node.output"):
         PipelineDefinition.model_validate(
             {

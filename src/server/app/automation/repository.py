@@ -16,6 +16,8 @@ from .schemas import (
     DefinitionSpec,
     DefinitionSummary,
     DefinitionUpdate,
+    PipelineDefinition,
+    TaskDefinition,
     canonical_spec_hash,
     definition_dependencies,
     generate_definition_id,
@@ -95,11 +97,13 @@ async def _require_unique_name(
 
 
 async def _validate_dependencies(conn: oracledb.AsyncConnection, spec: DefinitionSpec) -> None:
+    pipeline_tasks: dict[str, TaskDefinition] = {}
+    pipeline_nodes = iter(spec.nodes) if isinstance(spec, PipelineDefinition) else iter(())
     for reference, expected_kind, relation in definition_dependencies(spec):
         rows = await execute_sql(
             conn,
             """
-            SELECT d.kind, d.enabled, d.archived
+            SELECT d.kind, d.enabled, d.archived, r.spec
               FROM aio_definitions d
               JOIN aio_definition_revisions r
                 ON r.definition_id = d.definition_id
@@ -113,11 +117,59 @@ async def _validate_dependencies(conn: oracledb.AsyncConnection, spec: Definitio
             raise DefinitionReferenceError(
                 f"{relation} references missing definition revision {reference.definition_id}@{reference.revision}"
             )
-        kind, enabled, archived = rows[0]
+        kind, enabled, archived, dependency_spec = rows[0]
         if kind != expected_kind:
             raise DefinitionReferenceError(f"{relation} requires {expected_kind}, found {kind}")
         if archived or not enabled:
             raise DefinitionReferenceError(f"{relation} references a disabled or archived definition")
+        if isinstance(spec, PipelineDefinition) and relation.startswith("node:"):
+            task_spec = parse_definition_spec(dependency_spec)
+            if not isinstance(task_spec, TaskDefinition):
+                raise DefinitionReferenceError(f"{relation} does not contain a task specification")
+            node = next(pipeline_nodes)
+            pipeline_tasks[node.name] = task_spec
+    if isinstance(spec, PipelineDefinition):
+        _validate_pipeline_contract(spec, pipeline_tasks)
+
+
+def _schema_property(schema: dict, name: str, field: str) -> dict:
+    value = schema.get("properties", {}).get(name)
+    if not isinstance(value, dict):
+        raise DefinitionReferenceError(f"{field} references unknown field {name!r}")
+    return value
+
+
+def _validate_pipeline_contract(spec: PipelineDefinition, tasks: dict[str, TaskDefinition]) -> None:
+    """Validate exact task input/output mappings for one pipeline revision."""
+    mapped_inputs: dict[str, set[str]] = {node.name: set() for node in spec.nodes}
+    for edge in spec.edges:
+        source_schema = spec.input_schema if edge.source == "$input" else tasks[edge.source].output_schema
+        source_property = _schema_property(source_schema, edge.source_output, f"edge source {edge.source}")
+        target_property = _schema_property(
+            tasks[edge.target].input_schema,
+            edge.target_input,
+            f"edge target {edge.target}",
+        )
+        source_type = source_property.get("type")
+        target_type = target_property.get("type")
+        if source_type and target_type and source_type != target_type:
+            raise DefinitionReferenceError(
+                f"edge {edge.source}.{edge.source_output} type {source_type!r} is incompatible with "
+                f"{edge.target}.{edge.target_input} type {target_type!r}"
+            )
+        mapped_inputs[edge.target].add(edge.target_input)
+
+    for node in spec.nodes:
+        required = set(tasks[node.name].input_schema.get("required", []))
+        missing = sorted(required - mapped_inputs[node.name])
+        if missing:
+            raise DefinitionReferenceError(
+                f"node {node.name} is missing mappings for required inputs: {', '.join(missing)}"
+            )
+
+    for output_name, mapping in spec.outputs.items():
+        node_name, _separator, field = mapping.partition(".")
+        _schema_property(tasks[node_name].output_schema, field, f"pipeline output {output_name}")
 
 
 async def validate_dependencies(spec: DefinitionSpec) -> None:

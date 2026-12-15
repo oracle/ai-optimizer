@@ -9,7 +9,9 @@ sidebar_position: 10
 
 Automation definitions are shared deployment configuration stored in the CORE database. Administrators can create and revise definitions. Members can inspect enabled definitions so they can understand the agents, tasks, and pipelines made available to them.
 
-The first storage and API milestone provides the versioned definition registry. The **Agents** authoring page and durable job execution arrive in later milestones.
+The first milestone provides the versioned definition registry and REST API. Durable job execution arrives in a later milestone.
+
+The top-level **Agents** page now provides the authoring experience. Members receive a read-only view of enabled definitions and their revision history. Administrators can create every definition type, validate drafts, save edits as new revisions, disable definitions, clone a revision, and archive definitions.
 
 ## Definition types
 
@@ -75,6 +77,10 @@ curl -X POST https://localhost:8000/v1/automation/definitions \
 To revise it, send the complete replacement specification and the revision you observed. A stale `observed_revision` returns HTTP 409 instead of overwriting another administrator's change.
 
 Task templates accept simple `{{ name }}` placeholders. Each placeholder must correspond to a required input-schema property or a property with a default. Control blocks and arbitrary template expressions are rejected.
+
+The task editor proposes missing placeholder fields as required strings, but applies that proposal only after administrator confirmation. Model, tool, skill, vector-store, Agent Memory, guardrail, evaluation, and execution-profile selectors come from the live safe catalog. An existing unavailable selection remains visible so it can be repaired rather than silently removed. If an MCP tool's input contract changed, the editor identifies the changed tool before saving the current schema hash.
+
+The pipeline editor stores a directed acyclic graph even though its first authoring experience is optimized for linear flows. Each node pins an exact task revision. Mapping rows connect a source output to a target input; use `$input` as the source node to map a named pipeline input into a task. The Server rejects cycles, duplicate target mappings, unknown fields, incompatible field types, missing required task inputs, and invalid pipeline outputs.
 
 ## Catalog and secrets
 

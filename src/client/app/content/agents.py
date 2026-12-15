@@ -1,0 +1,736 @@
+"""Author and inspect versioned automation definitions."""
+
+import json
+import re
+from typing import Any
+
+import httpx
+import streamlit as st
+from streamlit import session_state as state
+
+from client.app.core import helpers
+from client.app.core.api import api_get, api_post, api_put
+from client.app.core.auth import is_admin, locked_notice
+
+DEFINITION_KINDS = (
+    "agent",
+    "task",
+    "pipeline",
+    "skill",
+    "guardrail",
+    "evaluation",
+    "execution_profile",
+)
+_PLACEHOLDER = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
+_EMPTY_OBJECT_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": False,
+}
+
+
+def _json_text(value: Any) -> str:
+    return json.dumps(value, indent=2, sort_keys=True)
+
+
+def _parse_json_object(value: str, field: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field} is not valid JSON: {exc.msg} at line {exc.lineno}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field} must be a JSON object")
+    return parsed
+
+
+def _placeholder_schema_draft(schema: dict[str, Any], template: str) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Return a copy with missing simple placeholders added as required strings."""
+    draft = json.loads(json.dumps(schema))
+    properties = draft.setdefault("properties", {})
+    if not isinstance(properties, dict):
+        raise ValueError("Input schema properties must be a JSON object")
+    required = draft.setdefault("required", [])
+    if not isinstance(required, list):
+        raise ValueError("Input schema required must be a JSON array")
+    missing = tuple(sorted(set(_PLACEHOLDER.findall(template)) - set(properties)))
+    for name in missing:
+        properties[name] = {"type": "string"}
+        if name not in required:
+            required.append(name)
+    return draft, missing
+
+
+def _ref_key(reference: dict[str, Any] | None) -> str | None:
+    if not reference:
+        return None
+    return f"{reference['definition_id']}@{reference['revision']}"
+
+
+def _parse_ref(value: str | None) -> dict[str, Any] | None:
+    if not value:
+        return None
+    definition_id, revision = value.rsplit("@", 1)
+    return {"definition_id": definition_id, "revision": int(revision)}
+
+
+def _definition_options(
+    definitions: list[dict[str, Any]],
+    kind: str,
+    existing: list[dict[str, Any]] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    labels = {
+        f"{item['definition_id']}@{item['current_revision']}": f"{item['name']} · r{item['current_revision']}"
+        for item in definitions
+        if item["kind"] == kind and item.get("enabled") and not item.get("archived")
+    }
+    for reference in existing or []:
+        key = _ref_key(reference)
+        if key and key not in labels:
+            labels[key] = f"{key} · unavailable or not current"
+    return list(labels), labels
+
+
+def _catalog_options(
+    entries: list[dict[str, Any]],
+    existing: list[str] | None = None,
+    *,
+    available_only: bool = True,
+) -> tuple[list[str], dict[str, str]]:
+    labels = {
+        entry["key"]: entry["name"] if entry.get("available") else f"{entry['name']} · unavailable"
+        for entry in entries
+        if entry.get("available") or not available_only
+    }
+    for key in existing or []:
+        if key and key not in labels:
+            labels[key] = f"{key} · unavailable"
+    return list(labels), labels
+
+
+def _model_binding(value: str | None, catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not value:
+        return None
+    entry = next((item for item in catalog if item["key"] == value), None)
+    provider = (entry or {}).get("metadata", {}).get("provider")
+    if not provider:
+        provider, _, model_id = value.partition("/")
+    else:
+        model_id = value.removeprefix(f"{provider}/")
+    return {"provider": provider, "id": model_id}
+
+
+def _tool_bindings(
+    values: list[str],
+    catalog: list[dict[str, Any]],
+    existing_hashes: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    by_key = {entry["key"]: entry for entry in catalog}
+    existing_hashes = existing_hashes or {}
+    return [
+        {
+            "name": key,
+            "schema_hash": by_key.get(key, {}).get("metadata", {}).get("schema_hash") or existing_hashes.get(key, ""),
+        }
+        for key in values
+    ]
+
+
+def _changed_tool_contracts(spec: dict[str, Any], catalog: dict[str, Any]) -> tuple[str, ...]:
+    live_hashes = {entry["key"]: entry.get("metadata", {}).get("schema_hash") for entry in catalog.get("tools", [])}
+    return tuple(
+        tool["name"]
+        for tool in spec.get("tools", [])
+        if live_hashes.get(tool["name"]) and live_hashes[tool["name"]] != tool.get("schema_hash")
+    )
+
+
+def _build_task_spec(values: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    input_schema = _parse_json_object(values["input_schema"], "Input schema")
+    if values.get("add_placeholders"):
+        input_schema, _missing = _placeholder_schema_draft(input_schema, values["instruction_template"])
+    spec: dict[str, Any] = {
+        "kind": "task",
+        "input_schema": input_schema,
+        "instruction_template": values["instruction_template"],
+        "expected_output": values["expected_output"],
+        "output_schema": _parse_json_object(values["output_schema"], "Output schema"),
+        "tools": _tool_bindings(
+            values.get("tools", []),
+            catalog.get("tools", []),
+            values.get("tool_hashes"),
+        ),
+        "skills": [_parse_ref(value) for value in values.get("skills", [])],
+        "vector_stores": [
+            {
+                "database_alias": (entry.get("metadata", {}).get("database_alias") if entry else key.partition("/")[0]),
+                "vector_store": (entry.get("metadata", {}).get("vector_store") if entry else key.partition("/")[2]),
+            }
+            for key in values.get("vector_stores", [])
+            if (entry := next((item for item in catalog.get("vector_stores", []) if item["key"] == key), None))
+            or "/" in key
+        ],
+        "agent_memory": [
+            {"memory_store_id": key, "access": values.get("memory_access", "read")}
+            for key in values.get("memory_stores", [])
+        ],
+        "guardrails": [
+            {"guardrail": _parse_ref(value), "placement": placement}
+            for placement in ("input", "output")
+            for value in values.get(f"{placement}_guardrails", [])
+        ],
+        "evaluations": [_parse_ref(value) for value in values.get("evaluations", [])],
+        "timeout_seconds": values.get("timeout_seconds", 900),
+        "retry": {
+            "max_retries": values.get("max_retries", 0),
+            "initial_backoff_seconds": values.get("initial_backoff_seconds", 1),
+            "max_backoff_seconds": values.get("max_backoff_seconds", 60),
+            "retryable_categories": values.get("retryable_categories", []),
+        },
+    }
+    agent = _parse_ref(values.get("agent"))
+    if agent:
+        spec["agent"] = agent
+        spec["model"] = _model_binding(values.get("model"), catalog.get("models", []))
+    profile = _parse_ref(values.get("execution_profile"))
+    if profile:
+        spec["execution_profile"] = profile
+    return spec
+
+
+def _normalize_rows(value: Any) -> list[dict[str, Any]]:
+    if hasattr(value, "to_dict"):
+        return value.to_dict("records")
+    return list(value or [])
+
+
+def _build_pipeline_spec(values: dict[str, Any]) -> dict[str, Any]:
+    nodes = [
+        {"name": row["name"], "task": _parse_ref(row["task"])}
+        for row in _normalize_rows(values.get("nodes"))
+        if row.get("name") and row.get("task")
+    ]
+    edges = [
+        {
+            "source": row["source"],
+            "source_output": row["source_output"],
+            "target": row["target"],
+            "target_input": row["target_input"],
+        }
+        for row in _normalize_rows(values.get("edges"))
+        if all(row.get(key) for key in ("source", "source_output", "target", "target_input"))
+    ]
+    return {
+        "kind": "pipeline",
+        "input_schema": _parse_json_object(values["input_schema"], "Pipeline input schema"),
+        "nodes": nodes,
+        "edges": edges,
+        "outputs": _parse_json_object(values["outputs"], "Pipeline outputs"),
+    }
+
+
+def _error_message(exc: httpx.HTTPStatusError, context: str) -> str:
+    detail = helpers.extract_error_detail(exc)
+    if isinstance(detail, list) and all(isinstance(item, dict) and "message" in item for item in detail):
+        lines = [f"{item.get('field', 'definition')}: {item['message']}" for item in detail]
+        return f"{context}:\n\n" + "\n".join(f"- {line}" for line in lines)
+    return helpers.format_error(exc, context=context)
+
+
+def _clear_automation_cache() -> None:
+    state.pop("automation_definitions", None)
+    state.pop("automation_catalog", None)
+    state.pop("automation_detail", None)
+
+
+def _load_definitions(force: bool = False) -> list[dict[str, Any]]:
+    if force or "automation_definitions" not in state:
+        state.automation_definitions = api_get(
+            "automation/definitions",
+            params={"archived": "true"} if is_admin() else None,
+        )
+    return state.automation_definitions
+
+
+def _load_catalog(force: bool = False) -> dict[str, Any]:
+    if force or "automation_catalog" not in state:
+        state.automation_catalog = api_get("automation/catalog")
+    return state.automation_catalog
+
+
+def _load_detail(definition_id: str, force: bool = False) -> dict[str, Any]:
+    cached = state.get("automation_detail") or {}
+    if force or cached.get("definition_id") != definition_id:
+        state.automation_detail = api_get(f"automation/definitions/{definition_id}")
+    return state.automation_detail
+
+
+def _validate_spec(definition_id: str, spec: dict[str, Any]) -> bool:
+    try:
+        result = api_post(f"automation/definitions/{definition_id}/validate", json={"spec": spec})
+    except httpx.HTTPStatusError as exc:
+        st.error(_error_message(exc, "Validation failed"), icon="🚨")
+        return False
+    if result.get("valid"):
+        st.success("Definition is valid.")
+        return True
+    for issue in result.get("issues", []):
+        st.error(f"{issue.get('field', 'definition')}: {issue.get('message', 'Invalid definition')}")
+    return False
+
+
+def _save_definition(
+    definition_id: str | None,
+    *,
+    name: str,
+    description: str | None,
+    enabled: bool,
+    spec: dict[str, Any],
+    observed_revision: int | None = None,
+) -> bool:
+    payload = {"name": name, "description": description or None, "enabled": enabled, "spec": spec}
+    try:
+        if definition_id is None:
+            result = api_post("automation/definitions", json=payload)
+        else:
+            payload["observed_revision"] = observed_revision
+            result = api_put(f"automation/definitions/{definition_id}", json=payload)
+    except httpx.HTTPStatusError as exc:
+        context = (
+            "Concurrent update detected; refresh and review the latest revision"
+            if exc.response.status_code == 409
+            else "Save failed"
+        )
+        st.error(_error_message(exc, context), icon="🚨")
+        return False
+    _clear_automation_cache()
+    state.automation_selected_id = result["definition_id"]
+    state.pop("automation_definition_picker", None)
+    st.toast(f"Definition **{result['name']}** saved as revision {result['current_revision']}.", icon="✅")
+    st.rerun()
+    return True
+
+
+def _raw_spec_editor(kind: str, spec: dict[str, Any]) -> dict[str, Any]:
+    raw = st.text_area(
+        "Specification (JSON)",
+        value=_json_text(spec or {"kind": kind}),
+        height=420,
+        help="The server validates the strict schema before saving.",
+    )
+    parsed = _parse_json_object(raw, "Specification")
+    parsed["kind"] = kind
+    return parsed
+
+
+def _agent_editor(spec: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    current_model = spec.get("default_model")
+    current_key = f"{current_model['provider']}/{current_model['id']}" if current_model else None
+    model_options, model_labels = _catalog_options(catalog.get("models", []), [current_key] if current_key else [])
+    role = st.text_input("Role", value=spec.get("role", ""))
+    instructions = st.text_area("Instructions", value=spec.get("instructions", ""), height=220)
+    model = st.selectbox(
+        "Default model",
+        options=[None, *model_options],
+        index=[None, *model_options].index(current_key) if current_key in model_options else 0,
+        format_func=lambda key: "No default" if key is None else model_labels[key],
+    )
+    result = {"kind": "agent", "role": role, "instructions": instructions}
+    if model:
+        result["default_model"] = _model_binding(model, catalog.get("models", []))
+    return result
+
+
+def _skill_editor(spec: dict[str, Any]) -> dict[str, Any]:
+    content = st.text_area("Skill instructions", value=spec.get("content", ""), height=280)
+    references = st.text_area(
+        "References (one per line)",
+        value="\n".join(spec.get("references", [])),
+    )
+    return {
+        "kind": "skill",
+        "content": content,
+        "references": [line.strip() for line in references.splitlines() if line.strip()],
+    }
+
+
+def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalog: dict[str, Any]) -> dict[str, Any]:
+    agent_options, agent_labels = _definition_options(
+        definitions, "agent", [spec["agent"]] if spec.get("agent") else []
+    )
+    current_agent = _ref_key(spec.get("agent"))
+    agent = st.selectbox(
+        "Agent",
+        options=[None, *agent_options],
+        index=[None, *agent_options].index(current_agent) if current_agent in agent_options else 0,
+        format_func=lambda key: "Deterministic task (no agent)" if key is None else agent_labels[key],
+    )
+
+    current_model = spec.get("model")
+    current_model_key = f"{current_model['provider']}/{current_model['id']}" if current_model else None
+    model_options, model_labels = _catalog_options(
+        catalog.get("models", []), [current_model_key] if current_model_key else []
+    )
+    model = st.selectbox(
+        "Model",
+        options=[None, *model_options],
+        index=[None, *model_options].index(current_model_key) if current_model_key in model_options else 0,
+        format_func=lambda key: "Select a model" if key is None else model_labels[key],
+        disabled=agent is None,
+    )
+
+    input_schema = st.text_area(
+        "Input schema (JSON Schema)", value=_json_text(spec.get("input_schema", _EMPTY_OBJECT_SCHEMA)), height=220
+    )
+    instruction_template = (
+        st.text_area("Instruction template", value=spec.get("instruction_template", ""), height=160) or ""
+    )
+    expected_output = st.text_area("Expected output", value=spec.get("expected_output", ""), height=100)
+    output_schema = st.text_area(
+        "Output schema (JSON Schema)", value=_json_text(spec.get("output_schema", _EMPTY_OBJECT_SCHEMA)), height=220
+    )
+    parsed_input = _parse_json_object(input_schema, "Input schema")
+    _draft, missing = _placeholder_schema_draft(parsed_input, instruction_template)
+    add_placeholders = False
+    if missing:
+        st.warning("Template fields missing from the input schema: " + ", ".join(missing))
+        add_placeholders = st.checkbox("Add these fields as required strings when saving")
+    preview = _PLACEHOLDER.sub(lambda match: f"<{match.group(1)}>", instruction_template)
+    st.caption("Compiled prompt preview")
+    st.code(preview or "No instruction template", wrap_lines=True)
+
+    current_tools = [tool["name"] for tool in spec.get("tools", [])]
+    changed_tools = _changed_tool_contracts(spec, catalog)
+    if changed_tools:
+        st.warning(
+            "Tool input contracts changed since this revision was saved: "
+            + ", ".join(changed_tools)
+            + ". Saving this form adopts the current contracts."
+        )
+    tool_options, tool_labels = _catalog_options(catalog.get("tools", []), current_tools)
+    tools = st.multiselect(
+        "Allowed tools",
+        options=tool_options,
+        default=current_tools,
+        format_func=lambda key: tool_labels[key],
+    )
+
+    skill_options, skill_labels = _definition_options(definitions, "skill", spec.get("skills", []))
+    skills = st.multiselect(
+        "Skills",
+        options=skill_options,
+        default=[key for item in spec.get("skills", []) if (key := _ref_key(item))],
+        format_func=lambda key: skill_labels[key],
+    )
+    vector_current = [f"{item['database_alias']}/{item['vector_store']}" for item in spec.get("vector_stores", [])]
+    vector_options, vector_labels = _catalog_options(catalog.get("vector_stores", []), vector_current)
+    vector_stores = st.multiselect(
+        "RAG vector stores",
+        options=vector_options,
+        default=vector_current,
+        format_func=lambda key: vector_labels[key],
+    )
+    memory_current = [item["memory_store_id"] for item in spec.get("agent_memory", [])]
+    memory_options, memory_labels = _catalog_options(catalog.get("memory_stores", []), memory_current)
+    memory_stores = st.multiselect(
+        "Agent Memory stores",
+        options=memory_options,
+        default=memory_current,
+        format_func=lambda key: memory_labels[key],
+    )
+    memory_access = st.selectbox(
+        "Agent Memory access",
+        options=("read", "append", "read_write"),
+        index=("read", "append", "read_write").index(
+            spec.get("agent_memory", [{}])[0].get("access", "read") if spec.get("agent_memory") else "read"
+        ),
+        disabled=not memory_stores,
+    )
+
+    guardrails = spec.get("guardrails", [])
+    guardrail_refs = [item["guardrail"] for item in guardrails]
+    guardrail_options, guardrail_labels = _definition_options(definitions, "guardrail", guardrail_refs)
+    input_guardrails = st.multiselect(
+        "Input guardrails",
+        options=guardrail_options,
+        default=[_ref_key(item["guardrail"]) for item in guardrails if item["placement"] == "input"],
+        format_func=lambda key: guardrail_labels[key],
+    )
+    output_guardrails = st.multiselect(
+        "Output guardrails",
+        options=guardrail_options,
+        default=[_ref_key(item["guardrail"]) for item in guardrails if item["placement"] == "output"],
+        format_func=lambda key: guardrail_labels[key],
+    )
+    evaluation_options, evaluation_labels = _definition_options(definitions, "evaluation", spec.get("evaluations", []))
+    evaluations = st.multiselect(
+        "Evaluations",
+        options=evaluation_options,
+        default=[key for item in spec.get("evaluations", []) if (key := _ref_key(item))],
+        format_func=lambda key: evaluation_labels[key],
+    )
+    current_profile = _ref_key(spec.get("execution_profile"))
+    profile_options, profile_labels = _definition_options(
+        definitions, "execution_profile", [spec["execution_profile"]] if spec.get("execution_profile") else []
+    )
+    execution_profile = st.selectbox(
+        "Execution profile",
+        options=[None, *profile_options],
+        index=[None, *profile_options].index(current_profile) if current_profile in profile_options else 0,
+        format_func=lambda key: "No sandbox" if key is None else profile_labels[key],
+    )
+    timeout_seconds = st.number_input(
+        "Timeout (seconds)", min_value=1, max_value=86_400, value=spec.get("timeout_seconds", 900)
+    )
+    max_retries = st.number_input(
+        "Maximum retries", min_value=0, max_value=10, value=spec.get("retry", {}).get("max_retries", 0)
+    )
+    initial_backoff_seconds = st.number_input(
+        "Initial retry backoff (seconds)",
+        min_value=0.0,
+        max_value=3600.0,
+        value=float(spec.get("retry", {}).get("initial_backoff_seconds", 1)),
+    )
+    max_backoff_seconds = st.number_input(
+        "Maximum retry backoff (seconds)",
+        min_value=0.0,
+        max_value=86_400.0,
+        value=float(spec.get("retry", {}).get("max_backoff_seconds", 60)),
+    )
+    retryable_categories_text = st.text_input(
+        "Retryable failure categories (comma separated)",
+        value=", ".join(spec.get("retry", {}).get("retryable_categories", [])),
+    )
+    return _build_task_spec(
+        {
+            "agent": agent,
+            "model": model,
+            "input_schema": input_schema,
+            "instruction_template": instruction_template,
+            "expected_output": expected_output,
+            "output_schema": output_schema,
+            "add_placeholders": add_placeholders,
+            "tools": tools,
+            "tool_hashes": {tool["name"]: tool["schema_hash"] for tool in spec.get("tools", [])},
+            "skills": skills,
+            "vector_stores": vector_stores,
+            "memory_stores": memory_stores,
+            "memory_access": memory_access,
+            "input_guardrails": input_guardrails,
+            "output_guardrails": output_guardrails,
+            "evaluations": evaluations,
+            "execution_profile": execution_profile,
+            "timeout_seconds": timeout_seconds,
+            "max_retries": max_retries,
+            "initial_backoff_seconds": initial_backoff_seconds,
+            "max_backoff_seconds": max_backoff_seconds,
+            "retryable_categories": [value.strip() for value in retryable_categories_text.split(",") if value.strip()],
+        },
+        catalog,
+    )
+
+
+def _pipeline_editor(spec: dict[str, Any], definitions: list[dict[str, Any]]) -> dict[str, Any]:
+    existing_nodes = spec.get("nodes", [])
+    task_options, task_labels = _definition_options(definitions, "task", [node["task"] for node in existing_nodes])
+    input_schema = st.text_area(
+        "Pipeline input schema",
+        value=_json_text(spec.get("input_schema", _EMPTY_OBJECT_SCHEMA)),
+        height=220,
+    )
+    node_rows = [{"name": node["name"], "task": _ref_key(node["task"])} for node in existing_nodes] or [
+        {"name": "step_1", "task": task_options[0] if task_options else ""}
+    ]
+    nodes = st.data_editor(
+        node_rows,
+        num_rows="dynamic",
+        hide_index=True,
+        column_config={
+            "name": st.column_config.TextColumn("Node name", required=True),
+            "task": st.column_config.SelectboxColumn(
+                "Pinned task revision",
+                options=task_options,
+                required=True,
+                help="Selections pin the displayed task revision.",
+            ),
+        },
+        key="automation_pipeline_nodes",
+    )
+    edge_rows = spec.get("edges", [])
+    edges = st.data_editor(
+        edge_rows,
+        num_rows="dynamic",
+        hide_index=True,
+        column_config={
+            "source": st.column_config.TextColumn("Source node", required=True),
+            "source_output": st.column_config.TextColumn("Source output", required=True),
+            "target": st.column_config.TextColumn("Target node", required=True),
+            "target_input": st.column_config.TextColumn("Target input", required=True),
+        },
+        key="automation_pipeline_edges",
+    )
+    st.caption("Use `$input` as the source node to map a declared pipeline input into a task input.")
+    st.caption("Exact output-to-input mappings")
+    st.dataframe(edges, hide_index=True, use_container_width=True)
+    outputs = st.text_area(
+        "Pipeline outputs (JSON object mapping output names to node.output)",
+        value=_json_text(spec.get("outputs", {"result": "step_1.result"})),
+        height=140,
+    )
+    return _build_pipeline_spec({"input_schema": input_schema, "nodes": nodes, "edges": edges, "outputs": outputs})
+
+
+def _render_history(definition_id: str) -> None:
+    revisions = api_get(f"automation/definitions/{definition_id}/revisions")
+    for revision in revisions:
+        with st.expander(f"Revision {revision['revision']} · {revision['created']}"):
+            st.code(_json_text(revision["spec"]), language="json")
+            dependencies = api_get(
+                f"automation/definitions/{definition_id}/revisions/{revision['revision']}/dependencies"
+            )
+            if dependencies:
+                st.dataframe(dependencies, hide_index=True, use_container_width=True)
+            else:
+                st.caption("This revision has no definition dependencies.")
+
+
+def _render_admin_actions(detail: dict[str, Any]) -> None:
+    definition_id = detail["definition_id"]
+    with st.expander("Clone or archive"):
+        with st.form(f"clone-{definition_id}"):
+            clone_name = st.text_input("Clone name", value=f"Copy of {detail['name']}")
+            if st.form_submit_button("Clone"):
+                try:
+                    clone = api_post(f"automation/definitions/{definition_id}/clone", json={"name": clone_name})
+                except httpx.HTTPStatusError as exc:
+                    st.error(_error_message(exc, "Clone failed"), icon="🚨")
+                else:
+                    _clear_automation_cache()
+                    state.automation_selected_id = clone["definition_id"]
+                    state.pop("automation_definition_picker", None)
+                    st.rerun()
+        if st.button("Archive", type="secondary", disabled=detail.get("archived", False)):
+            try:
+                api_post(f"automation/definitions/{definition_id}/archive")
+            except httpx.HTTPStatusError as exc:
+                st.error(_error_message(exc, "Archive failed"), icon="🚨")
+            else:
+                _clear_automation_cache()
+                state.pop("automation_selected_id", None)
+                state.pop("automation_definition_picker", None)
+                st.rerun()
+
+
+def _render_editor(
+    kind: str,
+    detail: dict[str, Any] | None,
+    definitions: list[dict[str, Any]],
+    catalog: dict[str, Any],
+) -> None:
+    spec = detail["revision"]["spec"] if detail else {"kind": kind}
+    definition_id = detail["definition_id"] if detail else None
+    with st.form(f"automation-editor-{definition_id or kind}"):
+        name = st.text_input("Name", value=detail["name"] if detail else "")
+        description = st.text_area("Description", value=(detail or {}).get("description") or "", height=90)
+        enabled = st.checkbox("Enabled", value=(detail or {}).get("enabled", True))
+        try:
+            if kind == "agent":
+                edited_spec = _agent_editor(spec, catalog)
+            elif kind == "task":
+                edited_spec = _task_editor(spec, definitions, catalog)
+            elif kind == "pipeline":
+                edited_spec = _pipeline_editor(spec, definitions)
+            elif kind == "skill":
+                edited_spec = _skill_editor(spec)
+            else:
+                edited_spec = _raw_spec_editor(kind, spec)
+        except ValueError as exc:
+            st.error(str(exc))
+            edited_spec = None
+        validate = st.form_submit_button("Validate", disabled=edited_spec is None)
+        save = st.form_submit_button(
+            "Save new revision" if detail else "Create", type="primary", disabled=edited_spec is None
+        )
+    if validate and edited_spec is not None:
+        _validate_spec(definition_id or "draft", edited_spec)
+    if save and edited_spec is not None:
+        _save_definition(
+            definition_id,
+            name=name,
+            description=description,
+            enabled=enabled,
+            spec=edited_spec,
+            observed_revision=detail["current_revision"] if detail else None,
+        )
+
+
+def main() -> None:
+    st.title("Agents")
+    st.caption("Create and inspect versioned agents, tasks, pipelines, and their supporting definitions.")
+    try:
+        definitions = _load_definitions()
+        catalog = _load_catalog()
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load automation definitions"), icon="🚨")
+        return
+
+    toolbar, _space = st.columns([0.25, 0.75])
+    if toolbar.button("Refresh"):
+        _clear_automation_cache()
+        st.rerun()
+    kind = st.selectbox(
+        "Definition type",
+        options=DEFINITION_KINDS,
+        format_func=lambda value: value.replace("_", " ").title(),
+        key="automation_kind",
+    )
+    matching = [item for item in definitions if item["kind"] == kind]
+    choices = [None, *[item["definition_id"] for item in matching]]
+    labels = {item["definition_id"]: f"{item['name']} · r{item['current_revision']}" for item in matching}
+    current = state.get("automation_selected_id")
+    if current not in choices:
+        current = None
+    selected_id = st.selectbox(
+        "Definition",
+        choices,
+        index=choices.index(current),
+        format_func=lambda value: f"New {kind.replace('_', ' ')}" if value is None else labels[value],
+        key="automation_definition_picker",
+    )
+    state.automation_selected_id = selected_id
+    try:
+        detail = _load_detail(selected_id) if selected_id else None
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load definition"), icon="🚨")
+        return
+
+    if detail:
+        status = "Archived" if detail["archived"] else "Enabled" if detail["enabled"] else "Disabled"
+        st.caption(f"{detail['definition_id']} · Revision {detail['current_revision']} · {status}")
+    definition_tab, history_tab = st.tabs(["Definition", "Revisions and dependencies"])
+    with definition_tab:
+        if is_admin():
+            _render_editor(kind, detail, definitions, catalog)
+            if detail:
+                _render_admin_actions(detail)
+        elif detail:
+            locked_notice()
+            st.subheader(detail["name"])
+            if detail.get("description"):
+                st.write(detail["description"])
+            st.code(_json_text(detail["revision"]["spec"]), language="json")
+        else:
+            locked_notice()
+            st.info("Select an enabled definition to inspect it.")
+    with history_tab:
+        if detail:
+            try:
+                _render_history(detail["definition_id"])
+            except httpx.HTTPError as exc:
+                st.error(helpers.format_error(exc, context="Could not load revision history"), icon="🚨")
+        else:
+            st.info("Save or select a definition to inspect its revisions.")
+
+
+if __name__ == "__main__":
+    main()

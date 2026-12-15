@@ -342,13 +342,19 @@ class PipelineDefinition(DefinitionSpecBase):
         known = set(names)
         incoming = {name: 0 for name in names}
         adjacency = {name: [] for name in names}
+        mapped_inputs: set[tuple[str, str]] = set()
         for edge in self.edges:
-            if edge.source not in known or edge.target not in known:
+            if (edge.source not in known and edge.source != "$input") or edge.target not in known:
                 raise ValueError("pipeline edges must reference existing nodes")
             if edge.source == edge.target:
                 raise ValueError("pipeline nodes cannot depend on themselves")
-            adjacency[edge.source].append(edge.target)
-            incoming[edge.target] += 1
+            target_input = (edge.target, edge.target_input)
+            if target_input in mapped_inputs:
+                raise ValueError("pipeline node inputs can have only one mapping")
+            mapped_inputs.add(target_input)
+            if edge.source != "$input":
+                adjacency[edge.source].append(edge.target)
+                incoming[edge.target] += 1
         ready = [name for name, count in incoming.items() if count == 0]
         visited = 0
         while ready:

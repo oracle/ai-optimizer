@@ -11,6 +11,7 @@ from server.app.automation.schemas import (
     AgentDefinition,
     DefinitionCreate,
     DefinitionUpdate,
+    PipelineDefinition,
     SkillDefinition,
     TaskDefinition,
 )
@@ -90,6 +91,43 @@ async def test_definition_repository_revisions_dependencies_and_archive(configur
             actor,
         )
         created_ids.append(task.definition_id)
+
+        pipeline = await repository.create_definition(
+            DefinitionCreate(
+                name=f"Research pipeline {actor.hex[:8]}",
+                spec=PipelineDefinition.model_validate(
+                    {
+                        "kind": "pipeline",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"question": {"type": "string"}},
+                            "required": ["question"],
+                        },
+                        "nodes": [
+                            {
+                                "name": "research",
+                                "task": {"definition_id": task.definition_id, "revision": 1},
+                            }
+                        ],
+                        "edges": [
+                            {
+                                "source": "$input",
+                                "source_output": "question",
+                                "target": "research",
+                                "target_input": "question",
+                            }
+                        ],
+                        "outputs": {"answer": "research.answer"},
+                    }
+                ),
+            ),
+            actor,
+        )
+        created_ids.append(pipeline.definition_id)
+        assert {
+            (item.dependency_definition_id, item.dependency_revision)
+            for item in await repository.list_dependencies(pipeline.definition_id, 1)
+        } == {(task.definition_id, 1)}
 
         async with pool.acquire() as conn:
             previous_autocommit = conn.autocommit
