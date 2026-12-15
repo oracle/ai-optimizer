@@ -8,20 +8,33 @@ import asyncio
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 import httpx
 import streamlit as st
 from streamlit import session_state as state
 
+from client.app.content.memory import display_memory, load_memory_stores
 from client.app.core import sidebar
-from client.app.core.api import _base_url, _headers, api_delete, api_get, api_patch, api_post
-from client.app.core.auth import is_admin
+from client.app.core.api import _base_url, _headers, api_delete, api_get, api_patch
 from client.app.core.helpers import format_error
 from net_addressing import verify_for_url
 
 LOGGER = logging.getLogger("content.chatbot")
 DEFAULT_MEMORY_STORE_ID = "AIO_MEMORY_DEF"
+CHAT_TAB = "💬 Chat"
+MEMORY_TAB = "🧠 Memory"
+_CHAT_RESOURCE_CACHE_SECONDS = 30.0
+_STREAM_RENDER_INTERVAL_SECONDS = 0.05
+MEMORY_TYPE_LABELS = {
+    "memory": "Memory — general context",
+    "fact": "Fact — information to retain",
+    "preference": "Preference — a preferred way of working",
+    "guideline": "Guideline — a rule to follow",
+}
 
 
 #####################################################
@@ -155,7 +168,30 @@ def _memory_store_params(memory_store_id: str) -> dict[str, str]:
     return {"memory_store_id": memory_store_id}
 
 
-def _start_conversation(*, persist: bool = True, memory_store_id: str = DEFAULT_MEMORY_STORE_ID) -> None:
+def _cached_chat_resource(key: str, loader: Callable[[], Any]) -> Any:
+    """Reuse navigation data briefly so a prompt submit starts without redundant API reads."""
+    now = time.monotonic()
+    cached = state.get(key)
+    if cached is not None and now - cached[0] < _CHAT_RESOURCE_CACHE_SECONDS:
+        return cached[1]
+    value = loader()
+    state[key] = (now, value)
+    return value
+
+
+def _invalidate_chat_resources(*resources: str) -> None:
+    prefixes = tuple(f"_chat_cache_{resource}" for resource in resources)
+    for key in list(state):
+        if isinstance(key, str) and key.startswith(prefixes):
+            state.pop(key, None)
+
+
+def _start_conversation(
+    *,
+    persist: bool = False,
+    use_memories: bool = True,
+    memory_store_id: str = DEFAULT_MEMORY_STORE_ID,
+) -> None:
     """Start a fresh saved or incognito conversation."""
     if persist:
         try:
@@ -163,11 +199,12 @@ def _start_conversation(*, persist: bool = True, memory_store_id: str = DEFAULT_
         except httpx.HTTPError:
             st.toast("Unable to start a persisted conversation. Please retry.", icon="⚠️")
             return
+        _invalidate_chat_resources("history", "conversations", "memory_stores")
     state.pop("private_chat_messages", None)
     state["persist_chat"] = persist
-    state["memory_store_id"] = memory_store_id if persist else DEFAULT_MEMORY_STORE_ID
+    state["memory_store_id"] = memory_store_id if persist or use_memories else DEFAULT_MEMORY_STORE_ID
     state.pop("creating_conversation", None)
-    _close_conversation_editor()
+    _close_conversation_dialogs()
 
 
 def _choose_conversation(selection_key: str, current_thread_id: str | None) -> None:
@@ -184,25 +221,31 @@ def _resume_conversation(thread_id: str, memory_store_id: str = DEFAULT_MEMORY_S
         st.toast(format_error(exc), icon="⚠️")
         return
     state.pop("private_chat_messages", None)
+    _invalidate_chat_resources("history", "memory_stores")
     state["persist_chat"] = True
     state["memory_store_id"] = memory_store_id
-    _close_conversation_editor()
+    _close_conversation_dialogs()
 
 
-def _close_conversation_editor() -> None:
-    state.pop("editing_conversation", None)
+def _close_conversation_dialogs() -> None:
+    state.pop("renaming_conversation", None)
+    state.pop("deleting_conversation", None)
+
+
+def _close_rename_conversation() -> None:
+    state.pop("renaming_conversation", None)
+
+
+def _close_delete_conversation() -> None:
+    state.pop("deleting_conversation", None)
 
 
 def _close_new_conversation() -> None:
     state.pop("creating_conversation", None)
 
 
-def _close_memory_settings() -> None:
-    state.pop("show_memory_settings", None)
-
-
-@st.dialog("Edit conversation", on_dismiss=_close_conversation_editor)
-def _edit_conversation(thread_id: str, title: str, memory_store_id: str = DEFAULT_MEMORY_STORE_ID) -> None:
+@st.dialog("Rename conversation", on_dismiss=_close_rename_conversation)
+def _rename_conversation(thread_id: str, title: str, memory_store_id: str = DEFAULT_MEMORY_STORE_ID) -> None:
     with st.form("conversation_title"):
         name = st.text_input("Conversation name", value=title, max_chars=100)
         save = st.form_submit_button("Save name")
@@ -220,13 +263,16 @@ def _edit_conversation(thread_id: str, title: str, memory_store_id: str = DEFAUL
         except httpx.HTTPError as exc:
             st.error(format_error(exc))
         else:
-            _close_conversation_editor()
+            _invalidate_chat_resources("conversations")
+            _close_rename_conversation()
             st.rerun()
-        return
 
-    st.divider()
-    confirm = st.checkbox("Permanently delete this conversation")
-    if st.button("Delete conversation", type="primary", disabled=not confirm) and confirm:
+
+@st.dialog("Delete conversation", on_dismiss=_close_delete_conversation)
+def _delete_conversation(thread_id: str, title: str, memory_store_id: str = DEFAULT_MEMORY_STORE_ID) -> None:
+    conversation_name = title or "this conversation"
+    st.warning(f'Permanently delete "{conversation_name}" and its saved memory?')
+    if st.button("Confirm", type="primary"):
         try:
             api_delete(
                 f"chat/conversations/{thread_id}",
@@ -236,7 +282,8 @@ def _edit_conversation(thread_id: str, title: str, memory_store_id: str = DEFAUL
         except httpx.HTTPError as exc:
             st.error(format_error(exc))
         else:
-            _close_conversation_editor()
+            _invalidate_chat_resources("history", "conversations", "memory_stores")
+            _close_delete_conversation()
             st.rerun()
 
 
@@ -257,81 +304,36 @@ def _preferred_memory_store(stores: list[dict]) -> str:
 
 @st.dialog("New conversation", on_dismiss=_close_new_conversation)
 def _new_conversation(stores: list[dict]) -> None:
-    persist = st.checkbox("Persist conversation", value=True)
+    persist = st.checkbox(
+        "Persist conversation",
+        value=False,
+        help=state.get("optimizer_help", {}).get("persist_conversation"),
+    )
     available = [store for store in stores if store.get("available")]
+    use_memories = state.get("runtime_memories_enabled", True)
+    needs_store = persist or use_memories
     selected: str | None = state.get("memory_store_id", DEFAULT_MEMORY_STORE_ID)
     available_ids = [store["memory_store_id"] for store in available]
     if selected not in available_ids:
         selected = DEFAULT_MEMORY_STORE_ID
-    if persist:
+    if needs_store:
         if available:
+            store_labels = {store["memory_store_id"]: _store_label(store) for store in available}
             selected = st.selectbox(
                 "Memory store",
                 available_ids,
                 index=available_ids.index(selected) if selected in available_ids else 0,
-                format_func=lambda store_id: _store_label(
-                    next(store for store in available if store["memory_store_id"] == store_id)
-                ),
+                format_func=store_labels.__getitem__,
             )
         else:
-            st.error("Saved conversations are unavailable. Start an incognito conversation or retry later.")
-    if st.button("Start conversation", type="primary", disabled=persist and not available):
-        _start_conversation(persist=persist, memory_store_id=selected or DEFAULT_MEMORY_STORE_ID)
+            st.error("Memory Stores are unavailable. Turn off Memories or retry later.")
+    if st.button("Start conversation", type="primary", disabled=needs_store and not available):
+        _start_conversation(
+            persist=persist,
+            use_memories=use_memories,
+            memory_store_id=selected or DEFAULT_MEMORY_STORE_ID,
+        )
         st.rerun()
-
-
-@st.dialog("Memory settings", on_dismiss=_close_memory_settings)
-def _memory_settings(stores: list[dict]) -> None:
-    for store in stores:
-        st.markdown(f"**{_store_label(store)}**")
-        if store.get("description"):
-            st.caption(store["description"])
-        if store.get("unavailable_reason"):
-            st.caption(store["unavailable_reason"])
-
-    if is_admin():
-        st.divider()
-        st.subheader("Create memory store")
-        models = [
-            model
-            for model in state.get("settings", {}).get("model_configs", [])
-            if model.get("type") == "embed" and model.get("enabled") and model.get("status") == "available"
-        ]
-        model_keys = [f"{model['provider']}/{model['id']}" for model in models]
-        with st.form("create_memory_store"):
-            alias = st.text_input("Name", max_chars=128)
-            description = st.text_area("Description (optional)", max_chars=1000)
-            model_key = st.selectbox("Embedding model", model_keys, disabled=not model_keys)
-            create = st.form_submit_button("Create", disabled=not model_keys)
-        if create:
-            provider, model_id = model_key.split("/", 1)
-            try:
-                api_post(
-                    "chat/memory-stores",
-                    json={
-                        "alias": alias,
-                        "description": description or None,
-                        "embedding_model": {"provider": provider, "id": model_id},
-                    },
-                    timeout=180,
-                )
-            except httpx.HTTPError as exc:
-                st.error(format_error(exc))
-            else:
-                st.rerun()
-
-    st.divider()
-    confirm = st.checkbox("Permanently forget all my saved conversations and memories")
-    if st.button("Forget all", type="primary", disabled=not confirm) and confirm:
-        try:
-            api_delete("chat/memory", timeout=60)
-        except httpx.HTTPError as exc:
-            st.error(format_error(exc))
-        else:
-            state["persist_chat"] = True
-            state["memory_store_id"] = DEFAULT_MEMORY_STORE_ID
-            state.pop("private_chat_messages", None)
-            st.rerun()
 
 
 def _conversation_controls(
@@ -339,13 +341,18 @@ def _conversation_controls(
     thread_id: str | None,
     memory_store_id: str = DEFAULT_MEMORY_STORE_ID,
     stores: list[dict] | None = None,
+    *,
+    use_memories: bool = True,
 ) -> None:
-    """Choose a chat and edit its title or delete it from a single toolbar."""
+    """Choose a chat, rename it, or delete it from a single toolbar."""
     labels = {}
     title = ""
     placeholder = "Choose a conversation" if persist else "Incognito"
     try:
-        conversations = api_get("chat/conversations", params=_memory_store_params(memory_store_id))
+        conversations = _cached_chat_resource(
+            f"_chat_cache_conversations_{memory_store_id}",
+            lambda: api_get("chat/conversations", params=_memory_store_params(memory_store_id)),
+        )
     except httpx.HTTPError:
         conversations = []
         if persist:
@@ -378,22 +385,24 @@ def _conversation_controls(
         help=state.get("optimizer_help", {}).get("conversation_picker"),
         width=260,
     )
-    if row.button("Edit", disabled=thread_id is None):
-        state["editing_conversation"] = thread_id
-    if thread_id is not None and state.get("editing_conversation") == thread_id:
-        _edit_conversation(thread_id, title, memory_store_id)
-    if row.button("Memory"):
-        state["show_memory_settings"] = True
+    if row.button("Rename", disabled=thread_id is None):
+        state["renaming_conversation"] = thread_id
+    if row.button("Delete", disabled=thread_id is None):
+        state["deleting_conversation"] = thread_id
+    if thread_id is not None and state.get("renaming_conversation") == thread_id:
+        _rename_conversation(thread_id, title, memory_store_id)
+    if thread_id is not None and state.get("deleting_conversation") == thread_id:
+        _delete_conversation(thread_id, title, memory_store_id)
     if state.get("creating_conversation"):
         _new_conversation(stores or [])
-    if state.get("show_memory_settings"):
-        _memory_settings(stores or [])
-    if persist:
+    if use_memories:
         store = next((item for item in stores or [] if item["memory_store_id"] == memory_store_id), None)
         suffix = f" · {_store_label(store)}" if store else ""
-        st.caption(f"Persisted{suffix}")
+        mode = "Saved conversation" if persist else "Incognito"
+        st.caption(f"{mode} · Memories on{suffix}")
     else:
-        st.caption("Incognito is active. This chat disappears when you refresh or sign out.")
+        mode = "Saved conversation" if persist else "Incognito"
+        st.caption(f"{mode} · Memories off")
 
 
 async def _stream_chat(body: dict, metadata: dict):
@@ -439,6 +448,7 @@ async def _stream_chat(body: dict, metadata: dict):
                                 "memory_failure",
                                 "memory_retryable",
                                 "memory_turn_id",
+                                "memory_context",
                             ):
                                 if data.get(key) is not None:
                                     metadata[key] = data[key]
@@ -487,12 +497,26 @@ def _save_private_turn(user_input: str, answer: str, metadata: dict) -> None:
     state["private_chat_messages"] = visible[-40:]
 
 
-def _show_turn_metadata(metadata: dict) -> None:
-    if metadata.get("memory_degraded"):
-        if metadata.get("memory_failure") == "retrieval":
-            st.warning("Saved memory was unavailable for this reply.")
-        elif metadata.get("memory_failure") == "persistence":
-            st.warning("This reply was not saved. You can retry without rerunning the model.")
+def _show_memory_details(metadata: dict, *, key: str) -> None:
+    memory_context = metadata.get("memory_context")
+    if not memory_context:
+        return
+    with st.expander(f"Memory used ({len(memory_context)})", expanded=False):
+        for memory in memory_context:
+            with st.container(border=True):
+                memory_type = memory.get("record_type") or "memory"
+                st.caption(MEMORY_TYPE_LABELS.get(memory_type, memory_type.title()))
+                st.write(memory["content"])
+        if st.button("Manage Memory", key=f"{key}_manage_memory", icon="🧠"):
+            state["chatbot_requested_tab"] = MEMORY_TAB
+            st.rerun()
+
+
+def _show_turn_metadata(metadata: dict, *, key: str = "memory") -> None:
+    if metadata.get("memory_failure") == "retrieval":
+        st.warning("Saved memory was unavailable for this reply.")
+    elif metadata.get("memory_failure") == "persistence":
+        st.warning("This reply was not saved. You can retry without rerunning the model.")
     token_usage = metadata.get("token_usage")
     if token_usage:
         st.caption(
@@ -506,6 +530,17 @@ def _show_turn_metadata(metadata: dict) -> None:
     resp_sql_meta = metadata.get("sql_metadata")
     if resp_sql_meta:
         show_sql_details(resp_sql_meta)
+    _show_memory_details(metadata, key=key)
+
+
+def _render_stream_chunk(placeholder: Any, chunks: list[str], chunk: str, last_rendered_at: float | None) -> float:
+    """Append one chunk and repaint at a bounded rate."""
+    chunks.append(chunk)
+    now = time.monotonic()
+    if last_rendered_at is None or now - last_rendered_at >= _STREAM_RENDER_INTERVAL_SECONDS:
+        placeholder.markdown(escape_markdown_latex("".join(chunks)))
+        return now
+    return last_rendered_at
 
 
 async def _handle_chat(
@@ -514,12 +549,14 @@ async def _handle_chat(
     persist: bool,
     thread_id: str | None,
     memory_store_id: str = DEFAULT_MEMORY_STORE_ID,
+    use_memories: bool = True,
 ) -> bool:
     """Handle chat input with animated thinking indicator and streaming response."""
     with st.chat_message("assistant"):
         try:
             placeholder = st.empty()
-            full_response = ""
+            response_chunks: list[str] = []
+            last_rendered_at: float | None = None
             metadata: dict = {}
 
             # Animated thinking indicator
@@ -535,15 +572,24 @@ async def _handle_chat(
             try:
                 messages = [] if persist else _private_history()
                 messages.append({"role": "user", "content": user_input})
-                body = {"messages": messages, "persist": persist, "thread_id": thread_id}
-                if persist:
+                body = {
+                    "messages": messages,
+                    "persist": persist,
+                    "thread_id": thread_id,
+                    "use_memories": use_memories,
+                }
+                if persist or use_memories:
                     body["memory_store_id"] = memory_store_id
                 async for chunk in _stream_chat(body, metadata):
                     if thinking_task and not thinking_task.done():
                         thinking_task.cancel()
                         thinking_task = None
-                    full_response += chunk
-                    placeholder.markdown(escape_markdown_latex(full_response))
+                    last_rendered_at = _render_stream_chunk(
+                        placeholder,
+                        response_chunks,
+                        chunk,
+                        last_rendered_at,
+                    )
             finally:
                 if thinking_task and not thinking_task.done():
                     thinking_task.cancel()
@@ -556,8 +602,10 @@ async def _handle_chat(
                 st.warning("This reply was not saved to conversation history.")
             if not persist and metadata["complete"]:
                 _save_private_turn(user_input, answer, metadata)
+            elif metadata["persisted"]:
+                _invalidate_chat_resources("history", "conversations")
 
-            _show_turn_metadata(metadata)
+            _show_turn_metadata(metadata, key=f"memory_live_{thread_id}_{len(answer)}")
             return metadata["persisted"]
         except httpx.HTTPStatusError as exc:
             st.error(format_error(exc), icon="🚨")
@@ -571,66 +619,131 @@ async def _handle_chat(
     return False
 
 
-#####################################################
-# Sidebar
-#####################################################
-sidebar.toolkit_sidebar()
-sidebar.history_sidebar()
-model_options = sidebar.lm_sidebar()
-sidebar.vector_search_sidebar()
-#####################################################
-# Chat Area
-#####################################################
-if not model_options:
-    st.error("No language models are configured and/or enabled. Disabling Client.", icon="🛑")
-    st.stop()
-
-if not state.get("enable_client", True):
-    st.stop()
-
-persist_chat = state.get("persist_chat", True)
-memory_store_id = state.get("memory_store_id", DEFAULT_MEMORY_STORE_ID)
-try:
-    memory_stores = api_get("chat/memory-stores")
-except httpx.HTTPError:
-    memory_stores = []
-if "memory_store_id" not in state:
-    memory_store_id = _preferred_memory_store(memory_stores)
-    state["memory_store_id"] = memory_store_id
-thread_id = None
-if persist_chat:
-    try:
-        conversation = api_get("chat/history", params=_memory_store_params(memory_store_id))
-        chat_messages = conversation["messages"]
-        thread_id = conversation["thread_id"]
-        memory_store_id = conversation["memory_store_id"]
+def _load_chat_messages(
+    persist_chat: bool,
+    memory_store_id: str,
+    memory_stores: list[dict],
+    *,
+    use_memories: bool,
+) -> tuple[str, str | None, list[dict]]:
+    """Load the active conversation without querying the Memory tab."""
+    if "memory_store_id" not in state:
+        memory_store_id = _preferred_memory_store(memory_stores)
         state["memory_store_id"] = memory_store_id
-    except httpx.HTTPError:
-        _conversation_controls(persist_chat, None, memory_store_id, memory_stores)
-        st.error("Conversation history is unavailable. Refresh the page or choose Incognito to keep chatting.")
+    thread_id = None
+    chat_messages: list[dict] = []
+    if persist_chat:
+        try:
+            conversation = _cached_chat_resource(
+                f"_chat_cache_history_{memory_store_id}",
+                lambda: api_get("chat/history", params=_memory_store_params(memory_store_id)),
+            )
+            chat_messages = conversation["messages"]
+            thread_id = conversation["thread_id"]
+            memory_store_id = conversation["memory_store_id"]
+            state["memory_store_id"] = memory_store_id
+        except httpx.HTTPError:
+            _conversation_controls(
+                persist_chat,
+                None,
+                memory_store_id,
+                memory_stores,
+                use_memories=use_memories,
+            )
+            st.error("Conversation history is unavailable. Refresh the page or choose Incognito to keep chatting.")
+            st.stop()
+    else:
+        chat_messages = state.get("private_chat_messages", [])
+    return memory_store_id, thread_id, chat_messages
+
+
+def display_chat() -> None:
+    """Display the interactive chat without rendering the Memory tab."""
+    sidebar.toolkit_sidebar()
+    sidebar.history_sidebar()
+    model_options = sidebar.lm_sidebar()
+    sidebar.vector_search_sidebar()
+    if not model_options:
+        st.error("No language models are configured and/or enabled. Disabling Client.", icon="🛑")
         st.stop()
-else:
-    chat_messages = state.get("private_chat_messages", [])
 
-_conversation_controls(persist_chat, thread_id, memory_store_id, memory_stores)
-st.chat_message("assistant").write("Hello, how can I help you?")
+    if not state.get("enable_client", True):
+        st.stop()
 
-for msg in chat_messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(escape_markdown_latex(msg["content"]))
-        _show_turn_metadata(msg)
-
-if prompt := st.chat_input("Ask a question...", disabled=not model_options, max_chars=None if persist_chat else 32_768):
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    saved = asyncio.run(
-        _handle_chat(
-            prompt,
-            persist=persist_chat,
-            thread_id=thread_id,
-            memory_store_id=memory_store_id,
-        )
+    persist_chat = state.get("persist_chat", False)
+    use_memories = state.get("runtime_memories_enabled", True)
+    memory_store_id = state.get("memory_store_id", DEFAULT_MEMORY_STORE_ID)
+    try:
+        memory_stores = load_memory_stores()
+    except httpx.HTTPError:
+        memory_stores = []
+    memory_store_id, thread_id, chat_messages = _load_chat_messages(
+        persist_chat,
+        memory_store_id,
+        memory_stores,
+        use_memories=use_memories,
     )
-    if saved and not chat_messages:
-        st.rerun()
+
+    _conversation_controls(
+        persist_chat,
+        thread_id,
+        memory_store_id,
+        memory_stores,
+        use_memories=use_memories,
+    )
+    st.chat_message("assistant").write("Hello, how can I help you?")
+
+    for index, msg in enumerate(chat_messages):
+        with st.chat_message(msg["role"]):
+            st.markdown(escape_markdown_latex(msg["content"]))
+            _show_turn_metadata(msg, key=f"memory_{thread_id}_{index}")
+
+    if prompt := st.chat_input(
+        "Ask a question...",
+        disabled=not model_options,
+        max_chars=None if persist_chat else 32_768,
+    ):
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        saved = asyncio.run(
+            _handle_chat(
+                prompt,
+                persist=persist_chat,
+                thread_id=thread_id,
+                memory_store_id=memory_store_id,
+                use_memories=use_memories,
+            )
+        )
+        if saved and not chat_messages:
+            st.rerun()
+
+
+def main() -> None:
+    """Display Chat and Memory while rendering only the active tab."""
+    tab_labels = [CHAT_TAB, MEMORY_TAB]
+    requested_tab = state.pop("chatbot_requested_tab", None)
+    if requested_tab in tab_labels:
+        state["chatbot_active_tab"] = requested_tab
+        state["chatbot_tabs"] = requested_tab
+    if state.get("chatbot_active_tab") not in tab_labels:
+        state["chatbot_active_tab"] = CHAT_TAB
+
+    def _remember_active_tab() -> None:
+        state["chatbot_active_tab"] = state.get("chatbot_tabs", CHAT_TAB)
+
+    st.tabs(
+        tab_labels,
+        key="chatbot_tabs",
+        default=state["chatbot_active_tab"],
+        on_change=_remember_active_tab,
+    )
+    _remember_active_tab()
+    if state["chatbot_active_tab"] == CHAT_TAB:
+        display_chat()
+    else:
+        display_memory(show_header=False)
+
+
+if __name__ == "__main__":
+    main()

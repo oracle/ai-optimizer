@@ -40,7 +40,9 @@ AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/ag
 
 ### Retention and operations
 
-AI Optimizer keeps saved conversations and memory until a user removes them with [**Delete conversation** or **Memory → Forget all**](../client/chatbot#conversations). The Oracle Agent Memory [cleanup job](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/int-time-to-live.html) reclaims storage from expired records.
+AI Optimizer keeps saved conversations and memory until a user removes them with [**Delete** or **Memory** > **Forget all**](../client/chatbot#conversations). The Oracle Agent Memory [cleanup job](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/int-time-to-live.html) reclaims storage from expired records.
+
+An administrator can delete a vector-backed memory store from **Configuration → Memory**. This removes the store's saved conversations and memories for every user. The default keyword store cannot be deleted.
 
 When AI Optimizer Server starts, the logs show whether the cleanup job is enabled and how much database storage Oracle Agent Memory has allocated. Run the following query as the Oracle AI Database user configured for AI Optimizer to check the job:
 

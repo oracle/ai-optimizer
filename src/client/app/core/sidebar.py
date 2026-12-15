@@ -453,18 +453,25 @@ def toolkit_sidebar(show_vs_subtools: bool = True) -> None:
 
 
 def history_sidebar() -> None:
-    """Render the History and Context sidebar section."""
+    """Render the conversation context and saved-memory controls."""
     if not _usable_models_lookup():
         return
 
     ll_model = state["settings"]["client_settings"].get("ll_model", {})
 
-    st.sidebar.subheader("History and Context", divider="red")
+    st.sidebar.subheader("Context and Memories", divider="red")
     st.sidebar.checkbox(
-        "Enable?",
+        "Include Previous Turns",
         value=ll_model.get("chat_history", True),
         key="runtime_chat_history_enabled",
         on_change=_on_chat_history_change,
+        help=state.optimizer_help.get("context_window_history", ""),
+    )
+    st.sidebar.checkbox(
+        "Memories",
+        value=state.get("runtime_memories_enabled", True),
+        key="runtime_memories_enabled",
+        help=state.optimizer_help.get("memories", ""),
     )
 
 

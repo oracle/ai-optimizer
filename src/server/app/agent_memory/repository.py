@@ -153,6 +153,16 @@ async def register_memory_store(conn: oracledb.AsyncConnection, store: MemorySto
     return persisted
 
 
+async def delete_memory_store(conn: oracledb.AsyncConnection, memory_store_id: str) -> None:
+    """Delete one application-owned memory-store definition and its dependent state."""
+    await execute_sql(
+        conn,
+        "DELETE FROM aio_memory_stores WHERE memory_store_id = :memory_store_id",
+        {"memory_store_id": memory_store_id},
+    )
+    await conn.commit()
+
+
 async def inspect_retention_readiness(conn: oracledb.AsyncConnection) -> RetentionReadiness:
     """Report whether the SDK's expired-record purge job exists and is enabled."""
     rows = await execute_sql(

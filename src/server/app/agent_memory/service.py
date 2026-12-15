@@ -12,6 +12,7 @@ from uuid import UUID, uuid5
 
 import oracledb
 from oracleagentmemory.apis.message import ImageContent, Message, TextContent
+from oracleagentmemory.apis.ttl import TimeToLiveAnchor
 from oracleagentmemory.core.contextcard import OracleContextCard
 from oracleagentmemory.core.deepsec.context import (
     OracleMemoryEndUserSecurityContext,
@@ -61,6 +62,8 @@ from .schemas import (
     MemoryStoreConfig,
     MemoryStoreSummary,
     SavedConversation,
+    SavedMemory,
+    SavedMemoryRelationship,
 )
 from .security import MemorySecurityContextResolver, memory_end_user_name
 
@@ -72,6 +75,8 @@ _CONTEXT_TOKEN_BUDGET = 2_000
 _CONTEXT_QUERY_MAX_CHARS = 16_384
 _LONG_TERM_RECORD_TYPES = ["memory", "guideline", "fact", "preference"]
 _TITLE_KEY = "aio_conversation_title"
+_MAX_MEMORY_PAGE_RESULTS = 100
+_MAX_MEMORY_PAGE_LINKED_RESULTS = 100
 
 SecurityContextResolver = Callable[[AuthContext], Awaitable[Any | None]]
 
@@ -187,6 +192,61 @@ def _search_result_model(result: Any) -> MemorySearchResult:
         content=str(getattr(result, "content", "") or ""),
         status=getattr(status, "value", None) or (str(status) if status is not None else None),
     )
+
+
+def _record_status(record: Any) -> str:
+    status = getattr(record, "status", None)
+    return getattr(status, "value", None) or (str(status) if status is not None else "valid")
+
+
+def _saved_memory_model(record: Any, relationships: tuple[SavedMemoryRelationship, ...] = ()) -> SavedMemory:
+    metadata = getattr(record, "metadata", None) or {}
+    return SavedMemory(
+        memory_id=str(record.id),
+        memory_type=str(record.record_type),
+        content=str(record.content or ""),
+        status=_record_status(record),
+        timestamp=_timestamp(getattr(record, "timestamp", None)),
+        thread_id=getattr(record, "thread_id", None),
+        ttl_days=metadata.get("aio_ttl_days"),
+        relationships=relationships,
+    )
+
+
+def _search_relationships(result: Any) -> tuple[SavedMemoryRelationship, ...]:
+    relationships: list[SavedMemoryRelationship] = []
+    seen: set[str] = set()
+    visited_records: set[str] = set()
+
+    def collect(current: Any) -> None:
+        current_record = getattr(current, "record", current)
+        current_id = str(current_record.id)
+        if current_id in visited_records:
+            return
+        visited_records.add(current_id)
+        for relation, related in getattr(current, "linked_results", ()):
+            related_record = getattr(related, "record", related)
+            relationship_id = str(relation.id)
+            if relationship_id not in seen:
+                seen.add(relationship_id)
+                if relation.source_record_id == current_record.id:
+                    source, target = current_record, related_record
+                else:
+                    source, target = related_record, current_record
+                relationships.append(
+                    SavedMemoryRelationship(
+                        relationship_id=relationship_id,
+                        relation_type=str(relation.relation_type),
+                        source_memory_id=str(source.id),
+                        source_content=str(source.content or ""),
+                        target_memory_id=str(target.id),
+                        target_content=str(target.content or ""),
+                    )
+                )
+            collect(related)
+
+    collect(result)
+    return tuple(relationships)
 
 
 def _require_bounded_message(content: str) -> None:
@@ -347,15 +407,186 @@ class AgentMemoryService:
                 preferred_store_id = await get_last_active_memory_store(conn, context.principal.user_id)
         except Exception as exc:
             self._raise_stable(exc)
-        return tuple(
-            MemoryStoreSummary(
-                **state.config.model_dump(),
-                available=state.available,
-                unavailable_reason=state.unavailable_reason,
-                preferred=state.available and state.config.memory_store_id == preferred_store_id,
+
+        def current_availability(state: MemoryStoreRuntimeState) -> tuple[bool, str | None]:
+            if not state.available or state.config.embedding_model is None:
+                return state.available, state.unavailable_reason
+            try:
+                resolve_store_embedding_model(state.config, settings.model_configs)
+            except MemoryStoreModelUnavailableError as exc:
+                return False, str(exc)
+            return True, None
+
+        summaries = []
+        for state in self._lifecycle.stores:
+            available, unavailable_reason = current_availability(state)
+            summaries.append(
+                MemoryStoreSummary(
+                    **state.config.model_dump(),
+                    available=available,
+                    unavailable_reason=unavailable_reason,
+                    preferred=available and state.config.memory_store_id == preferred_store_id,
+                )
             )
-            for state in self._lifecycle.stores
-        )
+        return tuple(summaries)
+
+    async def list_saved_memories(
+        self,
+        context: AuthContext,
+        memory_store_id: str,
+        query: str | None = None,
+        thread_id: UUID | None = None,
+    ) -> tuple[SavedMemory, ...]:
+        """List or search durable memories owned by the authenticated user."""
+        if query is not None and len(query) > _CONTEXT_QUERY_MAX_CHARS:
+            raise AgentMemoryConfigurationError("The memory search query exceeds the supported size")
+        security_context = await self._resolve_store_security(context, memory_store_id)
+        memory_user_id = self._memory_user_id(context.principal.user_id)
+        thread_scope = {"thread_id": str(thread_id)} if thread_id is not None else {}
+        try:
+            async with self._end_user_operation(security_context):
+                client = await self._store_client(memory_store_id)
+                if query and query.strip():
+                    results = await run_memory_operation(
+                        "memory_search",
+                        lambda: client.search_async(
+                            query,
+                            user_id=memory_user_id,
+                            agent_id=AGENT_ID,
+                            exact_user_match=True,
+                            exact_agent_match=True,
+                            exact_thread_match=thread_id is not None,
+                            record_types=_LONG_TERM_RECORD_TYPES,
+                            max_results=_MAX_MEMORY_PAGE_RESULTS,
+                            token_budget=0,
+                            num_hops=5,
+                            max_linked_results=_MAX_MEMORY_PAGE_LINKED_RESULTS,
+                            include_invalid_results=False,
+                            **thread_scope,
+                        ),
+                    )
+                    return tuple(
+                        _saved_memory_model(result.record, _search_relationships(result)) for result in results
+                    )
+                records = await run_memory_operation(
+                    "memory_list",
+                    lambda: (
+                        client.list_memories_async(
+                            user_id=memory_user_id,
+                            agent_id=AGENT_ID,
+                            thread_id=str(thread_id),
+                            limit=_MAX_MEMORY_PAGE_RESULTS,
+                        )
+                        if thread_id is not None
+                        else client.list_memories_async(
+                            user_id=memory_user_id,
+                            agent_id=AGENT_ID,
+                            limit=_MAX_MEMORY_PAGE_RESULTS,
+                        )
+                    ),
+                )
+                return tuple(_saved_memory_model(record) for record in records)
+        except Exception as exc:
+            self._raise_stable(exc)
+
+    async def _owned_memory(self, context: AuthContext, memory_store_id: str, memory_id: str) -> tuple[Any, Any]:
+        """Return a store client and one memory after applying the owner's scope."""
+        security_context = await self._resolve_store_security(context, memory_store_id)
+        memory_user_id = self._memory_user_id(context.principal.user_id)
+        async with self._end_user_operation(security_context):
+            client = await self._store_client(memory_store_id)
+            records = await run_memory_operation(
+                "memory_list",
+                lambda: client.list_memories_async(user_id=memory_user_id, agent_id=AGENT_ID, limit=None),
+            )
+            record = next((item for item in records if str(item.id) == memory_id), None)
+            if record is None:
+                raise AgentMemoryForbiddenError("The saved memory is unavailable")
+            return client, record
+
+    async def add_saved_memory(
+        self,
+        context: AuthContext,
+        memory_store_id: str,
+        *,
+        content: str,
+        memory_type: str,
+        ttl_days: int | None,
+        thread_id: UUID | None = None,
+    ) -> str:
+        """Add a durable memory for the authenticated user."""
+        _require_bounded_message(content)
+        security_context = await self._resolve_store_security(context, memory_store_id)
+        memory_user_id = self._memory_user_id(context.principal.user_id)
+        if thread_id is not None:
+            scope = await self.resolve_scope(context, memory_store_id)
+            async with self._operation(scope):
+                await self._saved_thread(scope, str(thread_id))
+        metadata = {"aio_ttl_days": ttl_days} if ttl_days is not None else None
+        thread_scope = {"thread_id": str(thread_id)} if thread_id is not None else {}
+        try:
+            async with self._end_user_operation(security_context):
+                client = await self._store_client(memory_store_id)
+                return await run_memory_operation(
+                    "memory_write",
+                    lambda: client.add_memory_async(
+                        content,
+                        memory_type=memory_type,
+                        user_id=memory_user_id,
+                        agent_id=AGENT_ID,
+                        metadata=metadata,
+                        ttl_days=ttl_days,
+                        ttl_anchor=TimeToLiveAnchor.CREATED_AT,
+                        **thread_scope,
+                    ),
+                )
+        except Exception as exc:
+            self._raise_stable(exc)
+
+    async def update_saved_memory(
+        self,
+        context: AuthContext,
+        memory_store_id: str,
+        memory_id: str,
+        *,
+        content: str,
+        ttl_days: int | None,
+    ) -> None:
+        """Update content and expiry for one memory owned by the user."""
+        _require_bounded_message(content)
+        try:
+            client, record = await self._owned_memory(context, memory_store_id, memory_id)
+            metadata = dict(getattr(record, "metadata", None) or {})
+            if ttl_days is None:
+                metadata.pop("aio_ttl_days", None)
+            else:
+                metadata["aio_ttl_days"] = ttl_days
+            security_context = await self._resolve_store_security(context, memory_store_id)
+            async with self._end_user_operation(security_context):
+                await run_memory_operation(
+                    "memory_write",
+                    lambda: client.update_memory_async(
+                        memory_id,
+                        content=content,
+                        metadata=metadata or None,
+                        ttl_days=ttl_days,
+                        ttl_anchor=TimeToLiveAnchor.CREATED_AT,
+                    ),
+                )
+        except Exception as exc:
+            self._raise_stable(exc)
+
+    async def delete_saved_memory(self, context: AuthContext, memory_store_id: str, memory_id: str) -> None:
+        """Delete one memory owned by the authenticated user."""
+        try:
+            client, _ = await self._owned_memory(context, memory_store_id, memory_id)
+            security_context = await self._resolve_store_security(context, memory_store_id)
+            async with self._end_user_operation(security_context):
+                deleted = await run_memory_operation("deletion", lambda: client.delete_memory_async(memory_id))
+                if not deleted:
+                    raise AgentMemoryDeletionError("The saved memory could not be deleted")
+        except Exception as exc:
+            self._raise_stable(exc, deletion=True)
 
     def list_compatible_stores(self, context: AuthContext) -> tuple[MemoryStoreRuntimeState, ...]:
         """Return stores currently usable by the authenticated application user."""
@@ -421,6 +652,17 @@ class AgentMemoryService:
             return await self._lifecycle.create_store(store, settings.model_configs, settings.oci_configs)
         except Exception as exc:
             self._raise_stable(exc)
+
+    async def delete_store(self, context: AuthContext, memory_store_id: str) -> None:
+        """Delete one non-default store on behalf of an authenticated administrator."""
+        if "admin" not in context.principal.roles:
+            raise AgentMemoryForbiddenError("Administrator access is required")
+        if memory_store_id == DEFAULT_MEMORY_STORE_ID:
+            raise AgentMemoryConfigurationError("The default memory store cannot be deleted")
+        try:
+            await self._lifecycle.delete_store(memory_store_id)
+        except Exception as exc:
+            self._raise_stable(exc, deletion=True)
 
     async def load_visible_history(self, scope: MemoryScope) -> tuple[MemoryMessage, ...]:
         """Load the authenticated user's current durable conversation in order."""
@@ -541,7 +783,6 @@ class AgentMemoryService:
                         query,
                         user_id=scope.memory_user_id,
                         agent_id=scope.agent_id,
-                        thread_id=None,
                         exact_user_match=True,
                         exact_agent_match=True,
                         exact_thread_match=False,

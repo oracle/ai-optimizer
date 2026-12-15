@@ -17,7 +17,7 @@ sidebar_position: 40
 
 ### Highlights
 
-- **Persistent conversations:** Completed conversations persist by default across refreshes, restarts, and Server replicas. Users can resume, rename, delete, or start an Incognito conversation that leaves no Agent Memory record.
+- **Persistent conversations:** New conversations start in Incognito. Users can choose to persist a conversation, then resume, rename, or delete it across refreshes, restarts, and Server replicas.
 - **Bounded remembered context:** Every chat route receives the same authenticated, bounded context from the conversation's selected store. The built-in keyword store works without an embedding model, while Admin-created vector stores retain the exact embedding-model contract used at creation.
 - **Isolation and cleanup:** Memory scope comes from the verified identity. OCI IAM deployments on Autonomous Database add database-enforced own-row isolation. Conversation deletion, complete user cleanup, indefinite retention, purge readiness, aggregate growth, and [explicitly degraded retrieval or persistence](./server/multi-user-sessions#api-sessions) are documented and [observable without logging content](./guides/database#retention-and-operations).
 

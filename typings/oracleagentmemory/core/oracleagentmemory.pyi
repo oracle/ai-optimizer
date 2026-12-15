@@ -77,12 +77,24 @@ class OracleAgentMemory:
         max_results: int = ...,
         token_budget: int = ...,
         record_types: list[str] = ...,
+        num_hops: int = ...,
+        max_linked_results: int = ...,
         include_invalid_results: bool = ...,
+    ) -> list[Any]: ...
+    async def list_memories_async(
+        self,
+        user_id: str | None = ...,
+        agent_id: str | None = ...,
+        thread_id: str | None = ...,
+        metadata_filter: dict[str, Any] | None = ...,
+        limit: int | None = ...,
+        metadata_filter_syntax: str = ...,
     ) -> list[Any]: ...
     async def add_memory_async(
         self,
         content: str,
         *,
+        memory_type: str = ...,
         user_id: str = ...,
         agent_id: str = ...,
         thread_id: str = ...,
@@ -93,5 +105,15 @@ class OracleAgentMemory:
         ttl_anchor: TimeToLiveAnchor = ...,
         **store_kwargs: Any,
     ) -> str: ...
+    async def update_memory_async(
+        self,
+        memory_id: str,
+        content: str = ...,
+        metadata: dict[str, Any] | None = ...,
+        ttl_days: int | None = ...,
+        ttl_anchor: TimeToLiveAnchor = ...,
+        **kwargs: Any,
+    ) -> str: ...
+    async def delete_memory_async(self, memory_id: str) -> int: ...
     async def delete_thread_async(self, thread_id: str) -> int: ...
     async def delete_user_async(self, user_id: str, cascade: bool = ...) -> int: ...

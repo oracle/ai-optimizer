@@ -10,7 +10,21 @@ _SUPPORTED_TYPES_DISPLAY = ", ".join(sorted(ext.lstrip(".") for ext in SUPPORTED
 
 help_dict = {
     "conversation_picker": """
-        Choose a saved conversation, start a new one, or use Incognito until you refresh or sign out.
+        Choose a saved conversation or start a new one. Incognito conversations are not saved.
+        """,
+    "persist_conversation": """
+        Saves this conversation to the selected Memory Store.
+        """,
+    "memory_type": """
+        The type classifies a saved memory. All four types can be retrieved as context: Memory is general
+        context, Fact records information, Preference records a preferred way of working, and Guideline records
+        a rule to follow.
+        """,
+    "context_window_history": """
+        Controls whether previous turns are supplied to the next turn.
+        """,
+    "memories": """
+        Controls whether relevant information from the selected Memory Store is supplied.
         """,
     "max_input_tokens": """
         Maximum number of tokens (words, sub-words, or characters) the model can consider

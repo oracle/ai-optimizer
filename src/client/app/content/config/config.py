@@ -12,6 +12,7 @@ from streamlit import session_state as state
 from client.app.content.config.tabs.agentspec import display_agentspec
 from client.app.content.config.tabs.databases import display_databases
 from client.app.content.config.tabs.mcp import display_mcp
+from client.app.content.config.tabs.memory import display_memory
 from client.app.content.config.tabs.models import display_models
 from client.app.content.config.tabs.oci import display_oci
 from client.app.content.config.tabs.settings import display_settings
@@ -31,6 +32,12 @@ def main() -> None:
         [
             ("🗄️ Databases", display_databases),
             ("🤖 Models", display_models),
+        ]
+    )
+    if show_users:
+        tab_definitions.append(("🧠 Memory", display_memory))
+    tab_definitions.extend(
+        [
             ("☁️ OCI", display_oci),
             ("🔗 MCP", display_mcp),
             ("🧬 AgentSpec", display_agentspec),

@@ -26,8 +26,10 @@ from server.app.agent_memory.schemas import (
     DEFAULT_MEMORY_STORE_ID,
     MAX_CONVERSATION_TITLE_LENGTH,
     MemoryMessage,
+    MemorySearchResult,
     MemoryStoreSummary,
     SavedConversation,
+    SavedMemory,
 )
 from server.app.agent_memory.service import (
     AgentMemoryConfigurationError,
@@ -48,6 +50,8 @@ from server.app.api.v1.schemas.chat import (
     ConversationRename,
     MemoryStoreCreate,
     MemoryStoreId,
+    SavedMemoryCreate,
+    SavedMemoryUpdate,
     SqlMetadata,
     StreamChunkEvent,
     StreamCompletionEvent,
@@ -245,15 +249,24 @@ async def _prepare_turn(
     list[dict[str, Any]],
     str,
     Literal["retrieval", "persistence"] | None,
+    tuple[MemorySearchResult, ...],
 ]:
     history_enabled = resolve_client(context.workspace_key).ll_model.chat_history
-    if not body.persist:
-        history = [message.model_dump() for message in body.messages[:-1]] if history_enabled else []
-        return None, history, "", None
+    private_history = [message.model_dump() for message in body.messages[:-1]] if history_enabled else []
+    if not body.persist and not body.use_memories:
+        return None, private_history, "", None, ()
 
     service = _memory_service()
     scope = await service.resolve_scope(context, body.memory_store_id)
     _require_thread(scope, body.thread_id)
+    if not body.persist:
+        try:
+            memory_context = await service.build_bounded_context(scope, _last_user_message(body))
+        except AgentMemoryUnavailableError:
+            LOGGER.warning("Agent Memory context retrieval is unavailable; continuing without remembered context")
+            return None, private_history, "", "retrieval", ()
+        return None, private_history, memory_context.content, None, memory_context.results
+
     memory_failure: Literal["retrieval", "persistence"] | None = None
     try:
         await service.retry_pending_turns(scope)
@@ -261,6 +274,15 @@ async def _prepare_turn(
         LOGGER.warning("Pending Agent Memory turns remain retryable")
         memory_failure = "persistence"
     messages = await service.load_recent_history(scope)
+    if not body.use_memories:
+        replay = [
+            {"role": message.role, "content": message.content}
+            for message in messages
+            if history_enabled and message.history_enabled and message.role in ("user", "assistant")
+        ]
+        if replay and replay[0]["role"] == "assistant":
+            del replay[0]
+        return _DurableTurn(service, scope, messages, history_enabled, uuid4()), replay, "", memory_failure, ()
     try:
         memory_context = await service.build_bounded_context(scope, _last_user_message(body), messages)
     except AgentMemoryUnavailableError:
@@ -280,6 +302,7 @@ async def _prepare_turn(
         replay,
         memory_context.content if memory_context is not None else "",
         memory_failure,
+        memory_context.results if memory_context is not None else (),
     )
 
 
@@ -288,7 +311,7 @@ async def chat_completions(body: ChatRequest, context: WorkspaceContext, request
     """Return a chat completion using the authenticated conversation."""
     question = _last_user_message(body)
     try:
-        turn, history, memory_context, memory_failure = await _prepare_turn(body, context)
+        turn, history, memory_context, memory_failure, memory_results = await _prepare_turn(body, context)
         result = await _orchestrator.execute_chat(
             question=question,
             client=context.workspace_key,
@@ -308,6 +331,7 @@ async def chat_completions(body: ChatRequest, context: WorkspaceContext, request
             token_usage=result.get("token_usage"),
             memory_degraded=memory_failure is not None,
             memory_failure=memory_failure,
+            memory_context=list(memory_results),
         )
         if turn and content.strip() and result["persistable"] and not await request.is_disconnected():
             await _persist_completed_turn(turn, context.workspace_key, question, response)
@@ -329,6 +353,7 @@ _TURN_METADATA_FIELDS = {
     "token_usage",
     "memory_degraded",
     "memory_failure",
+    "memory_context",
 }
 
 
@@ -341,7 +366,7 @@ async def chat_stream(body: ChatRequest, context: WorkspaceContext, request: Req
     """Stream chat chunks followed by the final result and persistence status."""
     question = _last_user_message(body)
     try:
-        turn, history, memory_context, memory_failure = await _prepare_turn(body, context)
+        turn, history, memory_context, memory_failure, memory_results = await _prepare_turn(body, context)
     except AgentMemoryError as exc:
         raise _memory_http_error(exc) from exc
 
@@ -391,6 +416,7 @@ async def chat_stream(body: ChatRequest, context: WorkspaceContext, request: Req
                 token_usage=token_usage,
                 memory_degraded=memory_failure is not None,
                 memory_failure=memory_failure,
+                memory_context=list(memory_results),
             )
             if turn and completion.complete:
                 if await request.is_disconnected():
@@ -443,6 +469,74 @@ async def chat_list_memory_stores(context: WorkspaceContext):
         raise _memory_http_error(exc) from exc
 
 
+@auth.get("/memories", response_model=list[SavedMemory])
+async def chat_list_memories(
+    context: WorkspaceContext,
+    memory_store_id: MemoryStoreId = DEFAULT_MEMORY_STORE_ID,
+    query: str | None = None,
+    thread_id: UUID | None = None,
+):
+    """List or search durable memories owned by the authenticated user."""
+    try:
+        return await _memory_service().list_saved_memories(context, memory_store_id, query, thread_id)
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
+@auth.post("/memories", status_code=201)
+async def chat_create_memory(
+    body: SavedMemoryCreate,
+    context: WorkspaceContext,
+    memory_store_id: MemoryStoreId = DEFAULT_MEMORY_STORE_ID,
+):
+    """Save information deliberately supplied by the authenticated user."""
+    try:
+        memory_id = await _memory_service().add_saved_memory(
+            context,
+            memory_store_id,
+            content=body.content,
+            memory_type=body.memory_type,
+            ttl_days=body.ttl_days,
+            thread_id=body.thread_id,
+        )
+        return {"memory_id": memory_id}
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
+@auth.patch("/memories/{memory_id}", status_code=204)
+async def chat_update_memory(
+    memory_id: str,
+    body: SavedMemoryUpdate,
+    context: WorkspaceContext,
+    memory_store_id: MemoryStoreId = DEFAULT_MEMORY_STORE_ID,
+):
+    """Edit one saved memory owned by the authenticated user."""
+    try:
+        await _memory_service().update_saved_memory(
+            context,
+            memory_store_id,
+            memory_id,
+            content=body.content,
+            ttl_days=body.ttl_days,
+        )
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
+@auth.delete("/memories/{memory_id}", status_code=204)
+async def chat_delete_memory(
+    memory_id: str,
+    context: WorkspaceContext,
+    memory_store_id: MemoryStoreId = DEFAULT_MEMORY_STORE_ID,
+):
+    """Forget one saved memory owned by the authenticated user."""
+    try:
+        await _memory_service().delete_saved_memory(context, memory_store_id, memory_id)
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
 @auth.post("/memory-stores", response_model=MemoryStoreSummary, status_code=201)
 async def chat_create_memory_store(body: MemoryStoreCreate, context: WorkspaceContext):
     """Create a vector-backed store for an authenticated administrator."""
@@ -458,6 +552,15 @@ async def chat_create_memory_store(body: MemoryStoreCreate, context: WorkspaceCo
             available=state.available,
             unavailable_reason=state.unavailable_reason,
         )
+    except AgentMemoryError as exc:
+        raise _memory_http_error(exc) from exc
+
+
+@auth.delete("/memory-stores/{memory_store_id}", status_code=204)
+async def chat_delete_memory_store(memory_store_id: MemoryStoreId, context: WorkspaceContext):
+    """Delete a non-default memory store for an authenticated administrator."""
+    try:
+        await _memory_service().delete_store(context, memory_store_id)
     except AgentMemoryError as exc:
         raise _memory_http_error(exc) from exc
 

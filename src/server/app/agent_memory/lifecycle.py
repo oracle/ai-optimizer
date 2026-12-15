@@ -38,6 +38,7 @@ from .operations import INITIALIZATION_TIMEOUT_SECONDS, run_memory_operation
 from .repository import (
     MemoryStorageUsage,
     RetentionReadiness,
+    delete_memory_store,
     inspect_memory_storage_usage,
     inspect_retention_readiness,
     list_memory_stores,
@@ -52,6 +53,20 @@ _SHUTDOWN_TIMEOUT_SECONDS = 30.0
 _RETENTION = MemoryRetentionConfig(default_ttl_days=None, max_ttl_days=None)
 _EXTRACTION = MemoryExtractionConfig(extract_memories=False, memory_extraction_token_limit=8_192)
 _END_USER_GRANT_CACHE_SIZE = 256
+
+
+def _drop_memory_store(pool: oracledb.ConnectionPool, memory_store_id: str) -> None:
+    with pool.acquire() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """
+            BEGIN
+                oam_agent_memory_store.drop_memory_store(
+                    memory_store_id => :memory_store_id
+                );
+            END;
+            """,
+            memory_store_id=memory_store_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -366,6 +381,41 @@ class AgentMemoryLifecycle:
                 self._clients[persisted.memory_store_id] = client
             self._states[persisted.memory_store_id] = state
             return state
+
+    async def delete_store(self, memory_store_id: str) -> None:
+        """Drop one non-default store and remove its application metadata."""
+        if memory_store_id == default_memory_store().memory_store_id:
+            raise ValueError("The default memory store cannot be deleted")
+        if not self._accepting:
+            raise RuntimeError("Agent Memory is not accepting work")
+        async with self._lock:
+            state = self._states.get(memory_store_id)
+            if state is None:
+                raise ValueError("The selected memory store does not exist")
+            self._states[memory_store_id] = MemoryStoreRuntimeState(
+                state.config,
+                False,
+                "Memory store deletion is in progress",
+            )
+            client = self._clients.pop(memory_store_id, None)
+            if client is not None:
+                await client.close_async(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+            try:
+                await asyncio.to_thread(_drop_memory_store, self._memory_pool, memory_store_id)
+                async with self._metadata_pool.acquire() as conn:
+                    await delete_memory_store(conn, memory_store_id)
+            except Exception:
+                self._states[memory_store_id] = MemoryStoreRuntimeState(
+                    state.config,
+                    False,
+                    "Memory store deletion did not complete",
+                )
+                raise
+            self._states.pop(memory_store_id, None)
+            self._protected_embedders.pop(memory_store_id, None)
+            self._end_user_grants = OrderedDict(
+                (key, value) for key, value in self._end_user_grants.items() if key[1] != memory_store_id
+            )
 
     async def close(self) -> None:
         """Stop new work and wait a bounded time for accepted SDK work."""

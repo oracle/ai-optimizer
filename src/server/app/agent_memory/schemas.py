@@ -156,6 +156,34 @@ class MemorySearchResult(BaseModel):
     status: str | None = None
 
 
+class SavedMemoryRelationship(BaseModel):
+    """One relationship between saved memories returned by graph search."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    relationship_id: str
+    relation_type: str
+    source_memory_id: str
+    source_content: str
+    target_memory_id: str
+    target_content: str
+
+
+class SavedMemory(BaseModel):
+    """A user-owned durable memory exposed to the Client."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    memory_id: str
+    memory_type: str
+    content: str
+    status: str
+    timestamp: datetime | None = None
+    thread_id: str | None = None
+    ttl_days: int | None = None
+    relationships: tuple[SavedMemoryRelationship, ...] = ()
+
+
 class MemoryContext(BaseModel):
     """Bounded, normalized context produced for a model request."""
 

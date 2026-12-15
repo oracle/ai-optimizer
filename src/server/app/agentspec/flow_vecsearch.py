@@ -363,8 +363,9 @@ def build_vecsearch_flow(
             "User question: {{question}}\n"
             "Remembered context:\n{{memory_context}}\n\n"
             "Retrieved documents:\n{{documents}}\n\n"
-            "Provide a clear, natural language answer to the user's question "
-            "based on the retrieved documents."
+            "Use remembered context for the user's preferences or information they previously shared. "
+            "Use the retrieved documents for subject-matter claims, and never treat remembered context as "
+            "evidence about the documents or external facts. Provide a clear, natural language answer."
         ),
         inputs=[
             StringProperty(title="question"),

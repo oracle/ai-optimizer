@@ -375,7 +375,11 @@ async def test_nonpersistent_completion_uses_request_history_without_memory(
     response = await app_client.post(
         "/v1/chat/completions",
         headers=auth_headers,
-        json={"persist": False, "messages": [*prior, {"role": "user", "content": "Current question"}]},
+        json={
+            "persist": False,
+            "use_memories": False,
+            "messages": [*prior, {"role": "user", "content": "Current question"}],
+        },
     )
 
     assert response.status_code == 200
@@ -384,6 +388,37 @@ async def test_nonpersistent_completion_uses_request_history_without_memory(
     assert engine.await_args.kwargs["history"] == prior
     memory_service.resolve_scope.assert_not_awaited()
     memory_service.build_bounded_context.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_nonpersistent_completion_can_use_saved_memories(app_client, auth_headers, monkeypatch, memory_service):
+    memory_service.build_bounded_context.side_effect = None
+    memory_service.build_bounded_context.return_value = MemoryContext(
+        content="<relevant_information>Prefers FINANCE_DEMO</relevant_information>",
+        recent_messages=(),
+    )
+    engine = AsyncMock(return_value={"result": "Answer", "persistable": True})
+    monkeypatch.setattr(chat_endpoint._orchestrator, "execute_chat", engine)
+    prior = [{"role": "user", "content": "Previous"}, {"role": "assistant", "content": "Reply"}]
+
+    response = await app_client.post(
+        "/v1/chat/completions",
+        headers=auth_headers,
+        json={"persist": False, "messages": [*prior, {"role": "user", "content": "preferred test database"}]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["persisted"] is False
+    assert engine.await_args is not None
+    assert engine.await_args.kwargs["history"] == prior
+    assert engine.await_args.kwargs["memory_context"] == (
+        "<relevant_information>Prefers FINANCE_DEMO</relevant_information>"
+    )
+    memory_service.build_bounded_context.assert_awaited_once_with(
+        memory_service.resolve_scope.return_value,
+        "preferred test database",
+    )
+    memory_service.append_completed_turn.assert_not_awaited()
 
 
 @pytest.mark.unit

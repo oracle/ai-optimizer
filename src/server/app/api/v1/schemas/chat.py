@@ -16,6 +16,7 @@ from server.app.agent_memory.schemas import (
     MAX_MEMORY_MESSAGE_CHARS,
     MAX_MEMORY_STORE_ID_LENGTH,
     MAX_RECENT_MEMORY_MESSAGES,
+    MemorySearchResult,
 )
 from server.app.models.grading import GradeOutcome
 from server.app.models.schemas import ModelIdentity
@@ -87,6 +88,22 @@ class MemoryStoreCreate(BaseModel):
         return self
 
 
+class SavedMemoryCreate(BaseModel):
+    """A durable memory supplied deliberately by its owner."""
+
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_MEMORY_MESSAGE_CHARS)]
+    memory_type: Literal["memory", "guideline", "fact", "preference"] = "memory"
+    ttl_days: int | None = Field(default=None, ge=1, le=36_500)
+    thread_id: UUID | None = None
+
+
+class SavedMemoryUpdate(BaseModel):
+    """Editable fields on an existing durable memory."""
+
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_MEMORY_MESSAGE_CHARS)]
+    ttl_days: int | None = Field(default=None, ge=1, le=36_500)
+
+
 class ChatMessage(BaseModel):
     """A single chat message."""
 
@@ -112,6 +129,7 @@ class ChatRequest(ChatConversation):
     model: Optional[str] = None
     messages: list[ChatMessage] = Field(min_length=1, max_length=MAX_PRIVATE_HISTORY_MESSAGES)
     persist: bool = True
+    use_memories: bool = True
 
     @model_validator(mode="after")
     def _validate_conversation(self) -> "ChatRequest":
@@ -121,8 +139,10 @@ class ChatRequest(ChatConversation):
             if self.memory_store_id != DEFAULT_MEMORY_STORE_ID and self.thread_id is None:
                 raise ValueError("Start a conversation in the selected memory store first")
         else:
-            if self.thread_id is not None or self.memory_store_id != DEFAULT_MEMORY_STORE_ID:
-                raise ValueError("A non-persistent conversation cannot select a memory thread or store")
+            if self.thread_id is not None:
+                raise ValueError("A non-persistent conversation cannot select a memory thread")
+            if not self.use_memories and self.memory_store_id != DEFAULT_MEMORY_STORE_ID:
+                raise ValueError("A conversation that does not use memories cannot select a memory store")
             if len(self.messages) % 2 != 1 or any(
                 message.role != ("assistant" if index % 2 else "user") or not message.content.strip()
                 for index, message in enumerate(self.messages)
@@ -145,6 +165,7 @@ class ChatResponse(BaseModel):
     memory_failure: Literal["retrieval", "persistence"] | None = None
     memory_retryable: bool = False
     memory_turn_id: UUID | None = None
+    memory_context: list[MemorySearchResult] = []
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +210,7 @@ class StreamCompletionEvent(BaseModel):
     memory_failure: Literal["retrieval", "persistence"] | None = None
     memory_retryable: bool = False
     memory_turn_id: UUID | None = None
+    memory_context: list[MemorySearchResult] = []
 
 
 # ---------------------------------------------------------------------------

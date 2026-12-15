@@ -42,7 +42,14 @@ def test_invalid_session_is_cleared():
 
     request = httpx.Request("GET", "https://example.test/v1/auth/me")
     response = httpx.Response(401, request=request)
-    state = AttrDict({"auth_token": "token", "auth_principal": {"roles": ["admin"]}, "settings": {}})
+    state = AttrDict(
+        {
+            "auth_token": "token",
+            "auth_principal": {"roles": ["admin"]},
+            "settings": {},
+            "_chat_cache_history_AIO_MEMORY_DEF": (0.0, {"messages": []}),
+        }
+    )
     with (
         patch(f"{MODULE}.state", state),
         patch(
@@ -53,6 +60,7 @@ def test_invalid_session_is_cleared():
     assert "auth_token" not in state
     assert "auth_principal" not in state
     assert "settings" not in state
+    assert "_chat_cache_history_AIO_MEMORY_DEF" not in state
 
 
 def test_invalid_local_session_clears_browser_cookie():

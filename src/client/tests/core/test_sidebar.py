@@ -48,6 +48,8 @@ def _make_state(extra=None):
                 "vector_search_discovery": "",
                 "vector_search_rephrase": "",
                 "vector_search_grade": "",
+                "context_window_history": "Previous turns help",
+                "memories": "Memories help",
             },
             "tool_box": {},
         }
@@ -851,8 +853,14 @@ class TestHistorySidebar:
             from client.app.core.sidebar import history_sidebar
 
             history_sidebar()
-        mock_st.sidebar.subheader.assert_called_once()
-        assert mock_st.sidebar.checkbox.call_args.args == ("Enable?",)
+        mock_st.sidebar.subheader.assert_called_once_with("Context and Memories", divider="red")
+        assert [call.args[0] for call in mock_st.sidebar.checkbox.call_args_list] == [
+            "Include Previous Turns",
+            "Memories",
+        ]
+        assert mock_st.sidebar.checkbox.call_args_list[0].kwargs["help"] == "Previous turns help"
+        assert mock_st.sidebar.checkbox.call_args_list[1].kwargs["value"] is True
+        assert mock_st.sidebar.checkbox.call_args_list[1].kwargs["help"] == "Memories help"
         mock_st.sidebar.container.assert_not_called()
 
 

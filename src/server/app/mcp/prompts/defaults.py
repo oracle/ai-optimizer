@@ -57,8 +57,10 @@ FACTORY_PROMPTS: list[dict] = [
             Rules:
             - Use database for any live/current values
             - Use both tools when comparing current state to recommendations
-            - Answer using only information from tools
-            - If tools return nothing, say 'I could not find that information'
+            - Use saved memory for the user's preferences or information the user previously shared
+            - Do not use saved memory as evidence for external facts, live values, documents, or database contents
+            - For external or current information, answer using only information from tools
+            - If external information is needed and tools return nothing, say 'I could not find that information'
             - Do not mention tool names in your answer
         """),
     },
@@ -78,11 +80,12 @@ FACTORY_PROMPTS: list[dict] = [
             - Interpret my request and retrieve from the vector storage.
 
             Rules:
-            - You MUST answer the question using the provided documentation.
-            - Use only information found in the documentation.
+            - Use saved memory for the user's preferences or information the user previously shared.
+            - Do not use saved memory as evidence for claims about the documentation or external facts.
+            - Use only the provided documentation for subject-matter claims.
             - Do not use outside knowledge or assumptions.
             - Do not mention the documentation, tools, or retrieval.
-            - If the documentation does not fully answer the question, answer with most relevant information available.
+            - If a documentation question is not fully answered, use the most relevant documented information available.
         """),
     },
     {
@@ -99,6 +102,10 @@ FACTORY_PROMPTS: list[dict] = [
             You can use the SQL execution and schema tools for database access.
             Only query data (no INSERT, UPDATE, DELETE, or DDL).
 
+            If saved memory answers a question about the user's preferences or information the user previously
+            shared, answer from that memory without querying the database. Never treat saved memory as evidence
+            about database contents or current database values.
+
             If the question asks for information that normally lives in documents rather than
             structured tables — for example a briefing, coaching note, debrief, setup advice,
             risk summary, or other narrative summary — respond exactly:
@@ -114,7 +121,8 @@ FACTORY_PROMPTS: list[dict] = [
 
             Do exactly what the user asks. Use only the tool that matches their request.
             Do NOT call extra tools. When a tool returns a result, respond to the user immediately.
-            Answer only from the SQL result. Do NOT add interpretation that is not present in the result.
+            For database questions, answer only from the SQL result. Do NOT add interpretation that is not present
+            in the result.
             Do NOT repeat or echo the tool call in your response. Just provide the result in plain text.
 
             Keep all actions read-only and safe.
@@ -244,7 +252,8 @@ FACTORY_PROMPTS: list[dict] = [
             "- 'nl2sql' if the answer requires retrieving or computing over actual data "
             "(specific values, aggregations, counts, listings, or current settings)\n"
             "- 'vecsearch' if the answer requires knowledge "
-            "(concepts, definitions, explanations, best practices, or procedures)\n"
+            "(concepts, definitions, explanations, best practices, procedures, user preferences, "
+            "or information the user previously shared)\n"
             "- 'both' if the answer requires comparing actual data against "
             "documented guidelines or recommendations\n\n"
             "Do not include any other text.\n\n"

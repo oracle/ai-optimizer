@@ -195,6 +195,14 @@ class TestBuildVecsearchFlowAllEnabled:
         llm_nodes = [n for n in self.flow.nodes if isinstance(n, LlmNode)]
         assert MOCK_SYSTEM_PROMPT in llm_nodes[0].prompt_template
 
+    def test_format_answer_distinguishes_memory_from_document_evidence(self):
+        llm_nodes = [n for n in self.flow.nodes if isinstance(n, LlmNode)]
+        prompt = llm_nodes[0].prompt_template
+        assert "Remembered context" in prompt
+        assert "user's preferences" in prompt
+        assert "retrieved documents for subject-matter claims" in prompt
+        assert "never treat remembered context" in prompt
+
     def test_flow_serializable_to_json(self):
         """Verify the flow serializes to JSON without error."""
         serializer = AgentSpecSerializer(plugins=[get_litellm_serialization_plugin()])

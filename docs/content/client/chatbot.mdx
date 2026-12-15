@@ -25,21 +25,27 @@ Each Chatbot turn follows the runtime route selected by **Tool Selection**. The 
 
 For implementation details, see [Agents and Flows](../advanced-guides/agents/intro).
 
-## History and Context
+## Context and Memories
 
-Enable **History and Context** in the sidebar to use previous turns in replies. Turns completed while this setting is off remain visible but are excluded from later replies.
+Use **Include Previous Turns** under **Context and Memories** to control whether previous turns are supplied to the selected route. Turns completed while this setting is off remain visible, but are excluded from later replies. This makes it easier to compare how each route behaves with and without conversational context.
 
-Saved conversations provide bounded remembered context to LLM-only and NL2SQL replies and to the answer-generation stage of Vector Search. The Combined route uses the same context for its selected branches and final reply. Vector Search prompt rephrasing and document retrieval use the current request.
+When enabled, conversation history is supplied to LLM-only and NL2SQL replies. Vector Search uses it when rephrasing the current question and generating the answer. The Combined route supplies it to the selected branches and final reply.
+
+**Memories** controls whether relevant information from the selected Memory Store is supplied to a reply. It is on by default and is independent of conversation persistence.
 
 ## Conversations
 
-Your conversation is saved to your account by default, so you can pick up where you left off after refreshing the page or signing in again.
+By default, the Chatbot opens an "Incognito" conversation. Incognito keeps bounded history in the current browser session without saving the conversation. Refreshing, signing out, or losing the session discards the history. Saved memories can still inform replies while **Memories** is on.
 
-Use the **Conversation** dropdown to continue a saved conversation, start a fresh one with **New**, or choose **Incognito** for a chat that you do not want saved. **New** lets you keep persistence enabled and choose an available memory store. The built-in store uses keyword retrieval. An administrator can open **Memory**, create a vector-backed store from an enabled embedding model, and make semantic retrieval available for new conversations. A saved conversation remains bound to its original store and embedding model.
+To save a new conversation, select **New**, select **Persist conversation**, and choose an available memory store. Use the **Conversation** dropdown to resume a saved conversation. A saved conversation remains bound to its original store and embedding model.
 
-The chat model names a new saved conversation after the first reply. Select **Edit** to give the current saved conversation a name of your own. To delete it and its thread-scoped data, check **Permanently delete this conversation** and select **Delete conversation**. The Chatbot then opens a fresh chat. **Memory → Forget all** removes all of your saved conversations and memory from every store.
+The built-in store uses keyword retrieval. Administrators can create vector-backed stores from **Configuration** > **Memory**. A vector-backed store is not available for new conversations when its embedding model is disabled or unavailable. Administrators can also delete a vector-backed store and its data for every user. The built-in keyword store cannot be deleted.
 
-Incognito keeps bounded history in the current browser session and stores no Agent Memory records. It does not search saved memory. Refreshing, signing out, or losing the session discards the history.
+Open the **Memory** tab to add, search, edit, or forget **Saved Memories**. You can give a memory an expiry, and search results show links to related memories.
+
+When Agent Memory contributes to a reply, open **Memory used** beneath it to see the records that were retrieved. Use the **Memory** tab to add, search, edit, or forget saved memories. **Memory**, **Fact**, **Preference**, and **Guideline** classify the information being saved; all four can be retrieved as context when relevant.
+
+The Chatbot names a saved conversation after the first reply. Select **Rename** to change its name. Select **Delete**, then **Confirm**, to delete the conversation and its memory. **Memory** > **Forget All** removes all of your saved conversations and memory from every store.
 
 If saved context is unavailable, the Chatbot displays a warning and continues the reply without it. If saving a completed reply fails, the Chatbot displays a warning and keeps the completed turn for retry without running the model or tools again. If the authenticated conversation cannot be established, the Chatbot stops the turn before generating a reply.
 
