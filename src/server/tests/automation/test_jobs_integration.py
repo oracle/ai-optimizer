@@ -11,6 +11,10 @@ import pytest
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 
+from server.app.agent_memory.lifecycle import close_agent_memory, initialize_agent_memory
+from server.app.agent_memory.repository import delete_user_memory_state
+from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID
+from server.app.agent_memory.service import get_agent_memory_service
 from server.app.automation import jobs, repository
 from server.app.automation import worker as worker_module
 from server.app.automation.execution import ExecutionResult, execute_frozen_step
@@ -18,6 +22,7 @@ from server.app.automation.job_schemas import JobSubmit, QueueEnvelope
 from server.app.automation.queue import EXCEPTION_QUEUE, decode_envelope, dequeue_queue, enqueue_work
 from server.app.automation.schemas import (
     AgentDefinition,
+    AgentMemoryBinding,
     DefinitionCreate,
     DefinitionReference,
     DefinitionUpdate,
@@ -51,6 +56,8 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
     del configure_db_env
     config = make_core_db_config()
     pool = await init_core_database(config)
+    monkeypatch.setattr(settings, "database_configs", [config])
+    await initialize_agent_memory(config, [], [])
     monkeypatch.setattr(repository, "require_core_pool", lambda: pool)
     monkeypatch.setattr(jobs, "require_core_pool", lambda: pool)
     monkeypatch.setattr(worker_module, "require_core_pool", lambda: pool)
@@ -125,6 +132,11 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
                             "required": [output_name],
                         },
                         model=ModelBinding(provider="openai", id="automation-integration-model"),
+                        agent_memory=(
+                            (AgentMemoryBinding(memory_store_id=DEFAULT_MEMORY_STORE_ID, access="read_write"),)
+                            if name == "First task"
+                            else ()
+                        ),
                         evaluations=(
                             (DefinitionReference(definition_id=evaluation.definition_id, revision=1),)
                             if name == "First task"
@@ -219,6 +231,12 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         assert completed.output == {"result": "done"}
         assert [step.status for step in completed.steps] == ["SUCCEEDED", "SUCCEEDED"]
         assert [attempt.status for attempt in completed.attempts] == ["SUCCEEDED", "SUCCEEDED"]
+        first_step = next(step for step in completed.steps if step.node_name == "first")
+        memory_service = get_agent_memory_service()
+        memory_scope = await memory_service.resolve_job_scope(
+            actor, DEFAULT_MEMORY_STORE_ID, step_id=first_step.step_id
+        )
+        assert len(await memory_service.load_visible_history(memory_scope)) == 2
         assert len(await jobs.list_artifacts(job.job_id, actor, is_admin=False)) == 2
         events = await jobs.list_events(job.job_id, actor, is_admin=False)
         assert [event.event_type for event in events].count("STEP_QUEUED") == 2
@@ -301,11 +319,11 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         draft = JobSubmit(target_definition_id=cancellable_agent.definition_id, input={"prompt": "test"})
         roles = frozenset({"member"})
 
-        async def process_next():
+        async def process_next(wait=5):
             async with pool.acquire() as conn:
                 conn.autocommit = False
                 try:
-                    message = await dequeue_queue(conn, 5).deqone()
+                    message = await dequeue_queue(conn, wait).deqone()
                     assert message is not None and isinstance(message.payload, bytes)
                     await AutomationWorker(concurrency=1).process_message(
                         conn, decode_envelope(message.payload), bytes(message.msgid)
@@ -485,14 +503,21 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
             return ExecutionResult(output={"output": "recovered"}, text="recovered")
 
         monkeypatch.setattr(worker_module, "execute_frozen_step", recover)
-        await process_next()
+        # Oracle releases a dead client's dequeue transaction asynchronously.
+        await process_next(30)
         recovered = await jobs.get_job(interrupted.job_id, actor, is_admin=False)
         assert recovered.output == {"output": "recovered"}
         assert [item.status for item in recovered.attempts] == ["INTERRUPTED", "SUCCEEDED"]
         assert recovered.attempts[0].queue_message_id == recovered.attempts[1].queue_message_id
     finally:
         settings.model_configs = original_models
+        service = get_agent_memory_service()
+        scope = await service.resolve_job_scope(actor, DEFAULT_MEMORY_STORE_ID)
+        async with service._operation(scope):
+            await (await service._client(scope)).delete_user_async(scope.memory_user_id, cascade=True)
+        await close_agent_memory()
         async with pool.acquire() as conn:
+            await delete_user_memory_state(conn, actor)
             await execute_sql(
                 conn,
                 "DELETE FROM aio_jobs WHERE submitted_by_user_id = :user_id",

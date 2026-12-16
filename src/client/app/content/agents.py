@@ -757,7 +757,7 @@ def _render_job_submit() -> None:
     selected = next(item for item in definitions if item["definition_id"] == target)
     default_input = {"prompt": ""} if selected["kind"] == "agent" else {}
     raw_input = st.text_area("Input (JSON)", value=_json_text(default_input), height=220)
-    if st.button("Submit job", type="primary"):
+    if st.button("Submit Job", type="primary"):
         try:
             job_input = _parse_json_object(raw_input, "Job input")
             job = api_post(
@@ -879,7 +879,7 @@ def _render_job_detail(job_id: str) -> None:
 def main() -> None:
     st.title("Agents")
     st.caption("Create versioned automation definitions, submit durable work, and inspect execution history.")
-    definitions_tab, submit_tab, jobs_tab = st.tabs(["Definitions", "Submit job", "Job history"])
+    definitions_tab, submit_tab, jobs_tab = st.tabs(["Definitions", "Submit Job", "Job History"])
     with definitions_tab:
         _render_definitions()
     with submit_tab:

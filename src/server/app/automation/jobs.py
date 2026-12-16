@@ -109,8 +109,6 @@ def _validate_instance(instance: dict[str, Any], schema: dict[str, Any], field: 
 
 def _unsupported_task_capabilities(spec: TaskDefinition) -> tuple[str, ...]:
     capabilities = []
-    if spec.agent_memory:
-        capabilities.append("Agent Memory")
     if spec.execution_profile:
         capabilities.append("execution profiles")
     return tuple(capabilities)
@@ -151,9 +149,9 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
     )
     if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
         raise JobSubmissionError("The task's exact agent revision is invalid")
-    from .validation import _validate_vector_stores  # noqa: PLC0415
+    from .validation import _validate_memory_stores, _validate_vector_stores  # noqa: PLC0415
 
-    store_issues = _validate_vector_stores(spec)
+    store_issues = _validate_vector_stores(spec) + _validate_memory_stores(spec)
     if store_issues:
         raise JobSubmissionError("; ".join(f"{issue.field}: {issue.message}" for issue in store_issues))
     if spec.tools:

@@ -793,20 +793,37 @@ async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, m
         assert first_job_scope.active_thread.thread_id != second_job_scope.active_thread.thread_id
         other_store = await lifecycle.create_store(MemoryStoreConfig(alias=f"Worker {uuid4()}"), [], [])
         try:
+            from server.app.automation.memory import append_result, load_context
+            from server.app.automation.schemas import AgentMemoryBinding
+
             other_scope = await service.resolve_job_scope(
                 first_context.principal.user_id, other_store.config.memory_store_id
             )
-            await service.append_completed_turn(
-                other_scope,
-                turn_id=uuid4(),
-                user_content="other store private question",
-                assistant_content="other store private answer",
+            binding = (AgentMemoryBinding(memory_store_id=other_store.config.memory_store_id, access="read_write"),)
+            step_id = uuid4()
+            await append_result(
+                first_context.principal.user_id,
+                step_id,
+                binding,
+                {"question": "other store private question"},
+                {"answer": "other store private answer"},
+            )
+            await append_result(
+                first_context.principal.user_id,
+                step_id,
+                binding,
+                {"question": "other store private question"},
+                {"answer": "other store private answer"},
+            )
+            assert "other store private" not in await load_context(
+                second_context.principal.user_id, binding, "question"
             )
             assert [message.content for message in await service.load_visible_history(first_job_scope)] == []
-            assert [message.content for message in await service.load_visible_history(other_scope)] == [
-                "other store private question",
-                "other store private answer",
-            ]
+            assert await service.load_visible_history(other_scope) == ()
+            written_scope = await service.resolve_job_scope(
+                first_context.principal.user_id, other_store.config.memory_store_id, step_id=step_id
+            )
+            assert len(await service.load_visible_history(written_scope)) == 2
         finally:
             await lifecycle.delete_store(other_store.config.memory_store_id)
         await service.append_completed_turn(

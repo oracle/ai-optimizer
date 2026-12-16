@@ -1,6 +1,7 @@
 """Tests for frozen Milestone 3 LLM execution."""
 
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -116,6 +117,41 @@ async def test_task_includes_only_snapshotted_skills_in_order(monkeypatch):
     prompt = invoke.await_args.args[1]
     assert prompt.index("skill-a revision 2") < prompt.index("skill-b revision 1")
     assert "First instruction" in prompt and "Second instruction" in prompt
+
+
+@pytest.mark.unit
+async def test_task_reads_only_its_bound_memory_as_job_owner(monkeypatch):
+    owner = uuid4()
+    load = AsyncMock(return_value="selected memory")
+    invoke = AsyncMock(return_value=('{"answer":"ok"}', None))
+    monkeypatch.setattr(execution, "load_context", load)
+    monkeypatch.setattr(execution, "_invoke_model", invoke)
+    snapshot = {
+        "submitted_by": {"user_id": str(owner)},
+        "target": {"kind": "task"},
+        "tasks": {
+            "task": {
+                "spec": {
+                    "kind": "task",
+                    "agent": {"definition_id": AGENT_ID, "revision": 1},
+                    "input_schema": {"type": "object", "properties": {}},
+                    "instruction_template": "Answer",
+                    "expected_output": "Answer",
+                    "output_schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+                    "model": {"provider": "openai", "id": "test"},
+                    "agent_memory": [{"memory_store_id": "AIO_MEMORY_X", "access": "read"}],
+                },
+                "agent": {"spec": {"kind": "agent", "role": "Researcher", "instructions": "Be accurate."}},
+                "resolved_model": {"provider": "openai", "id": "test"},
+            }
+        },
+    }
+    await execute_frozen_step(snapshot, "task", {})
+    assert load.await_args is not None
+    assert invoke.await_args is not None
+    assert load.await_args.args[0] == owner
+    assert [binding.memory_store_id for binding in load.await_args.args[1]] == ["AIO_MEMORY_X"]
+    assert "selected memory" in invoke.await_args.args[1]
 
 
 @pytest.mark.unit

@@ -196,10 +196,10 @@ chatbot = st.Page("content/chatbot.py", title="ChatBot", icon="💬", default=Tr
 sidebar_navigation = {
     "": [chatbot],
 }
+agents = st.Page("content/agents.py", title="Agents", icon="⚡️")
+sidebar_navigation[""].append(agents)
 testbed = st.Page("content/testbed.py", title="Testbed", icon="🧪")
 sidebar_navigation[""].append(testbed)
-agents = st.Page("content/agents.py", title="Agents", icon="🤖")
-sidebar_navigation[""].append(agents)
 api_server = st.Page("content/api_server.py", title="API Server", icon="📡")
 sidebar_navigation[""].append(api_server)
 tools = st.Page("content/tools/tools.py", title="Tools", icon="🧰")
