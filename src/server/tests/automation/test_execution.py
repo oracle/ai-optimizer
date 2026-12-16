@@ -81,3 +81,38 @@ async def test_task_rejects_non_json_model_output(monkeypatch):
         await execute_frozen_step(snapshot, "task", {"question": "Why?"})
 
     assert raised.value.category == "INVALID_OUTPUT"
+
+
+@pytest.mark.unit
+async def test_task_includes_only_snapshotted_skills_in_order(monkeypatch):
+    invoke = AsyncMock(return_value=('{"answer":"ok"}', None))
+    monkeypatch.setattr(execution, "_invoke_model", invoke)
+    task = {
+        "kind": "task",
+        "agent": {"definition_id": AGENT_ID, "revision": 1},
+        "input_schema": {"type": "object", "properties": {}},
+        "instruction_template": "Answer the question",
+        "expected_output": "An answer",
+        "output_schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+        "model": {"provider": "openai", "id": "test"},
+    }
+    snapshot = {
+        "target": {"kind": "task"},
+        "tasks": {
+            "task": {
+                "spec": task,
+                "agent": {"spec": {"kind": "agent", "role": "Researcher", "instructions": "Be accurate."}},
+                "resolved_model": {"provider": "openai", "id": "test"},
+                "skills": [
+                    {"definition_id": "skill-a", "revision": 2, "name": "First", "content": "First instruction"},
+                    {"definition_id": "skill-b", "revision": 1, "name": "Second", "content": "Second instruction"},
+                ],
+            }
+        },
+    }
+    result = await execute_frozen_step(snapshot, "task", {})
+    assert result.output == {"answer": "ok"}
+    assert invoke.await_args is not None
+    prompt = invoke.await_args.args[1]
+    assert prompt.index("skill-a revision 2") < prompt.index("skill-b revision 1")
+    assert "First instruction" in prompt and "Second instruction" in prompt

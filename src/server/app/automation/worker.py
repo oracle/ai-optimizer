@@ -435,11 +435,50 @@ class AutomationWorker:
                 StepExecutionError("AUTHORIZATION", "Submitting user is no longer permitted to run jobs"),
             )
         elif failure is not None:
+            await self._record_guardrails(conn, claimed, failure.guardrails)
             await self._finish_failure(conn, claimed, failure)
         elif result is not None:
+            await self._record_guardrails(conn, claimed, result.guardrails)
             await self._finish_success(conn, claimed, result)
         else:  # pragma: no cover - defensive invariant
             raise RuntimeError("Automation execution produced neither a result nor a failure")
+
+    async def _record_guardrails(self, conn, claimed: ClaimedStep, checks: tuple[dict, ...]) -> None:
+        for check in checks:
+            await execute_sql(
+                conn,
+                """
+                INSERT INTO aio_guardrail_results
+                    (result_id, job_id, step_id, guardrail_definition_id, guardrail_revision, placement, status, report)
+                VALUES (:result_id, :job_id, :step_id, :definition_id, :revision, :placement, :status, :report)
+                """,
+                binds={
+                    "result_id": uuid4().bytes,
+                    "job_id": claimed.job_id.bytes,
+                    "step_id": claimed.step_id.bytes,
+                    "definition_id": check["definition_id"],
+                    "revision": check["revision"],
+                    "placement": check["placement"].upper(),
+                    "status": "PASSED" if check["passed"] else "FAILED",
+                    "report": {"message": check["message"], "attempt": claimed.attempt_number},
+                },
+                input_sizes={"report": oracledb.DB_TYPE_JSON},
+                ignored_error_codes=frozenset(),
+            )
+            await jobs.record_event(
+                conn,
+                claimed.job_id,
+                "GUARDRAIL_RESULT",
+                {
+                    "definition_id": check["definition_id"],
+                    "revision": check["revision"],
+                    "placement": check["placement"],
+                    "passed": check["passed"],
+                    "message": check["message"],
+                    "attempt": claimed.attempt_number,
+                },
+                step_id=claimed.step_id,
+            )
 
     async def _finish_cancelled(self, conn: oracledb.AsyncConnection, claimed: ClaimedStep) -> None:
         error = {"category": "CANCELLED", "message": "Job cancellation was requested"}

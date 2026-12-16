@@ -18,6 +18,7 @@ from server.app.runtime.langgraph.adapters.litellm import (
 )
 from server.app.runtime.langgraph.loader import load_langgraph_component
 
+from .guardrails import evaluate_guardrails
 from .schemas import AgentDefinition, ModelBinding, TaskDefinition
 
 _PLACEHOLDER = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
@@ -29,6 +30,7 @@ class ExecutionResult:
     output: dict[str, Any]
     text: str
     usage: dict[str, Any] | None = None
+    guardrails: tuple[dict, ...] = ()
 
 
 class StepExecutionError(RuntimeError):
@@ -37,6 +39,7 @@ class StepExecutionError(RuntimeError):
     def __init__(self, category: str, message: str) -> None:
         super().__init__(message)
         self.category = category
+        self.guardrails: tuple[dict, ...] = ()
 
 
 def _model_spec(binding: ModelBinding) -> LiteLlmModelSpec:
@@ -110,6 +113,11 @@ async def execute_frozen_step(
 
         task_snapshot = snapshot["tasks"][node_name]
         task = TaskDefinition.model_validate(task_snapshot["spec"])
+        checks = evaluate_guardrails(task_snapshot.get("guardrails", []), "input", step_input)
+        if any(not check["passed"] for check in checks):
+            error = StepExecutionError("GUARDRAIL_REJECTED", "An input guardrail rejected the task input")
+            error.guardrails = tuple(checks)
+            raise error
         agent = AgentDefinition.model_validate(task_snapshot["agent"]["spec"])
         if task.model is None:
             raise StepExecutionError("CONFIGURATION", "The task snapshot has no model")
@@ -126,6 +134,11 @@ async def execute_frozen_step(
             "Return only a JSON object matching this JSON Schema. Do not wrap it in commentary.\n"
             f"{output_schema}"
         )
+        for skill in task_snapshot.get("skills", []):
+            prompt += (
+                f"\n\n--- Skill {skill['definition_id']} revision {skill['revision']} "
+                f"({skill['name']}) ---\n{skill['content']}\n--- End skill ---"
+            )
         resolved_model = ModelBinding.model_validate(task_snapshot["resolved_model"])
         text, usage = await _invoke_model(resolved_model, prompt)
         if len(text.encode("utf-8")) > _MAX_OUTPUT_BYTES:
@@ -140,7 +153,12 @@ async def execute_frozen_step(
             path = ".".join(str(part) for part in error.path)
             location = f"output.{path}" if path else "output"
             raise StepExecutionError("INVALID_OUTPUT", f"{location}: {error.message}")
-        return ExecutionResult(output=output, text=text, usage=usage)
+        checks.extend(evaluate_guardrails(task_snapshot.get("guardrails", []), "output", output))
+        if any(not check["passed"] for check in checks):
+            error = StepExecutionError("GUARDRAIL_REJECTED", "An output guardrail rejected the task output")
+            error.guardrails = tuple(checks)
+            raise error
+        return ExecutionResult(output=output, text=text, usage=usage, guardrails=tuple(checks))
     except StepExecutionError:
         raise
     except Exception as exc:

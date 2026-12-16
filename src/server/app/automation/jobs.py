@@ -31,8 +31,10 @@ from .schemas import (
     AgentDefinition,
     DefinitionKind,
     DefinitionSpec,
+    GuardrailDefinition,
     ModelBinding,
     PipelineDefinition,
+    SkillDefinition,
     TaskDefinition,
     parse_definition_spec,
 )
@@ -106,14 +108,10 @@ def _unsupported_task_capabilities(spec: TaskDefinition) -> tuple[str, ...]:
     capabilities = []
     if spec.tools:
         capabilities.append("tools")
-    if spec.skills:
-        capabilities.append("skills")
     if spec.vector_stores:
         capabilities.append("vector stores")
     if spec.agent_memory:
         capabilities.append("Agent Memory")
-    if spec.guardrails:
-        capabilities.append("guardrails")
     if spec.evaluations:
         capabilities.append("evaluations")
     if spec.execution_profile:
@@ -155,12 +153,57 @@ async def _snapshot_task(
     )
     if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
         raise JobSubmissionError("The task's exact agent revision is invalid")
+    skills = []
+    for reference in spec.skills:
+        skill_name, skill_kind, skill_revision, skill = await _definition_revision(
+            conn, reference.definition_id, reference.revision
+        )
+        if skill_kind != "skill" or not isinstance(skill, SkillDefinition):
+            raise JobSubmissionError("The task references an invalid skill revision")
+        if skill.references:
+            raise JobSubmissionError("Skill references require a supported reference resolver")
+        skills.append(
+            {
+                "definition_id": reference.definition_id,
+                "revision": skill_revision,
+                "name": skill_name,
+                "content": skill.content,
+            }
+        )
+    model = find_model(spec.model.provider, spec.model.id, model_type="ll", enabled_only=True, case_insensitive=True)
+    if skills and (model is None or not model.max_input_tokens):
+        raise JobSubmissionError("The selected model needs an input token limit to use skills")
+    if skills and model is not None and model.max_input_tokens is not None:
+        skill_bytes = sum(len(item["content"].encode("utf-8")) for item in skills)
+        if skill_bytes > model.max_input_tokens:
+            raise JobSubmissionError("The selected skills exceed the model input token limit")
+    guardrails = []
+    for attachment in spec.guardrails:
+        reference = attachment.guardrail
+        name, kind, guardrail_revision, guardrail = await _definition_revision(
+            conn, reference.definition_id, reference.revision
+        )
+        if kind != "guardrail" or not isinstance(guardrail, GuardrailDefinition):
+            raise JobSubmissionError("The task references an invalid guardrail revision")
+        if guardrail.mode in {"python", "llm_judge"}:
+            raise JobSubmissionError(f"Guardrail mode {guardrail.mode} is not yet available")
+        guardrails.append(
+            {
+                "definition_id": reference.definition_id,
+                "revision": guardrail_revision,
+                "name": name,
+                "placement": attachment.placement,
+                "spec": guardrail.model_dump(mode="json", by_alias=True),
+            }
+        )
     return {
         "definition_id": definition_id,
         "revision": resolved_revision,
         "name": name,
         "spec": spec.model_dump(mode="json", exclude_none=True, by_alias=True),
         "resolved_model": _resolved_model(spec.model),
+        "skills": skills,
+        "guardrails": guardrails,
         "agent": {
             "definition_id": spec.agent.definition_id,
             "revision": agent_revision,
