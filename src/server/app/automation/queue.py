@@ -12,6 +12,8 @@ from .job_schemas import QueueEnvelope
 
 WORK_QUEUE = "AIO_JOB_WORK_QUEUE"
 EXCEPTION_QUEUE = "AIO_JOB_WORK_EXCEPTION_QUEUE"
+EVALUATION_QUEUE = "AIO_JOB_EVALUATION_QUEUE"
+EVALUATION_EXCEPTION_QUEUE = "AIO_JOB_EVAL_EXCEPTION_QUEUE"
 
 
 class WorkQueueUnavailable(RuntimeError):
@@ -25,12 +27,17 @@ async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
         """
         SELECT name, queue_type, enqueue_enabled, dequeue_enabled
           FROM user_queues
-         WHERE name IN (:work_queue, :exception_queue)
+         WHERE name IN (:work_queue, :exception_queue, :evaluation_queue, :evaluation_exception_queue)
         """,
-        binds={"work_queue": WORK_QUEUE, "exception_queue": EXCEPTION_QUEUE},
+        binds={
+            "work_queue": WORK_QUEUE,
+            "exception_queue": EXCEPTION_QUEUE,
+            "evaluation_queue": EVALUATION_QUEUE,
+            "evaluation_exception_queue": EVALUATION_EXCEPTION_QUEUE,
+        },
     )
     queues = {str(row[0]).upper(): row for row in rows or []}
-    missing = sorted({WORK_QUEUE, EXCEPTION_QUEUE} - set(queues))
+    missing = sorted({WORK_QUEUE, EXCEPTION_QUEUE, EVALUATION_QUEUE, EVALUATION_EXCEPTION_QUEUE} - set(queues))
     if missing:
         raise WorkQueueUnavailable("Automation TXEventQ bootstrap is incomplete; missing " + ", ".join(missing))
     work = queues[WORK_QUEUE]
@@ -41,6 +48,14 @@ async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
     exception = queues[EXCEPTION_QUEUE]
     if str(exception[1]).upper() != "EXCEPTION_QUEUE" or str(exception[3]).strip().upper() != "YES":
         raise WorkQueueUnavailable(f"{EXCEPTION_QUEUE} must be an enabled exception queue")
+    evaluation = queues[EVALUATION_QUEUE]
+    if str(evaluation[1]).upper() != "NORMAL_QUEUE" or any(
+        str(value).strip().upper() != "YES" for value in evaluation[2:4]
+    ):
+        raise WorkQueueUnavailable(f"{EVALUATION_QUEUE} must be started for enqueue and dequeue")
+    exception = queues[EVALUATION_EXCEPTION_QUEUE]
+    if str(exception[1]).upper() != "EXCEPTION_QUEUE" or str(exception[3]).strip().upper() != "YES":
+        raise WorkQueueUnavailable(f"{EVALUATION_EXCEPTION_QUEUE} must be an enabled exception queue")
     try:
         await execute_sql(
             conn,
@@ -51,7 +66,7 @@ async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
         raise WorkQueueUnavailable("Grant EXECUTE ON SYS.DBMS_AQ to the runtime database identity") from exc
 
 
-async def _exception_queue_name(conn: oracledb.AsyncConnection) -> str:
+async def _exception_queue_name(conn: oracledb.AsyncConnection, name: str) -> str:
     rows = await execute_sql(
         conn,
         "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL",
@@ -59,7 +74,7 @@ async def _exception_queue_name(conn: oracledb.AsyncConnection) -> str:
     )
     if not rows or not rows[0][0]:
         raise WorkQueueUnavailable("The current database schema could not be resolved")
-    return f"{str(rows[0][0]).upper()}.{EXCEPTION_QUEUE}"
+    return f"{str(rows[0][0]).upper()}.{name}"
 
 
 async def enqueue_work(
@@ -69,11 +84,14 @@ async def enqueue_work(
     delay_seconds: float = 0,
 ) -> bytes | None:
     """Enqueue a small persistent RAW envelope in the caller's transaction."""
-    queue = cast(oracledb.AsyncQueue, conn.queue(WORK_QUEUE))
+    is_evaluation = envelope.evaluation_id is not None
+    queue = cast(oracledb.AsyncQueue, conn.queue(EVALUATION_QUEUE if is_evaluation else WORK_QUEUE))
     queue.enqoptions.visibility = oracledb.ENQ_ON_COMMIT
-    payload = envelope.model_dump_json().encode("utf-8")
+    payload = envelope.model_dump_json(exclude_none=True).encode("utf-8")
     properties = conn.msgproperties(payload=payload)
-    properties.exceptionq = await _exception_queue_name(conn)
+    properties.exceptionq = await _exception_queue_name(
+        conn, EVALUATION_EXCEPTION_QUEUE if is_evaluation else EXCEPTION_QUEUE
+    )
     properties.delay = max(0, math.ceil(delay_seconds))
     await cast(Any, queue.enqone)(properties)
     return bytes(properties.msgid) if properties.msgid is not None else None
@@ -88,9 +106,11 @@ def decode_envelope(payload: bytes | str | None) -> QueueEnvelope:
     return QueueEnvelope.model_validate(value)
 
 
-def dequeue_queue(conn: oracledb.AsyncConnection, wait_seconds: int) -> oracledb.AsyncQueue:
+def dequeue_queue(
+    conn: oracledb.AsyncConnection, wait_seconds: int, *, evaluation: bool = False
+) -> oracledb.AsyncQueue:
     """Return a competing-consumer queue configured for transactional ownership."""
-    queue = cast(oracledb.AsyncQueue, conn.queue(WORK_QUEUE))
+    queue = cast(oracledb.AsyncQueue, conn.queue(EVALUATION_QUEUE if evaluation else WORK_QUEUE))
     queue.deqoptions.visibility = oracledb.DEQ_ON_COMMIT
     queue.deqoptions.wait = wait_seconds
     return queue

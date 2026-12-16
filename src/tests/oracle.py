@@ -102,12 +102,18 @@ def _write_startup_scripts(temp_dir: Path) -> None:
         l_count PLS_INTEGER;
         l_enqueue_enabled VARCHAR2(8);
         l_dequeue_enabled VARCHAR2(8);
-        l_queue CONSTANT VARCHAR2(255) := '"{TEST_DB_CONFIG["db_username"]}".AIO_JOB_WORK_QUEUE';
+        l_queue VARCHAR2(255);
     BEGIN
+      FOR q IN (
+        SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
+        UNION ALL
+        SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
+      ) LOOP
+        l_queue := '"{TEST_DB_CONFIG["db_username"]}".' || q.queue_name;
         SELECT COUNT(*) INTO l_count
           FROM all_queues
          WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = 'AIO_JOB_WORK_QUEUE';
+           AND name = q.queue_name;
         IF l_count = 0 THEN
             DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
                 queue_name => l_queue,
@@ -121,21 +127,22 @@ def _write_startup_scripts(temp_dir: Path) -> None:
         SELECT COUNT(*) INTO l_count
           FROM all_queues
          WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = 'AIO_JOB_WORK_EXCEPTION_QUEUE';
+           AND name = q.exception_name;
         IF l_count = 0 THEN
             DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
                 queue_name => l_queue,
-                exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
+                exception_queue_name => q.exception_name
             );
         END IF;
         SELECT enqueue_enabled, dequeue_enabled
           INTO l_enqueue_enabled, l_dequeue_enabled
           FROM all_queues
          WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = 'AIO_JOB_WORK_QUEUE';
+           AND name = q.queue_name;
         IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
             DBMS_AQADM.START_QUEUE(queue_name => l_queue);
         END IF;
+      END LOOP;
     END;
     /
 

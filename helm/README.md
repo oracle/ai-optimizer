@@ -169,7 +169,7 @@ server:
       resources: {}
 ```
 
-Set the CORE database pool size to at least the worker concurrency plus two.
+Set the CORE database pool size to at least the worker concurrency plus three.
 Disabling the worker does not discard submitted work: messages remain durable in
 TXEventQ, and the Agents job-history view reports that no worker is currently
 available.

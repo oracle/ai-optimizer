@@ -18,6 +18,7 @@ from .job_schemas import (
     JobArtifactContent,
     JobAttempt,
     JobDetail,
+    JobEvaluation,
     JobEvent,
     JobList,
     JobStep,
@@ -31,7 +32,9 @@ from .schemas import (
     AgentDefinition,
     DefinitionKind,
     DefinitionSpec,
+    EvaluationDefinition,
     GuardrailDefinition,
+    LlmJudgeGuardrailConfig,
     ModelBinding,
     PipelineDefinition,
     SkillDefinition,
@@ -106,14 +109,8 @@ def _validate_instance(instance: dict[str, Any], schema: dict[str, Any], field: 
 
 def _unsupported_task_capabilities(spec: TaskDefinition) -> tuple[str, ...]:
     capabilities = []
-    if spec.tools:
-        capabilities.append("tools")
-    if spec.vector_stores:
-        capabilities.append("vector stores")
     if spec.agent_memory:
         capabilities.append("Agent Memory")
-    if spec.evaluations:
-        capabilities.append("evaluations")
     if spec.execution_profile:
         capabilities.append("execution profiles")
     return tuple(capabilities)
@@ -131,10 +128,11 @@ def _resolved_model(binding: ModelBinding) -> dict[str, Any]:
     return {"provider": binding.provider, "id": binding.id, "parameters": parameters}
 
 
-async def _snapshot_task(
+async def _snapshot_task(  # noqa: PLR0912, PLR0915
     conn: oracledb.AsyncConnection,
     definition_id: str,
     revision: int,
+    user_id: UUID,
 ) -> dict[str, Any]:
     name, kind, resolved_revision, spec = await _definition_revision(conn, definition_id, revision)
     if kind != "task" or not isinstance(spec, TaskDefinition):
@@ -153,6 +151,18 @@ async def _snapshot_task(
     )
     if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
         raise JobSubmissionError("The task's exact agent revision is invalid")
+    from .validation import _validate_vector_stores  # noqa: PLC0415
+
+    store_issues = _validate_vector_stores(spec)
+    if store_issues:
+        raise JobSubmissionError("; ".join(f"{issue.field}: {issue.message}" for issue in store_issues))
+    if spec.tools:
+        from .tools import selected_tools  # noqa: PLC0415
+
+        try:
+            await selected_tools(spec, user_id)
+        except ValueError as exc:
+            raise JobSubmissionError(str(exc)) from exc
     skills = []
     for reference in spec.skills:
         skill_name, skill_kind, skill_revision, skill = await _definition_revision(
@@ -185,15 +195,39 @@ async def _snapshot_task(
         )
         if kind != "guardrail" or not isinstance(guardrail, GuardrailDefinition):
             raise JobSubmissionError("The task references an invalid guardrail revision")
-        if guardrail.mode in {"python", "llm_judge"}:
+        if guardrail.mode == "python":
             raise JobSubmissionError(f"Guardrail mode {guardrail.mode} is not yet available")
-        guardrails.append(
+        item = {
+            "definition_id": reference.definition_id,
+            "revision": guardrail_revision,
+            "name": name,
+            "placement": attachment.placement,
+            "spec": guardrail.model_dump(mode="json", by_alias=True),
+        }
+        if guardrail.mode == "llm_judge":
+            if not isinstance(guardrail.configuration, LlmJudgeGuardrailConfig):
+                raise JobSubmissionError("The judge guardrail configuration is invalid")
+            item["resolved_model"] = _resolved_model(guardrail.configuration.model)
+        guardrails.append(item)
+    evaluations = []
+    for reference in spec.evaluations:
+        evaluation_name, kind, evaluation_revision, evaluation = await _definition_revision(
+            conn, reference.definition_id, reference.revision
+        )
+        if kind != "evaluation" or not isinstance(evaluation, EvaluationDefinition):
+            raise JobSubmissionError("The task references an invalid evaluation revision")
+        metrics = []
+        for metric in evaluation.metrics:
+            item = metric.model_dump(mode="json", by_alias=True)
+            if metric.type == "llm_correctness":
+                item["resolved_model"] = _resolved_model(metric.model)
+            metrics.append(item)
+        evaluations.append(
             {
                 "definition_id": reference.definition_id,
-                "revision": guardrail_revision,
-                "name": name,
-                "placement": attachment.placement,
-                "spec": guardrail.model_dump(mode="json", by_alias=True),
+                "revision": evaluation_revision,
+                "name": evaluation_name,
+                "metrics": metrics,
             }
         )
     return {
@@ -204,6 +238,7 @@ async def _snapshot_task(
         "resolved_model": _resolved_model(spec.model),
         "skills": skills,
         "guardrails": guardrails,
+        "evaluations": evaluations,
         "agent": {
             "definition_id": spec.agent.definition_id,
             "revision": agent_revision,
@@ -240,13 +275,14 @@ async def _build_snapshot(
             raise JobSubmissionError("Direct agent execution requires a default model")
         snapshot["target"]["resolved_model"] = _resolved_model(spec.default_model)
     elif isinstance(spec, TaskDefinition):
-        snapshot["tasks"]["task"] = await _snapshot_task(conn, target_definition_id, revision)
+        snapshot["tasks"]["task"] = await _snapshot_task(conn, target_definition_id, revision, submitted_by)
     elif isinstance(spec, PipelineDefinition):
         for node in spec.nodes:
             snapshot["tasks"][node.name] = await _snapshot_task(
                 conn,
                 node.task.definition_id,
                 node.task.revision,
+                submitted_by,
             )
     return snapshot, spec, revision, kind
 
@@ -477,10 +513,15 @@ async def worker_availability(conn: oracledb.AsyncConnection, stale_seconds: int
     exception_rows = await execute_sql(
         conn,
         """
-        SELECT COUNT(*)
-          FROM "AQ$AIO_JOB_WORK_QUEUE"
-         WHERE (queue = 'AIO_JOB_WORK_EXCEPTION_QUEUE' AND msg_state = 'READY')
-            OR (queue = 'AIO_JOB_WORK_QUEUE' AND msg_state = 'RETRYEXPIRED')
+        SELECT SUM(total) FROM (
+            SELECT COUNT(*) AS total FROM "AQ$AIO_JOB_WORK_QUEUE"
+             WHERE (queue = 'AIO_JOB_WORK_EXCEPTION_QUEUE' AND msg_state = 'READY')
+                OR (queue = 'AIO_JOB_WORK_QUEUE' AND msg_state = 'RETRYEXPIRED')
+            UNION ALL
+            SELECT COUNT(*) AS total FROM "AQ$AIO_JOB_EVALUATION_QUEUE"
+             WHERE (queue = 'AIO_JOB_EVAL_EXCEPTION_QUEUE' AND msg_state = 'READY')
+                OR (queue = 'AIO_JOB_EVALUATION_QUEUE' AND msg_state = 'RETRYEXPIRED')
+        )
         """,
         max_rows=1,
     )
@@ -595,6 +636,15 @@ async def _get_job_with_connection(
         """,
         binds={"job_id": job_id.bytes},
     )
+    evaluation_rows = await execute_sql(
+        conn,
+        """
+        SELECT evaluation_id, step_id, definition_id, revision, status, report, created, finished
+          FROM aio_job_evaluations WHERE job_id = :job_id ORDER BY created, evaluation_id
+        """,
+        binds={"job_id": job_id.bytes},
+        ignored_error_codes=frozenset(),
+    )
     return JobDetail(
         **summary.model_dump(),
         input=json.loads(row[12]),
@@ -603,6 +653,19 @@ async def _get_job_with_connection(
         execution_snapshot=json.loads(row[15]),
         steps=tuple(_step(item) for item in step_rows or []),
         attempts=tuple(_attempt(item) for item in attempt_rows or []),
+        evaluations=tuple(
+            JobEvaluation(
+                evaluation_id=_uuid(item[0]),
+                step_id=_uuid(item[1]),
+                definition_id=item[2],
+                revision=int(item[3]),
+                status=item[4],
+                report=item[5],
+                created=item[6],
+                finished=item[7],
+            )
+            for item in evaluation_rows or []
+        ),
     )
 
 

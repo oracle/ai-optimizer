@@ -341,6 +341,41 @@ async def test_protected_scope_uses_passwordless_database_user_for_sdk_rows(monk
 
 
 @pytest.mark.unit
+async def test_protected_job_scope_uses_database_identity_without_bearer(monkeypatch):
+    from server.app.agent_memory.security import MemorySecurityContextResolver
+
+    user_id = uuid4()
+    name = memory_end_user_name(user_id)
+    conn = MagicMock()
+    client = MagicMock()
+    client.get_thread_async = AsyncMock(return_value=SimpleNamespace(user_id=name, agent_id=AGENT_ID))
+    lifecycle = _lifecycle(conn, client)
+    lifecycle.ensure_end_user = AsyncMock()
+    lifecycle.get_request_client = AsyncMock(return_value=client)
+    security_context = object()
+    resolver = MagicMock(spec=MemorySecurityContextResolver)
+    resolver.for_user = AsyncMock(return_value=security_context)
+
+    @asynccontextmanager
+    async def operation(payload):
+        assert payload is security_context
+        yield
+
+    monkeypatch.setattr("server.app.agent_memory.service.OracleMemoryEndUserSecurityContext", operation)
+    service = AgentMemoryService(lifecycle, own_row_policy_enabled=True, security_context_resolver=resolver)
+    with patch(
+        "server.app.agent_memory.service.get_or_create_active_thread",
+        new_callable=AsyncMock,
+        return_value=_active_thread(user_id),
+    ):
+        scope = await service.resolve_job_scope(user_id, DEFAULT_MEMORY_STORE_ID)
+    assert scope.user_id == user_id
+    assert scope.memory_user_id == name
+    resolver.for_user.assert_awaited_once_with(user_id)
+    lifecycle.ensure_end_user.assert_awaited_once_with(user_id, DEFAULT_MEMORY_STORE_ID)
+
+
+@pytest.mark.unit
 async def test_bounded_context_uses_exact_user_and_agent_scope():
     context = _auth_context()
     result = SimpleNamespace(
@@ -699,10 +734,17 @@ async def _verify_on_second_lifecycle(
     replica = AgentMemoryLifecycle(lifecycle.metadata_pool, replica_pool)
     try:
         await replica.start([], [])
+        replica_service = AgentMemoryService(replica)
+        first_worker = await service.resolve_job_scope(context.principal.user_id, new_store.config.memory_store_id)
+        other_worker = await replica_service.resolve_job_scope(
+            context.principal.user_id, new_store.config.memory_store_id
+        )
+        assert first_worker.memory_user_id == other_worker.memory_user_id
+        assert first_worker.active_thread.thread_id == other_worker.active_thread.thread_id
         await _verify_durable_chat_history(
             lifecycle,
             service,
-            AgentMemoryService(replica),
+            replica_service,
             context,
             new_store.config.memory_store_id,
         )
@@ -744,6 +786,29 @@ async def test_real_store_keeps_authenticated_users_isolated(configure_db_env, m
         await _verify_on_second_lifecycle(core, lifecycle, service, first_context)
         first_scope = await service.resolve_scope(first_context)
         second_scope = await service.resolve_scope(second_context)
+        first_job_scope = await service.resolve_job_scope(first_context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
+        second_job_scope = await service.resolve_job_scope(second_context.principal.user_id, DEFAULT_MEMORY_STORE_ID)
+        assert first_job_scope.user_id == first_scope.user_id
+        assert first_job_scope.memory_user_id != second_job_scope.memory_user_id
+        assert first_job_scope.active_thread.thread_id != second_job_scope.active_thread.thread_id
+        other_store = await lifecycle.create_store(MemoryStoreConfig(alias=f"Worker {uuid4()}"), [], [])
+        try:
+            other_scope = await service.resolve_job_scope(
+                first_context.principal.user_id, other_store.config.memory_store_id
+            )
+            await service.append_completed_turn(
+                other_scope,
+                turn_id=uuid4(),
+                user_content="other store private question",
+                assistant_content="other store private answer",
+            )
+            assert [message.content for message in await service.load_visible_history(first_job_scope)] == []
+            assert [message.content for message in await service.load_visible_history(other_scope)] == [
+                "other store private question",
+                "other store private answer",
+            ]
+        finally:
+            await lifecycle.delete_store(other_store.config.memory_store_id)
         await service.append_completed_turn(
             first_scope,
             turn_id=uuid4(),

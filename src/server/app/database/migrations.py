@@ -473,6 +473,37 @@ MIGRATIONS = (
             }
         ),
     ),
+    SchemaMigration(
+        version=5,
+        name="automation_evaluation_results",
+        statements=(
+            """
+            CREATE TABLE IF NOT EXISTS aio_job_evaluations (
+                evaluation_id RAW(16) NOT NULL,
+                job_id RAW(16) NOT NULL,
+                step_id RAW(16) NOT NULL,
+                definition_id VARCHAR2(64) NOT NULL,
+                revision NUMBER(9) NOT NULL,
+                status VARCHAR2(16) NOT NULL,
+                report JSON,
+                created TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                finished TIMESTAMP(9) WITH TIME ZONE,
+                CONSTRAINT aio_job_evaluations_pk PRIMARY KEY (evaluation_id),
+                CONSTRAINT aio_job_evaluations_job_fk FOREIGN KEY (job_id)
+                    REFERENCES aio_jobs(job_id) ON DELETE CASCADE,
+                CONSTRAINT aio_job_evaluations_step_fk FOREIGN KEY (step_id)
+                    REFERENCES aio_job_steps(step_id) ON DELETE CASCADE,
+                CONSTRAINT aio_job_evaluations_def_fk FOREIGN KEY (definition_id, revision)
+                    REFERENCES aio_definition_revisions(definition_id, revision),
+                CONSTRAINT aio_job_evaluations_unique UNIQUE (step_id, definition_id, revision),
+                CONSTRAINT aio_job_evaluations_status_ck CHECK (status IN ('QUEUED', 'SUCCEEDED', 'FAILED'))
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS aio_job_evaluations_job_ix ON aio_job_evaluations (job_id, created)",
+        ),
+        required_tables=frozenset({"AIO_JOB_EVALUATIONS"}),
+        required_indexes=frozenset({"AIO_JOB_EVALUATIONS_JOB_IX"}),
+    ),
 )
 
 

@@ -58,9 +58,9 @@ class AutomationWorker:
 
     async def run(self) -> None:
         pool = require_core_pool()
-        if settings.db_pool_size < self.concurrency + 2:
+        if settings.db_pool_size < self.concurrency + 3:
             raise RuntimeError(
-                "AIO_DB_POOL_SIZE must be at least automation worker concurrency + 2 "
+                "AIO_DB_POOL_SIZE must be at least automation worker concurrency + 3 "
                 "for dequeue ownership, cancellation checks, and heartbeat"
             )
         async with pool.acquire() as conn:
@@ -71,6 +71,12 @@ class AutomationWorker:
             asyncio.create_task(self._consumer(index), name=f"automation-consumer:{self.worker_id}:{index}")
             for index in range(self.concurrency)
         ]
+        consumers.append(
+            asyncio.create_task(
+                self._consumer(self.concurrency, evaluation=True),
+                name=f"automation-evaluations:{self.worker_id}",
+            )
+        )
         stop = asyncio.create_task(self._stop.wait())
         tasks = [stop, heartbeat, *consumers]
         try:
@@ -119,14 +125,14 @@ class AutomationWorker:
             await asyncio.sleep(self.heartbeat_seconds)
             await self._heartbeat("READY")
 
-    async def _consumer(self, _index: int) -> None:
+    async def _consumer(self, _index: int, *, evaluation: bool = False) -> None:
         pool = require_core_pool()
         while True:
             async with pool.acquire() as conn:
                 previous_autocommit = conn.autocommit
                 conn.autocommit = False
                 try:
-                    message = await dequeue_queue(conn, self.dequeue_wait_seconds).deqone()
+                    message = await dequeue_queue(conn, self.dequeue_wait_seconds, evaluation=evaluation).deqone()
                     if message is None:
                         await conn.rollback()
                         continue
@@ -135,6 +141,8 @@ class AutomationWorker:
                         if not isinstance(payload, (bytes, str)):
                             raise ValueError("Automation work message is not a RAW payload")
                         envelope = decode_envelope(payload)
+                        if (envelope.evaluation_id is not None) != evaluation:
+                            raise ValueError("Message was sent to the wrong automation queue")
                     except Exception:
                         LOGGER.exception("Discarding an invalid automation queue envelope")
                         await conn.commit()
@@ -157,6 +165,9 @@ class AutomationWorker:
         envelope: QueueEnvelope,
         message_id: bytes,
     ) -> None:
+        if envelope.evaluation_id is not None:
+            await self._process_evaluation(dequeue_conn, envelope)
+            return
         claimed = await self._claim(envelope, message_id)
         if claimed is None:
             await dequeue_conn.commit()
@@ -439,6 +450,26 @@ class AutomationWorker:
             await self._finish_failure(conn, claimed, failure)
         elif result is not None:
             await self._record_guardrails(conn, claimed, result.guardrails)
+            if claimed.snapshot["target"]["kind"] != "agent":
+                task = TaskDefinition.model_validate(claimed.snapshot["tasks"][claimed.node_name]["spec"])
+                if task.agent_memory:
+                    from .memory import append_result  # noqa: PLC0415
+
+                    try:
+                        await append_result(
+                            UUID(claimed.snapshot["submitted_by"]["user_id"]),
+                            claimed.step_id,
+                            task.agent_memory,
+                            claimed.step_input,
+                            result.output,
+                        )
+                    except Exception:
+                        await self._finish_failure(
+                            conn,
+                            claimed,
+                            StepExecutionError("RESOURCE_UNAVAILABLE", "Agent Memory persistence failed"),
+                        )
+                        return
             await self._finish_success(conn, claimed, result)
         else:  # pragma: no cover - defensive invariant
             raise RuntimeError("Automation execution produced neither a result nor a failure")
@@ -459,8 +490,13 @@ class AutomationWorker:
                     "definition_id": check["definition_id"],
                     "revision": check["revision"],
                     "placement": check["placement"].upper(),
-                    "status": "PASSED" if check["passed"] else "FAILED",
-                    "report": {"message": check["message"], "attempt": claimed.attempt_number},
+                    "status": check.get("status", "PASSED" if check["passed"] else "FAILED"),
+                    "report": {
+                        "message": check["message"],
+                        "attempt": claimed.attempt_number,
+                        "score": check.get("score"),
+                        "usage": check.get("usage"),
+                    },
                 },
                 input_sizes={"report": oracledb.DB_TYPE_JSON},
                 ignored_error_codes=frozenset(),
@@ -476,6 +512,9 @@ class AutomationWorker:
                     "passed": check["passed"],
                     "message": check["message"],
                     "attempt": claimed.attempt_number,
+                    "status": check.get("status", "PASSED" if check["passed"] else "FAILED"),
+                    "score": check.get("score"),
+                    "usage": check.get("usage"),
                 },
                 step_id=claimed.step_id,
             )
@@ -657,6 +696,28 @@ class AutomationWorker:
             {"node_name": claimed.node_name, "attempt": claimed.attempt_number},
             step_id=claimed.step_id,
         )
+        if claimed.snapshot["target"]["kind"] != "agent":
+            for evaluation in claimed.snapshot["tasks"][claimed.node_name].get("evaluations", []):
+                evaluation_id = uuid4()
+                await execute_sql(
+                    conn,
+                    """
+                    INSERT INTO aio_job_evaluations
+                        (evaluation_id, job_id, step_id, definition_id, revision, status)
+                    VALUES (:evaluation_id, :job_id, :step_id, :definition_id, :revision, 'QUEUED')
+                    """,
+                    binds={
+                        "evaluation_id": evaluation_id.bytes,
+                        "job_id": claimed.job_id.bytes,
+                        "step_id": claimed.step_id.bytes,
+                        "definition_id": evaluation["definition_id"],
+                        "revision": evaluation["revision"],
+                    },
+                    ignored_error_codes=frozenset(),
+                )
+                await enqueue_work(
+                    conn, QueueEnvelope(job_id=claimed.job_id, step_id=claimed.step_id, evaluation_id=evaluation_id)
+                )
         if claimed.snapshot["target"]["kind"] != "pipeline":
             await execute_sql(
                 conn,
@@ -670,6 +731,77 @@ class AutomationWorker:
             await conn.commit()
             return
         await self._advance_pipeline(conn, claimed, result.output)
+        await conn.commit()
+
+    async def _process_evaluation(self, conn: oracledb.AsyncConnection, envelope: QueueEnvelope) -> None:
+        from .evaluations import evaluate  # noqa: PLC0415
+
+        assert envelope.evaluation_id is not None
+        rows = await execute_sql(
+            conn,
+            """
+            SELECT e.status, e.definition_id, e.revision, s.node_name,
+                   JSON_SERIALIZE(s.input RETURNING CLOB), JSON_SERIALIZE(s.output RETURNING CLOB),
+                   JSON_SERIALIZE(j.execution_snapshot RETURNING CLOB), u.status
+              FROM aio_job_evaluations e
+              JOIN aio_job_steps s ON s.step_id = e.step_id AND s.job_id = e.job_id
+              JOIN aio_jobs j ON j.job_id = e.job_id
+              JOIN aio_users u ON u.user_id = j.submitted_by_user_id
+             WHERE e.evaluation_id = :evaluation_id AND e.job_id = :job_id AND e.step_id = :step_id
+               FOR UPDATE OF e.status
+            """,
+            binds={
+                "evaluation_id": envelope.evaluation_id.bytes,
+                "job_id": envelope.job_id.bytes,
+                "step_id": envelope.step_id.bytes,
+            },
+        )
+        if not rows or rows[0][0] != "QUEUED":
+            await conn.commit()
+            return
+        _, definition_id, revision, node, input_json, output_json, snapshot_json, user_status = rows[0]
+        snapshot = json.loads(snapshot_json)
+        definition = next(
+            item
+            for item in snapshot["tasks"][node]["evaluations"]
+            if item["definition_id"] == definition_id and item["revision"] == int(revision)
+        )
+        if user_status != "ACTIVE":
+            report = {"metrics": [], "error": "Submitting user is not active"}
+            status = "FAILED"
+        else:
+            metrics = await evaluate(definition["metrics"], json.loads(input_json), json.loads(output_json))
+            report = {"metrics": metrics}
+            status = "FAILED" if any(item["status"] == "ERROR" for item in metrics) else "SUCCEEDED"
+            owner = await execute_sql(
+                conn,
+                "SELECT u.status FROM aio_users u JOIN aio_jobs j ON j.submitted_by_user_id = u.user_id "
+                "WHERE j.job_id = :job_id FOR UPDATE OF u.status",
+                binds={"job_id": envelope.job_id.bytes},
+            )
+            if not owner or owner[0][0] != "ACTIVE":
+                report = {"metrics": [], "error": "Submitting user is not active"}
+                status = "FAILED"
+        await execute_sql(
+            conn,
+            "UPDATE aio_job_evaluations SET status = :status, report = :report, finished = SYSTIMESTAMP "
+            "WHERE evaluation_id = :evaluation_id AND status = 'QUEUED'",
+            binds={"status": status, "report": report, "evaluation_id": envelope.evaluation_id.bytes},
+            input_sizes={"report": oracledb.DB_TYPE_JSON},
+            ignored_error_codes=frozenset(),
+        )
+        await jobs.record_event(
+            conn,
+            envelope.job_id,
+            "EVALUATION_COMPLETED",
+            {
+                "evaluation_id": str(envelope.evaluation_id),
+                "definition_id": definition_id,
+                "status": status,
+                "report": report,
+            },
+            step_id=envelope.step_id,
+        )
         await conn.commit()
 
     async def _advance_pipeline(

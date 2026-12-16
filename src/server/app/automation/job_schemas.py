@@ -23,6 +23,7 @@ class QueueEnvelope(StrictModel):
     version: Literal[1] = 1
     job_id: UUID
     step_id: UUID
+    evaluation_id: UUID | None = None
 
 
 class JobStep(StrictModel):
@@ -54,6 +55,17 @@ class JobAttempt(StrictModel):
     finished: datetime | None
 
 
+class JobEvaluation(StrictModel):
+    evaluation_id: UUID
+    step_id: UUID
+    definition_id: str
+    revision: int
+    status: Literal["QUEUED", "SUCCEEDED", "FAILED"]
+    report: dict[str, Any] | None
+    created: datetime
+    finished: datetime | None
+
+
 class JobSummary(StrictModel):
     job_id: UUID
     submitted_by_user_id: UUID
@@ -76,6 +88,7 @@ class JobDetail(JobSummary):
     execution_snapshot: dict[str, Any]
     steps: tuple[JobStep, ...] = ()
     attempts: tuple[JobAttempt, ...] = ()
+    evaluations: tuple[JobEvaluation, ...] = ()
 
 
 class JobEvent(StrictModel):

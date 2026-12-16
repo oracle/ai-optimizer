@@ -867,6 +867,11 @@ def _render_job_detail(job_id: str) -> None:
     st.dataframe(detail["steps"], width="stretch", hide_index=True)
     with st.expander("Events"):
         st.dataframe(events, width="stretch", hide_index=True)
+    evaluations = detail.get("evaluations", [])
+    if evaluations:
+        with st.expander("Evaluations", expanded=True):
+            for evaluation in evaluations:
+                st.json(evaluation)
     with st.expander("Artifacts"):
         st.dataframe(artifacts, width="stretch", hide_index=True)
 

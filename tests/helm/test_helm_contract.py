@@ -392,9 +392,19 @@ def test_oci_memory_credentials_are_scoped_to_server_and_setup():
         return {item["name"]: item for item in doc["spec"]["template"]["spec"]["containers"][0]["env"]}
 
     server = env(_server_deployment(docs))
+    worker = env(
+        next(
+            doc
+            for doc in docs
+            if doc.get("kind") == "Deployment"
+            and doc.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+        )
+    )
     client = env(_client_deployment(docs))
     job = env(next(doc for doc in docs if doc.get("kind") == "Job" and "-auth-setup-" in doc["metadata"]["name"]))
     assert server["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
+    assert worker["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
+    assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in worker
     assert job["AIO_MEMORY_OCI_DB_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-setup"
     assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in server
     assert "AIO_MEMORY_OCI_GROUP" not in server
@@ -492,6 +502,8 @@ def test_automation_worker_and_txeq_bootstrap_render_by_default():
     )["data"]["init.sh"]
     assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" in database_script
     assert "AIO_JOB_WORK_EXCEPTION_QUEUE" in database_script
+    assert "AIO_JOB_EVALUATION_QUEUE" in database_script
+    assert "AIO_JOB_EVAL_EXCEPTION_QUEUE" in database_script
 
 
 def test_automation_worker_can_be_disabled():

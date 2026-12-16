@@ -116,3 +116,48 @@ async def test_task_includes_only_snapshotted_skills_in_order(monkeypatch):
     prompt = invoke.await_args.args[1]
     assert prompt.index("skill-a revision 2") < prompt.index("skill-b revision 1")
     assert "First instruction" in prompt and "Second instruction" in prompt
+
+
+@pytest.mark.unit
+async def test_llm_guardrail_records_score_and_usage(monkeypatch):
+    monkeypatch.setattr(
+        execution,
+        "_invoke_model",
+        AsyncMock(return_value=('{"score": 0.8, "reason": "Accepted"}', {"total_tokens": 42})),
+    )
+    binding = {
+        "placement": "output",
+        "spec": {
+            "mode": "llm_judge",
+            "configuration": {
+                "prompt_template": "Assess the answer",
+                "score_threshold": 0.7,
+                "fail_open": False,
+            },
+        },
+        "resolved_model": {"provider": "openai", "id": "judge"},
+    }
+    result = await execution._run_guardrails([binding], "output", {"answer": "test"})
+    assert result[0]["passed"] is True
+    assert result[0]["score"] == 0.8
+    assert result[0]["usage"] == {"total_tokens": 42}
+
+
+@pytest.mark.unit
+async def test_llm_guardrail_failure_respects_fail_open(monkeypatch):
+    monkeypatch.setattr(execution, "_invoke_model", AsyncMock(side_effect=RuntimeError("provider error")))
+    binding = {
+        "placement": "input",
+        "spec": {
+            "mode": "llm_judge",
+            "configuration": {
+                "prompt_template": "Assess",
+                "score_threshold": 0.5,
+                "fail_open": False,
+            },
+        },
+        "resolved_model": {"provider": "openai", "id": "judge"},
+    }
+    result = await execution._run_guardrails([binding], "input", {})
+    assert result[0]["status"] == "ERROR"
+    assert result[0]["passed"] is False

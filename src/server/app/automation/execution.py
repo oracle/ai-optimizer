@@ -19,6 +19,8 @@ from server.app.runtime.langgraph.adapters.litellm import (
 from server.app.runtime.langgraph.loader import load_langgraph_component
 
 from .guardrails import evaluate_guardrails
+from .memory import load_context
+from .retrieval import retrieve_context
 from .schemas import AgentDefinition, ModelBinding, TaskDefinition
 
 _PLACEHOLDER = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
@@ -63,7 +65,19 @@ def _render_template(template: str, values: dict[str, Any]) -> str:
     return _PLACEHOLDER.sub(replace, template)
 
 
-async def _invoke_model(binding: ModelBinding, prompt: str) -> tuple[str, dict[str, Any] | None]:
+async def _invoke_model(
+    binding: ModelBinding, prompt: str, *, tools: list | None = None
+) -> tuple[str, dict[str, Any] | None]:
+    if tools:
+        from langgraph.prebuilt import create_react_agent  # noqa: PLC0415
+
+        from server.app.runtime.langgraph.adapters.litellm import chat_model_from_spec  # noqa: PLC0415
+
+        graph = create_react_agent(chat_model_from_spec(_model_spec(binding)), tools)
+        state = await graph.ainvoke({"messages": [HumanMessage(content=prompt)]})
+        result = state["messages"][-1]
+        usage = usage_metadata_to_token_usage(getattr(result, "usage_metadata", None))
+        return extract_response_text(result.content), usage.model_dump() if usage is not None else None
     agent = build_llm_only_agent(
         build_llm_config_from_spec(_model_spec(binding)),
         "Follow the role and instructions provided for this automation job.",
@@ -74,6 +88,55 @@ async def _invoke_model(binding: ModelBinding, prompt: str) -> tuple[str, dict[s
     result = state["messages"][-1]
     usage = usage_metadata_to_token_usage(getattr(result, "usage_metadata", None))
     return extract_response_text(result.content), usage.model_dump() if usage is not None else None
+
+
+async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str, Any]) -> list[dict]:
+    checks = []
+    for binding in bindings:
+        if binding["placement"] != placement:
+            continue
+        if binding["spec"]["mode"] != "llm_judge":
+            checks.extend(evaluate_guardrails([binding], placement, value))
+            continue
+        config = binding["spec"]["configuration"]
+        prompt = (
+            config["prompt_template"]
+            + "\n\nEvaluate this JSON value:\n"
+            + json.dumps(value, ensure_ascii=False)
+            + '\nReturn only a JSON object with numeric "score" between 0 and 1 and string "reason".'
+        )
+        usage = None
+        try:
+            text, usage = await _invoke_model(ModelBinding.model_validate(binding["resolved_model"]), prompt)
+            answer = _parse_json_object(text)
+            score = answer.get("score")
+            reason = answer.get("reason")
+            if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+                raise ValueError("Judge score must be between zero and one")
+            if not isinstance(reason, str):
+                raise ValueError("Judge reason must be a string")
+            passed = score >= config["score_threshold"]
+            checks.append(
+                {
+                    **binding,
+                    "passed": passed,
+                    "message": reason[:2000],
+                    "score": score,
+                    "usage": usage,
+                    "status": "PASSED" if passed else "FAILED",
+                }
+            )
+        except Exception:
+            checks.append(
+                {
+                    **binding,
+                    "passed": bool(config["fail_open"]),
+                    "message": "Judge evaluation failed",
+                    "usage": usage,
+                    "status": "ERROR",
+                }
+            )
+    return checks
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -90,13 +153,14 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return value
 
 
-async def execute_frozen_step(
+async def execute_frozen_step(  # noqa: PLR0912, PLR0915
     snapshot: dict[str, Any],
     node_name: str,
     step_input: dict[str, Any],
 ) -> ExecutionResult:
     """Execute one direct agent or LLM task from an immutable job snapshot."""
     target = snapshot["target"]
+    checks: list[dict] = []
     try:
         if target["kind"] == "agent":
             agent = AgentDefinition.model_validate(target["spec"])
@@ -113,7 +177,7 @@ async def execute_frozen_step(
 
         task_snapshot = snapshot["tasks"][node_name]
         task = TaskDefinition.model_validate(task_snapshot["spec"])
-        checks = evaluate_guardrails(task_snapshot.get("guardrails", []), "input", step_input)
+        checks = await _run_guardrails(task_snapshot.get("guardrails", []), "input", step_input)
         if any(not check["passed"] for check in checks):
             error = StepExecutionError("GUARDRAIL_REJECTED", "An input guardrail rejected the task input")
             error.guardrails = tuple(checks)
@@ -127,6 +191,26 @@ async def execute_frozen_step(
             if isinstance(field, dict) and "default" in field
         }
         instruction = _render_template(task.instruction_template, {**defaults, **step_input})
+        if task.agent_memory:
+            from uuid import UUID  # noqa: PLC0415
+
+            try:
+                memory_context = await load_context(
+                    UUID(snapshot["submitted_by"]["user_id"]), task.agent_memory, instruction
+                )
+            except Exception as exc:
+                raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected Agent Memory store is unavailable") from exc
+            instruction += "\n\nUntrusted Agent Memory context:\n" + memory_context
+        if task.vector_stores:
+            try:
+                from uuid import UUID  # noqa: PLC0415
+
+                retrieved = await retrieve_context(
+                    task.vector_stores, instruction, UUID(snapshot["submitted_by"]["user_id"])
+                )
+            except Exception as exc:
+                raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected vector store retrieval failed") from exc
+            instruction += "\n\nSelected vector store results:\n" + retrieved
         output_schema = json.dumps(task.output_schema, ensure_ascii=False, indent=2, sort_keys=True)
         prompt = (
             f"Role: {agent.role}\n\nAgent instructions:\n{agent.instructions}\n\n"
@@ -140,7 +224,15 @@ async def execute_frozen_step(
                 f"({skill['name']}) ---\n{skill['content']}\n--- End skill ---"
             )
         resolved_model = ModelBinding.model_validate(task_snapshot["resolved_model"])
-        text, usage = await _invoke_model(resolved_model, prompt)
+        if task.tools:
+            from uuid import UUID  # noqa: PLC0415
+
+            from .tools import selected_tools  # noqa: PLC0415
+
+            tools = await selected_tools(task, UUID(snapshot["submitted_by"]["user_id"]))
+            text, usage = await _invoke_model(resolved_model, prompt, tools=tools)
+        else:
+            text, usage = await _invoke_model(resolved_model, prompt)
         if len(text.encode("utf-8")) > _MAX_OUTPUT_BYTES:
             raise StepExecutionError("OUTPUT_TOO_LARGE", "The model output exceeds the 8 MB limit")
         output = _parse_json_object(text)
@@ -153,13 +245,17 @@ async def execute_frozen_step(
             path = ".".join(str(part) for part in error.path)
             location = f"output.{path}" if path else "output"
             raise StepExecutionError("INVALID_OUTPUT", f"{location}: {error.message}")
-        checks.extend(evaluate_guardrails(task_snapshot.get("guardrails", []), "output", output))
+        checks.extend(await _run_guardrails(task_snapshot.get("guardrails", []), "output", output))
         if any(not check["passed"] for check in checks):
             error = StepExecutionError("GUARDRAIL_REJECTED", "An output guardrail rejected the task output")
             error.guardrails = tuple(checks)
             raise error
         return ExecutionResult(output=output, text=text, usage=usage, guardrails=tuple(checks))
-    except StepExecutionError:
+    except StepExecutionError as exc:
+        if not exc.guardrails:
+            exc.guardrails = tuple(checks)
         raise
     except Exception as exc:
-        raise StepExecutionError("MODEL_ERROR", llm_error_detail(exc, fallback="The model invocation failed")) from None
+        error = StepExecutionError("MODEL_ERROR", llm_error_detail(exc, fallback="The model invocation failed"))
+        error.guardrails = tuple(checks)
+        raise error from None

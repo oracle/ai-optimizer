@@ -21,10 +21,16 @@ from server.app.automation.schemas import (
     DefinitionCreate,
     DefinitionReference,
     DefinitionUpdate,
+    EvaluationDefinition,
+    ExactMetric,
+    GuardrailAttachment,
+    GuardrailDefinition,
     ModelBinding,
     PipelineDefinition,
     PipelineEdge,
     PipelineNode,
+    RequiredFieldsGuardrailConfig,
+    RetryPolicy,
     TaskDefinition,
 )
 from server.app.automation.worker import AutomationWorker
@@ -84,6 +90,20 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
             actor,
         )
         created_ids.append(agent.definition_id)
+        evaluation = await repository.create_definition(
+            DefinitionCreate(
+                name=f"Job evaluation {actor.hex[:8]}",
+                spec=EvaluationDefinition(
+                    kind="evaluation",
+                    metrics=(
+                        ExactMetric(type="exact", expected_field="question", actual_field="answer"),
+                        ExactMetric(type="exact", expected_field="missing", actual_field="answer"),
+                    ),
+                ),
+            ),
+            actor,
+        )
+        created_ids.append(evaluation.definition_id)
 
         async def create_task(name: str, input_name: str, output_name: str):
             detail = await repository.create_definition(
@@ -105,6 +125,11 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
                             "required": [output_name],
                         },
                         model=ModelBinding(provider="openai", id="automation-integration-model"),
+                        evaluations=(
+                            (DefinitionReference(definition_id=evaluation.definition_id, revision=1),)
+                            if name == "First task"
+                            else ()
+                        ),
                     ),
                 ),
                 actor,
@@ -171,13 +196,17 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
             return ExecutionResult(output={"final": "done"}, text='{"final":"done"}')
 
         monkeypatch.setattr(worker_module, "execute_frozen_step", execute)
-        for expected_node in ("first", "second"):
+        for expected_node in ("first", "second", "evaluation"):
             worker = AutomationWorker(worker_id=f"integration-worker-{expected_node}", concurrency=1)
             async with pool.acquire() as conn:
                 previous_autocommit = conn.autocommit
                 conn.autocommit = False
                 try:
-                    message = await dequeue_queue(conn, oracledb.DEQ_NO_WAIT).deqone()
+                    if expected_node == "evaluation":
+                        assert await dequeue_queue(conn, oracledb.DEQ_NO_WAIT).deqone() is None
+                    message = await dequeue_queue(
+                        conn, oracledb.DEQ_NO_WAIT, evaluation=expected_node == "evaluation"
+                    ).deqone()
                     assert message is not None
                     assert isinstance(message.payload, bytes)
                     envelope = decode_envelope(message.payload)
@@ -193,7 +222,11 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         assert len(await jobs.list_artifacts(job.job_id, actor, is_admin=False)) == 2
         events = await jobs.list_events(job.job_id, actor, is_admin=False)
         assert [event.event_type for event in events].count("STEP_QUEUED") == 2
-        assert events[-1].event_type == "JOB_SUCCEEDED"
+        assert any(event.event_type == "JOB_SUCCEEDED" for event in events)
+        evaluation_event = next(event for event in events if event.event_type == "EVALUATION_COMPLETED")
+        assert evaluation_event.payload["report"]["metrics"][0]["passed"] is False
+        assert evaluation_event.payload["report"]["metrics"][1]["status"] == "ERROR"
+        assert evaluation_event.payload["status"] == "FAILED"
         assert "test-token" not in str(completed.execution_snapshot)
         with pytest.raises(jobs.JobNotFoundError):
             await jobs.get_job(job.job_id, uuid4(), is_admin=False)
@@ -365,6 +398,68 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         assert denied.status == "FAILED"
         assert denied.attempts == ()
         await set_user_status("ACTIVE")
+
+        guardrail = await repository.create_definition(
+            DefinitionCreate(
+                name=f"Required output {actor.hex[:8]}",
+                spec=GuardrailDefinition(
+                    kind="guardrail",
+                    mode="required_fields",
+                    configuration=RequiredFieldsGuardrailConfig(fields=("missing",)),
+                ),
+            ),
+            actor,
+        )
+        created_ids.append(guardrail.definition_id)
+        guarded = await repository.create_definition(
+            DefinitionCreate(
+                name=f"Guarded task {actor.hex[:8]}",
+                spec=TaskDefinition(
+                    kind="task",
+                    agent=DefinitionReference(definition_id=agent.definition_id, revision=1),
+                    input_schema={"type": "object", "properties": {}},
+                    instruction_template="Respond",
+                    expected_output="Object",
+                    output_schema={"type": "object", "properties": {"answer": {"type": "string"}}},
+                    model=ModelBinding(provider="openai", id="automation-integration-model"),
+                    guardrails=(
+                        GuardrailAttachment(
+                            guardrail=DefinitionReference(definition_id=guardrail.definition_id, revision=1),
+                            placement="output",
+                        ),
+                    ),
+                    retry=RetryPolicy(
+                        max_retries=1,
+                        initial_backoff_seconds=0,
+                        max_backoff_seconds=0,
+                        retryable_categories=("GUARDRAIL_REJECTED",),
+                    ),
+                ),
+            ),
+            actor,
+        )
+        created_ids.append(guarded.definition_id)
+        guard_job = await jobs.submit_job(JobSubmit(target_definition_id=guarded.definition_id, input={}), actor, roles)
+
+        async def guard_model(*_args, **_kwargs):
+            return '{"answer":"test"}', {"total_tokens": 5}
+
+        monkeypatch.setattr("server.app.automation.execution._invoke_model", guard_model)
+        monkeypatch.setattr(worker_module, "execute_frozen_step", execute_frozen_step)
+        await process_next()
+        await process_next()
+        guard_job = await jobs.get_job(guard_job.job_id, actor, is_admin=False)
+        assert guard_job.status == "FAILED"
+        assert len(guard_job.attempts) == 2
+        guard_events = await jobs.list_events(guard_job.job_id, actor, is_admin=False)
+        assert sum(event.event_type == "GUARDRAIL_RESULT" for event in guard_events) == 2
+        async with pool.acquire() as conn:
+            rows = await execute_sql(
+                conn,
+                "SELECT COUNT(*) FROM aio_guardrail_results WHERE job_id = :job_id",
+                {"job_id": guard_job.job_id.bytes},
+            )
+        assert rows and rows[0][0] == 2
 
         interrupted = await jobs.rerun_job(cancelled.job_id, actor, roles)
         child = await asyncio.create_subprocess_exec(

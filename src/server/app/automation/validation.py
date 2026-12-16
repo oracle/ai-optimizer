@@ -83,11 +83,31 @@ def _validate_vector_stores(spec: TaskDefinition) -> list[ValidationIssue]:
         if database is None:
             issues.append(ValidationIssue(field=f"vector_stores.{index}", message="Database does not exist"))
             continue
-        store_names = {store.vector_store.casefold() for store in database.vector_stores if store.vector_store}
-        if binding.vector_store.casefold() not in store_names:
+        store = next(
+            (
+                item
+                for item in database.vector_stores
+                if item.vector_store and item.vector_store.casefold() == binding.vector_store.casefold()
+            ),
+            None,
+        )
+        if store is None:
             issues.append(ValidationIssue(field=f"vector_stores.{index}", message="Vector store does not exist"))
         elif not database.usable:
             issues.append(ValidationIssue(field=f"vector_stores.{index}", message="Database is unavailable"))
+        elif store.embedding_model is None or store.distance_strategy is None:
+            issues.append(
+                ValidationIssue(field=f"vector_stores.{index}", message="Vector store metadata is incomplete")
+            )
+        else:
+            identity = store.embedding_model
+            model = find_model(identity.provider or "", identity.id or "", model_type="embed", enabled_only=True)
+            if model is None or model.status != "available":
+                issues.append(
+                    ValidationIssue(
+                        field=f"vector_stores.{index}", message="Vector store embedding model is unavailable"
+                    )
+                )
     return issues
 
 

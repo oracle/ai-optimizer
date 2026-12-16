@@ -400,6 +400,32 @@ class AgentMemoryService:
             await run_memory_operation("history_read", lambda: self._thread(scope, ensure_exists=True))
         return scope
 
+    async def resolve_job_scope(self, user_id: UUID, memory_store_id: str) -> MemoryScope:
+        """Resolve a worker-owned scope from a revalidated persisted job owner."""
+        state = next((item for item in self._lifecycle.stores if item.config.memory_store_id == memory_store_id), None)
+        if state is None or not state.available:
+            raise AgentMemoryUnavailableError("The selected memory store is unavailable")
+        security_context = None
+        if self._own_row_policy_enabled:
+            resolver = self._security_context_resolver
+            if not isinstance(resolver, MemorySecurityContextResolver):
+                raise AgentMemoryForbiddenError("A worker database security context is required")
+            security_context = await resolver.for_user(user_id)
+            await self._lifecycle.ensure_end_user(user_id, memory_store_id)
+        async with self._lifecycle.metadata_pool.acquire() as conn:
+            active = await get_or_create_active_thread(conn, user_id, memory_store_id)
+        scope = MemoryScope.create(
+            user_id=user_id,
+            memory_store_id=memory_store_id,
+            active_thread=active,
+            seal=self._scope_seal,
+            end_user_security_context=security_context,
+            memory_user_id=self._memory_user_id(user_id),
+        )
+        async with self._operation(scope):
+            await run_memory_operation("history_read", lambda: self._thread(scope, ensure_exists=True))
+        return scope
+
     async def list_stores(self, context: AuthContext) -> tuple[MemoryStoreSummary, ...]:
         """Return visible stores, including unavailable immutable definitions."""
         try:
