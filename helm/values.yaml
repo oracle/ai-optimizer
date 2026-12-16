@@ -96,6 +96,13 @@ server:
     oci: {}
   # -- Durable automation worker backed by Oracle Transactional Event Queues.
   automation:
+    kubernetesSandbox:
+      enabled: false
+      networkEnforced: false
+      isolatedNamespace: ""
+      restrictedNamespace: ""
+      nodeLabel: ""
+      podPidsLimit: 0
     worker:
       enabled: true
       replicaCount: 1

@@ -79,6 +79,8 @@ class AutomationWorker:
         )
         stop = asyncio.create_task(self._stop.wait())
         tasks = [stop, heartbeat, *consumers]
+        if settings.automation_local_runner_enabled:
+            tasks.append(asyncio.create_task(self._sandbox_cleanup_loop(), name=f"sandbox-cleanup:{self.worker_id}"))
         try:
             await self._heartbeat("READY")
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -124,6 +126,19 @@ class AutomationWorker:
         while True:
             await asyncio.sleep(self.heartbeat_seconds)
             await self._heartbeat("READY")
+
+    async def _sandbox_cleanup_loop(self) -> None:
+        from .runners.local import PodmanRunner  # noqa: PLC0415
+        from .schemas import ExecutionLimits  # noqa: PLC0415
+
+        runner = PodmanRunner(ExecutionLimits())
+        while True:
+            try:
+                async with require_core_pool().acquire() as conn:
+                    await runner.reconcile(conn)
+            except Exception:
+                LOGGER.warning("Sandbox resource reconciliation could not complete", exc_info=True)
+            await asyncio.sleep(60)
 
     async def _consumer(self, _index: int, *, evaluation: bool = False) -> None:
         pool = require_core_pool()
@@ -366,10 +381,29 @@ class AutomationWorker:
         claimed: ClaimedStep,
     ) -> tuple[ExecutionResult | None, StepExecutionError | None]:
         timeout = self._timeout_seconds(claimed)
-        execution = asyncio.create_task(
-            execute_frozen_step(claimed.snapshot, claimed.node_name, claimed.step_input),
-            name=f"automation-execution:{claimed.step_id}",
-        )
+        from .runners.base import ExecutionIdentity, execution_identity, log_sink  # noqa: PLC0415
+
+        async def stream_sandbox_log(run_id: UUID, content: str) -> None:
+            async with require_core_pool().acquire() as conn:
+                await jobs.record_event(
+                    conn,
+                    claimed.job_id,
+                    "SANDBOX_LOG",
+                    {"attempt": claimed.attempt_number, "run_id": str(run_id), "content": content},
+                    step_id=claimed.step_id,
+                )
+                await conn.commit()
+
+        token = execution_identity.set(ExecutionIdentity(claimed.job_id, claimed.step_id, claimed.attempt_id))
+        log_token = log_sink.set(stream_sandbox_log)
+        try:
+            execution = asyncio.create_task(
+                execute_frozen_step(claimed.snapshot, claimed.node_name, claimed.step_input),
+                name=f"automation-execution:{claimed.step_id}",
+            )
+        finally:
+            log_sink.reset(log_token)
+            execution_identity.reset(token)
         try:
             async with asyncio.timeout(timeout):
                 while True:
@@ -585,6 +619,26 @@ class AutomationWorker:
             return None
         return TaskDefinition.model_validate(claimed.snapshot["tasks"][claimed.node_name]["spec"]).retry
 
+    async def _record_sandbox_logs(self, conn, claimed: ClaimedStep, logs: str | None) -> None:
+        if not logs:
+            return
+        content = logs.encode("utf-8")[:_ARTIFACT_LIMIT_BYTES].decode("utf-8", errors="ignore")
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes) "
+            "VALUES (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', :content, :size_bytes)",
+            binds={
+                "artifact_id": uuid4().bytes,
+                "job_id": claimed.job_id.bytes,
+                "step_id": claimed.step_id.bytes,
+                "name": f"{claimed.node_name}-attempt-{claimed.attempt_number}.log",
+                "content": content,
+                "size_bytes": len(content.encode("utf-8")),
+            },
+            input_sizes={"content": oracledb.DB_TYPE_CLOB},
+            ignored_error_codes=frozenset(),
+        )
+
     async def _finish_failure(
         self,
         conn: oracledb.AsyncConnection,
@@ -600,6 +654,7 @@ class AutomationWorker:
             and failure.category in policy.retryable_categories
         )
         await self._finish_attempt(conn, claimed, "FAILED", error=error)
+        await self._record_sandbox_logs(conn, claimed, failure.logs)
         if retry and policy is not None:
             delay = min(
                 policy.max_backoff_seconds,
@@ -687,6 +742,26 @@ class AutomationWorker:
                     "size_bytes": len(content),
                 },
                 input_sizes={"content": oracledb.DB_TYPE_CLOB},
+                ignored_error_codes=frozenset(),
+            )
+        await self._record_sandbox_logs(conn, claimed, result.logs)
+        for artifact in result.artifacts:
+            content_text = artifact["content"]
+            content_expression = ":content" if content_text else "EMPTY_CLOB()"
+            await execute_sql(
+                conn,
+                "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes) "
+                "VALUES (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', "
+                f"{content_expression}, :size_bytes)",
+                binds={
+                    "artifact_id": uuid4().bytes,
+                    "job_id": claimed.job_id.bytes,
+                    "step_id": claimed.step_id.bytes,
+                    "name": artifact["name"],
+                    **({"content": content_text} if content_text else {}),
+                    "size_bytes": len(content_text.encode("utf-8")),
+                },
+                input_sizes={"content": oracledb.DB_TYPE_CLOB} if content_text else {},
                 ignored_error_codes=frozenset(),
             )
         await jobs.record_event(

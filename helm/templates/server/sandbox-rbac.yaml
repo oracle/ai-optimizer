@@ -1,0 +1,52 @@
+{{- if .Values.server.automation.kubernetesSandbox.enabled }}
+{{- $sandbox := .Values.server.automation.kubernetesSandbox }}
+{{- if or (not $sandbox.networkEnforced) (not $sandbox.isolatedNamespace) (not $sandbox.nodeLabel) (not (int $sandbox.podPidsLimit)) }}
+{{- fail "Kubernetes sandbox requires an isolated namespace, enforced network policy, sandbox node label and pod PID limit" }}
+{{- end }}
+{{- if and $sandbox.restrictedNamespace (eq $sandbox.restrictedNamespace $sandbox.isolatedNamespace) }}
+{{- fail "Kubernetes sandbox isolated and restricted namespaces must differ" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ai-optimizer.fullname" . }}-sandbox-worker
+  namespace: {{ .Release.Namespace }}
+---
+{{- $root := . }}
+{{- $namespaces := list $sandbox.isolatedNamespace }}
+{{- if and $sandbox.restrictedNamespace (ne $sandbox.restrictedNamespace $sandbox.isolatedNamespace) }}
+{{- $namespaces = append $namespaces $sandbox.restrictedNamespace }}
+{{- end }}
+{{- range $namespace := $namespaces }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ai-optimizer.fullname" $root }}-sandbox
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ai-optimizer.fullname" $root }}-sandbox
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "ai-optimizer.fullname" $root }}-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ai-optimizer.fullname" $root }}-sandbox-worker
+    namespace: {{ $root.Release.Namespace }}
+---
+{{- end }}
+{{- end }}

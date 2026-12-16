@@ -155,6 +155,44 @@ async def test_task_reads_only_its_bound_memory_as_job_owner(monkeypatch):
 
 
 @pytest.mark.unit
+async def test_agent_receives_only_its_pinned_sandbox(monkeypatch):
+    owner = uuid4()
+    invoke = AsyncMock(return_value=('{"answer":"ok"}', None))
+    monkeypatch.setattr(execution, "_invoke_model", invoke)
+    profile_id = "aio_execution_profile_" + "b" * 32
+    snapshot = {
+        "submitted_by": {"user_id": str(owner)},
+        "target": {"kind": "task"},
+        "tasks": {
+            "task": {
+                "spec": {
+                    "kind": "task",
+                    "agent": {"definition_id": AGENT_ID, "revision": 1},
+                    "input_schema": {"type": "object", "properties": {}},
+                    "instruction_template": "Answer",
+                    "expected_output": "Answer",
+                    "output_schema": {"type": "object", "properties": {}},
+                    "model": {"provider": "openai", "id": "test"},
+                    "execution_profile": {"definition_id": profile_id, "revision": 2},
+                },
+                "agent": {"spec": {"kind": "agent", "role": "Researcher", "instructions": "Be accurate."}},
+                "resolved_model": {"provider": "openai", "id": "test"},
+                "resolved_profile": {
+                    "spec": {
+                        "kind": "execution_profile",
+                        "runner": "local",
+                        "image": "example/image@sha256:" + "a" * 64,
+                    }
+                },
+            }
+        },
+    }
+    await execute_frozen_step(snapshot, "task", {})
+    assert invoke.await_args is not None
+    assert [tool.name for tool in invoke.await_args.kwargs["tools"]] == ["sandbox_execute"]
+
+
+@pytest.mark.unit
 async def test_llm_guardrail_records_score_and_usage(monkeypatch):
     monkeypatch.setattr(
         execution,

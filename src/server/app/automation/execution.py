@@ -1,6 +1,7 @@
 """LLM execution for frozen Milestone 3 automation steps."""
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ from .schemas import AgentDefinition, ModelBinding, TaskDefinition
 
 _PLACEHOLDER = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
 _MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,8 @@ class ExecutionResult:
     text: str
     usage: dict[str, Any] | None = None
     guardrails: tuple[dict, ...] = ()
+    logs: str | None = None
+    artifacts: tuple[dict[str, str], ...] = ()
 
 
 class StepExecutionError(RuntimeError):
@@ -42,6 +46,7 @@ class StepExecutionError(RuntimeError):
         super().__init__(message)
         self.category = category
         self.guardrails: tuple[dict, ...] = ()
+        self.logs: str | None = None
 
 
 def _model_spec(binding: ModelBinding) -> LiteLlmModelSpec:
@@ -95,6 +100,27 @@ async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str,
     for binding in bindings:
         if binding["placement"] != placement:
             continue
+        if binding["spec"]["mode"] == "python":
+            from .runners.base import RunnerRequest, execution_identity  # noqa: PLC0415
+            from .runners.config import configured_runner  # noqa: PLC0415
+            from .runners.python_guardrail import run_python_guardrail  # noqa: PLC0415
+            from .schemas import ExecutionProfileDefinition  # noqa: PLC0415
+
+            try:
+                identity = execution_identity.get()
+                if identity is None:
+                    raise ValueError("Missing verified job execution identity")
+                profile = ExecutionProfileDefinition.model_validate(binding["resolved_profile"]["spec"])
+                request = RunnerRequest(identity.job_id, identity.step_id, identity.attempt_id, profile, ("python3",))
+                decision = await run_python_guardrail(
+                    configured_runner(profile), request, binding["spec"]["configuration"]["code"], value
+                )
+                checks.append({**binding, **decision, "status": "PASSED" if decision["passed"] else "FAILED"})
+            except Exception:
+                checks.append(
+                    {**binding, "passed": False, "message": "Python guardrail execution failed", "status": "ERROR"}
+                )
+            continue
         if binding["spec"]["mode"] != "llm_judge":
             checks.extend(evaluate_guardrails([binding], placement, value))
             continue
@@ -139,6 +165,55 @@ async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str,
     return checks
 
 
+async def _run_sandbox_task(
+    task: TaskDefinition, task_snapshot: dict, step_input: dict[str, Any]
+) -> tuple[str, str, tuple[dict[str, str], ...]]:
+    from .runners.base import RunnerOutputLimit, RunnerRequest, execution_identity  # noqa: PLC0415
+    from .runners.config import configured_runner  # noqa: PLC0415
+    from .schemas import ExecutionProfileDefinition  # noqa: PLC0415
+
+    identity = execution_identity.get()
+    if identity is None:
+        raise StepExecutionError("CONFIGURATION", "Missing job execution identity")
+    try:
+        profile = ExecutionProfileDefinition.model_validate(task_snapshot["resolved_profile"]["spec"])
+        runner = configured_runner(profile)
+        request = RunnerRequest(
+            identity.job_id,
+            identity.step_id,
+            identity.attempt_id,
+            profile,
+            task.sandbox_command,
+            json.dumps(step_input, ensure_ascii=False).encode("utf-8"),
+        )
+        if task.sandbox_artifacts:
+            from .runners.file_artifacts import collect_text_artifacts  # noqa: PLC0415
+
+            output, logs, artifacts = await collect_text_artifacts(
+                runner, request, task.sandbox_artifacts, _MAX_OUTPUT_BYTES
+            )
+            return output, logs, tuple(artifacts)
+        handle = await runner.create(request)
+        try:
+            result = await runner.execute(handle, request)
+        finally:
+            await runner.cleanup(handle)
+        if result.exit_code != 0:
+            error = StepExecutionError("RUNNER_ERROR", "Sandbox command failed")
+            error.logs = result.stderr.decode("utf-8", errors="replace")
+            raise error
+        return result.logs.decode("utf-8"), result.stderr.decode("utf-8", errors="replace"), ()
+    except StepExecutionError:
+        raise
+    except RunnerOutputLimit as exc:
+        raise StepExecutionError("OUTPUT_TOO_LARGE", "Sandbox output exceeds the configured limit") from exc
+    except TimeoutError as exc:
+        raise StepExecutionError("TIMEOUT", "Sandbox exceeded its execution time limit") from exc
+    except Exception as exc:
+        LOGGER.warning("Sandbox execution failed: %s", type(exc).__name__)
+        raise StepExecutionError("RESOURCE_UNAVAILABLE", "Sandbox execution failed") from exc
+
+
 def _parse_json_object(text: str) -> dict[str, Any]:
     candidate = text.strip()
     if candidate.startswith("```") and candidate.endswith("```"):
@@ -161,6 +236,8 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
     """Execute one direct agent or LLM task from an immutable job snapshot."""
     target = snapshot["target"]
     checks: list[dict] = []
+    logs = None
+    artifacts: tuple[dict[str, str], ...] = ()
     try:
         if target["kind"] == "agent":
             agent = AgentDefinition.model_validate(target["spec"])
@@ -182,59 +259,13 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
             error = StepExecutionError("GUARDRAIL_REJECTED", "An input guardrail rejected the task input")
             error.guardrails = tuple(checks)
             raise error
-        agent = AgentDefinition.model_validate(task_snapshot["agent"]["spec"])
-        if task.model is None:
-            raise StepExecutionError("CONFIGURATION", "The task snapshot has no model")
-        defaults = {
-            name: field["default"]
-            for name, field in task.input_schema["properties"].items()
-            if isinstance(field, dict) and "default" in field
-        }
-        instruction = _render_template(task.instruction_template, {**defaults, **step_input})
-        if task.agent_memory:
-            from uuid import UUID  # noqa: PLC0415
-
-            try:
-                memory_context = await load_context(
-                    UUID(snapshot["submitted_by"]["user_id"]), task.agent_memory, instruction
-                )
-            except Exception as exc:
-                raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected Agent Memory store is unavailable") from exc
-            instruction += "\n\nUntrusted Agent Memory context:\n" + memory_context
-        if task.vector_stores:
-            try:
-                from uuid import UUID  # noqa: PLC0415
-
-                retrieved = await retrieve_context(
-                    task.vector_stores, instruction, UUID(snapshot["submitted_by"]["user_id"])
-                )
-            except Exception as exc:
-                raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected vector store retrieval failed") from exc
-            instruction += "\n\nSelected vector store results:\n" + retrieved
-        output_schema = json.dumps(task.output_schema, ensure_ascii=False, indent=2, sort_keys=True)
-        prompt = (
-            f"Role: {agent.role}\n\nAgent instructions:\n{agent.instructions}\n\n"
-            f"Task:\n{instruction}\n\nExpected output:\n{task.expected_output}\n\n"
-            "Return only a JSON object matching this JSON Schema. Do not wrap it in commentary.\n"
-            f"{output_schema}"
-        )
-        for skill in task_snapshot.get("skills", []):
-            prompt += (
-                f"\n\n--- Skill {skill['definition_id']} revision {skill['revision']} "
-                f"({skill['name']}) ---\n{skill['content']}\n--- End skill ---"
-            )
-        resolved_model = ModelBinding.model_validate(task_snapshot["resolved_model"])
-        if task.tools:
-            from uuid import UUID  # noqa: PLC0415
-
-            from .tools import selected_tools  # noqa: PLC0415
-
-            tools = await selected_tools(task, UUID(snapshot["submitted_by"]["user_id"]))
-            text, usage = await _invoke_model(resolved_model, prompt, tools=tools)
+        if task.sandbox_command:
+            text, logs, artifacts = await _run_sandbox_task(task, task_snapshot, step_input)
+            usage = None
         else:
-            text, usage = await _invoke_model(resolved_model, prompt)
+            text, usage = await _execute_llm_task(task, task_snapshot, snapshot, step_input)
         if len(text.encode("utf-8")) > _MAX_OUTPUT_BYTES:
-            raise StepExecutionError("OUTPUT_TOO_LARGE", "The model output exceeds the 8 MB limit")
+            raise StepExecutionError("OUTPUT_TOO_LARGE", "The task output exceeds the 8 MB limit")
         output = _parse_json_object(text)
         errors = sorted(
             Draft202012Validator(task.output_schema).iter_errors(output),
@@ -250,12 +281,80 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
             error = StepExecutionError("GUARDRAIL_REJECTED", "An output guardrail rejected the task output")
             error.guardrails = tuple(checks)
             raise error
-        return ExecutionResult(output=output, text=text, usage=usage, guardrails=tuple(checks))
+        return ExecutionResult(
+            output=output, text=text, usage=usage, guardrails=tuple(checks), logs=logs, artifacts=artifacts
+        )
     except StepExecutionError as exc:
         if not exc.guardrails:
             exc.guardrails = tuple(checks)
+        if exc.logs is None:
+            exc.logs = logs
         raise
     except Exception as exc:
         error = StepExecutionError("MODEL_ERROR", llm_error_detail(exc, fallback="The model invocation failed"))
         error.guardrails = tuple(checks)
         raise error from None
+
+
+async def _execute_llm_task(
+    task: TaskDefinition, task_snapshot: dict, snapshot: dict, step_input: dict
+) -> tuple[str, dict | None]:
+    agent = AgentDefinition.model_validate(task_snapshot["agent"]["spec"])
+    if task.model is None:
+        raise StepExecutionError("CONFIGURATION", "The task snapshot has no model")
+    defaults = {
+        name: field["default"]
+        for name, field in task.input_schema["properties"].items()
+        if isinstance(field, dict) and "default" in field
+    }
+    instruction = _render_template(task.instruction_template, {**defaults, **step_input})
+    if task.agent_memory:
+        from uuid import UUID  # noqa: PLC0415
+
+        try:
+            memory_context = await load_context(
+                UUID(snapshot["submitted_by"]["user_id"]), task.agent_memory, instruction
+            )
+        except Exception as exc:
+            raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected Agent Memory store is unavailable") from exc
+        instruction += "\n\nUntrusted Agent Memory context:\n" + memory_context
+    if task.vector_stores:
+        try:
+            from uuid import UUID  # noqa: PLC0415
+
+            retrieved = await retrieve_context(
+                task.vector_stores, instruction, UUID(snapshot["submitted_by"]["user_id"])
+            )
+        except Exception as exc:
+            raise StepExecutionError("RESOURCE_UNAVAILABLE", "Selected vector store retrieval failed") from exc
+        instruction += "\n\nSelected vector store results:\n" + retrieved
+    output_schema = json.dumps(task.output_schema, ensure_ascii=False, indent=2, sort_keys=True)
+    prompt = (
+        f"Role: {agent.role}\n\nAgent instructions:\n{agent.instructions}\n\n"
+        f"Task:\n{instruction}\n\nExpected output:\n{task.expected_output}\n\n"
+        "Return only a JSON object matching this JSON Schema. Do not wrap it in commentary.\n"
+        f"{output_schema}"
+    )
+    for skill in task_snapshot.get("skills", []):
+        prompt += (
+            f"\n\n--- Skill {skill['definition_id']} revision {skill['revision']} "
+            f"({skill['name']}) ---\n{skill['content']}\n--- End skill ---"
+        )
+    resolved_model = ModelBinding.model_validate(task_snapshot["resolved_model"])
+    if task.tools or task.execution_profile:
+        from uuid import UUID  # noqa: PLC0415
+
+        from .tools import selected_tools  # noqa: PLC0415
+
+        tools = await selected_tools(task, UUID(snapshot["submitted_by"]["user_id"])) if task.tools else []
+        if task.execution_profile:
+            from .runners.tool import sandbox_tool  # noqa: PLC0415
+            from .schemas import ExecutionProfileDefinition  # noqa: PLC0415
+
+            tools.append(
+                sandbox_tool(ExecutionProfileDefinition.model_validate(task_snapshot["resolved_profile"]["spec"]))
+            )
+        text, usage = await _invoke_model(resolved_model, prompt, tools=tools)
+    else:
+        text, usage = await _invoke_model(resolved_model, prompt)
+    return text, usage

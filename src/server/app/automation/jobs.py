@@ -33,6 +33,7 @@ from .schemas import (
     DefinitionKind,
     DefinitionSpec,
     EvaluationDefinition,
+    ExecutionProfileDefinition,
     GuardrailDefinition,
     LlmJudgeGuardrailConfig,
     ModelBinding,
@@ -107,13 +108,6 @@ def _validate_instance(instance: dict[str, Any], schema: dict[str, Any], field: 
     raise JobSubmissionError(f"{location}: {error.message}")
 
 
-def _unsupported_task_capabilities(spec: TaskDefinition) -> tuple[str, ...]:
-    capabilities = []
-    if spec.execution_profile:
-        capabilities.append("execution profiles")
-    return tuple(capabilities)
-
-
 def _resolved_model(binding: ModelBinding) -> dict[str, Any]:
     configured = find_model(binding.provider, binding.id, model_type="ll", enabled_only=True, case_insensitive=True)
     if configured is None or configured.status != "available":
@@ -126,6 +120,25 @@ def _resolved_model(binding: ModelBinding) -> dict[str, Any]:
     return {"provider": binding.provider, "id": binding.id, "parameters": parameters}
 
 
+async def _snapshot_profile(conn: oracledb.AsyncConnection, ref) -> dict[str, Any]:
+    from .runners.base import RunnerError  # noqa: PLC0415
+    from .runners.config import configured_runner  # noqa: PLC0415
+
+    name, kind, revision, profile = await _definition_revision(conn, ref.definition_id, ref.revision)
+    if kind != "execution_profile" or not isinstance(profile, ExecutionProfileDefinition):
+        raise JobSubmissionError("Sandbox execution profile is invalid")
+    try:
+        configured_runner(profile)
+    except RunnerError as exc:
+        raise JobSubmissionError(str(exc)) from exc
+    return {
+        "definition_id": ref.definition_id,
+        "revision": revision,
+        "name": name,
+        "spec": profile.model_dump(mode="json"),
+    }
+
+
 async def _snapshot_task(  # noqa: PLR0912, PLR0915
     conn: oracledb.AsyncConnection,
     definition_id: str,
@@ -135,20 +148,22 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
     name, kind, resolved_revision, spec = await _definition_revision(conn, definition_id, revision)
     if kind != "task" or not isinstance(spec, TaskDefinition):
         raise JobSubmissionError(f"{definition_id}@{revision} is not a task")
-    if spec.agent is None or spec.model is None:
-        raise JobSubmissionError("Milestone 3 executes LLM tasks; this task has no agent and model")
-    unsupported = _unsupported_task_capabilities(spec)
-    if unsupported:
-        raise JobSubmissionError(
-            "This task uses capabilities introduced by later milestones: " + ", ".join(unsupported)
+    if not spec.sandbox_command and (spec.agent is None or spec.model is None):
+        raise JobSubmissionError("The task needs an agent and model or a sandbox command")
+    agent_snapshot = None
+    if spec.agent is not None:
+        agent_name, agent_kind, agent_revision, agent_spec = await _definition_revision(
+            conn, spec.agent.definition_id, spec.agent.revision
         )
-    agent_name, agent_kind, agent_revision, agent_spec = await _definition_revision(
-        conn,
-        spec.agent.definition_id,
-        spec.agent.revision,
-    )
-    if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
-        raise JobSubmissionError("The task's exact agent revision is invalid")
+        if agent_kind != "agent" or not isinstance(agent_spec, AgentDefinition):
+            raise JobSubmissionError("The task's exact agent revision is invalid")
+        agent_snapshot = {
+            "definition_id": spec.agent.definition_id,
+            "revision": agent_revision,
+            "name": agent_name,
+            "spec": agent_spec.model_dump(mode="json", exclude_none=True, by_alias=True),
+        }
+    profile_snapshot = await _snapshot_profile(conn, spec.execution_profile) if spec.execution_profile else None
     from .validation import _validate_memory_stores, _validate_vector_stores  # noqa: PLC0415
 
     store_issues = _validate_vector_stores(spec) + _validate_memory_stores(spec)
@@ -178,7 +193,11 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
                 "content": skill.content,
             }
         )
-    model = find_model(spec.model.provider, spec.model.id, model_type="ll", enabled_only=True, case_insensitive=True)
+    model = (
+        find_model(spec.model.provider, spec.model.id, model_type="ll", enabled_only=True, case_insensitive=True)
+        if spec.model is not None
+        else None
+    )
     if skills and (model is None or not model.max_input_tokens):
         raise JobSubmissionError("The selected model needs an input token limit to use skills")
     if skills and model is not None and model.max_input_tokens is not None:
@@ -193,8 +212,6 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
         )
         if kind != "guardrail" or not isinstance(guardrail, GuardrailDefinition):
             raise JobSubmissionError("The task references an invalid guardrail revision")
-        if guardrail.mode == "python":
-            raise JobSubmissionError(f"Guardrail mode {guardrail.mode} is not yet available")
         item = {
             "definition_id": reference.definition_id,
             "revision": guardrail_revision,
@@ -206,6 +223,9 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
             if not isinstance(guardrail.configuration, LlmJudgeGuardrailConfig):
                 raise JobSubmissionError("The judge guardrail configuration is invalid")
             item["resolved_model"] = _resolved_model(guardrail.configuration.model)
+        elif guardrail.mode == "python":
+            assert guardrail.execution_profile is not None
+            item["resolved_profile"] = await _snapshot_profile(conn, guardrail.execution_profile)
         guardrails.append(item)
     evaluations = []
     for reference in spec.evaluations:
@@ -233,16 +253,12 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
         "revision": resolved_revision,
         "name": name,
         "spec": spec.model_dump(mode="json", exclude_none=True, by_alias=True),
-        "resolved_model": _resolved_model(spec.model),
+        "resolved_model": _resolved_model(spec.model) if spec.model is not None else None,
         "skills": skills,
         "guardrails": guardrails,
         "evaluations": evaluations,
-        "agent": {
-            "definition_id": spec.agent.definition_id,
-            "revision": agent_revision,
-            "name": agent_name,
-            "spec": agent_spec.model_dump(mode="json", exclude_none=True, by_alias=True),
-        },
+        "agent": agent_snapshot,
+        "resolved_profile": profile_snapshot,
     }
 
 

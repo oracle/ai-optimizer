@@ -29,6 +29,30 @@ _DEFAULT_DATABASE_ARGS = (
 _DEFAULT_AUTH_ARGS = ()
 
 
+def test_sandbox_requires_explicit_isolation_and_uses_dedicated_worker_identity():
+    rejected = _render("server.automation.kubernetesSandbox.enabled=true")
+    assert rejected.returncode != 0
+    rendered = _render(
+        "server.automation.kubernetesSandbox.enabled=true",
+        "server.automation.kubernetesSandbox.networkEnforced=true",
+        "server.automation.kubernetesSandbox.isolatedNamespace=aio-isolated",
+        "server.automation.kubernetesSandbox.restrictedNamespace=aio-restricted",
+        "server.automation.kubernetesSandbox.nodeLabel=aio-sandbox-node",
+        "server.automation.kubernetesSandbox.podPidsLimit=32",
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    documents = [doc for doc in yaml.safe_load_all(rendered.stdout) if doc]
+    worker = next(
+        doc
+        for doc in documents
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"].endswith("automation-worker")
+    )
+    assert worker["spec"]["template"]["spec"]["automountServiceAccountToken"] is True
+    assert worker["spec"]["template"]["spec"]["serviceAccountName"].endswith("sandbox-worker")
+    roles = [doc for doc in documents if doc["kind"] == "Role" and doc["metadata"]["name"].endswith("-sandbox")]
+    assert {role["metadata"]["namespace"] for role in roles} == {"aio-isolated", "aio-restricted"}
+
+
 def _default_database_args(args: tuple[str, ...]) -> tuple[str, ...]:
     if any(arg.startswith("server.database.type=") for arg in args):
         return ()

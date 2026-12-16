@@ -195,6 +195,18 @@ def _build_task_spec(values: dict[str, Any], catalog: dict[str, Any]) -> dict[st
     profile = _parse_ref(values.get("execution_profile"))
     if profile:
         spec["execution_profile"] = profile
+    command = values.get("sandbox_command", "").strip()
+    if command:
+        try:
+            parsed_command = json.loads(command)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Sandbox command must be a JSON array of arguments") from exc
+        if not isinstance(parsed_command, list) or not all(isinstance(item, str) for item in parsed_command):
+            raise ValueError("Sandbox command must be a JSON array of arguments")
+        spec["sandbox_command"] = parsed_command
+    artifacts = values.get("sandbox_artifacts", "")
+    if artifacts.strip():
+        spec["sandbox_artifacts"] = [line.strip() for line in artifacts.splitlines() if line.strip()]
     return spec
 
 
@@ -355,6 +367,28 @@ def _skill_editor(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sandbox_fields(spec: dict[str, Any], definitions: list[dict[str, Any]]) -> tuple[str | None, str, str]:
+    current = _ref_key(spec.get("execution_profile"))
+    options, labels = _definition_options(
+        definitions, "execution_profile", [spec["execution_profile"]] if spec.get("execution_profile") else []
+    )
+    profile = st.selectbox(
+        "Execution profile",
+        options=[None, *options],
+        index=[None, *options].index(current) if current in options else 0,
+        format_func=lambda key: "No sandbox" if key is None else labels[key],
+    )
+    command = st.text_input(
+        "Sandbox command (JSON array)",
+        value=json.dumps(spec["sandbox_command"]) if spec.get("sandbox_command") else "",
+        help="For a sandbox task, provide an executable and arguments. Input is JSON on standard input.",
+    )
+    artifacts = st.text_area(
+        "Sandbox text artifacts (one relative path per line)", value="\n".join(spec.get("sandbox_artifacts", []))
+    )
+    return profile, command, artifacts
+
+
 def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalog: dict[str, Any]) -> dict[str, Any]:
     agent_options, agent_labels = _definition_options(
         definitions, "agent", [spec["agent"]] if spec.get("agent") else []
@@ -470,16 +504,7 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
         default=[key for item in spec.get("evaluations", []) if (key := _ref_key(item))],
         format_func=lambda key: evaluation_labels[key],
     )
-    current_profile = _ref_key(spec.get("execution_profile"))
-    profile_options, profile_labels = _definition_options(
-        definitions, "execution_profile", [spec["execution_profile"]] if spec.get("execution_profile") else []
-    )
-    execution_profile = st.selectbox(
-        "Execution profile",
-        options=[None, *profile_options],
-        index=[None, *profile_options].index(current_profile) if current_profile in profile_options else 0,
-        format_func=lambda key: "No sandbox" if key is None else profile_labels[key],
-    )
+    execution_profile, sandbox_command, sandbox_artifacts = _sandbox_fields(spec, definitions)
     timeout_seconds = st.number_input(
         "Timeout (seconds)", min_value=1, max_value=86_400, value=spec.get("timeout_seconds", 900)
     )
@@ -521,6 +546,8 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
             "output_guardrails": output_guardrails,
             "evaluations": evaluations,
             "execution_profile": execution_profile,
+            "sandbox_command": sandbox_command,
+            "sandbox_artifacts": sandbox_artifacts,
             "timeout_seconds": timeout_seconds,
             "max_retries": max_retries,
             "initial_backoff_seconds": initial_backoff_seconds,

@@ -23,8 +23,8 @@ spec:
         app.kubernetes.io/component: automation-worker
         {{- include "ai-optimizer.labels" . | nindent 8 }}
     spec:
-      serviceAccountName: {{ include "ai-optimizer.server.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.server.serviceAccount.automountServiceAccountToken }}
+      serviceAccountName: {{ if .Values.server.automation.kubernetesSandbox.enabled }}{{ include "ai-optimizer.fullname" . }}-sandbox-worker{{ else }}{{ include "ai-optimizer.server.serviceAccountName" . }}{{ end }}
+      automountServiceAccountToken: {{ if .Values.server.automation.kubernetesSandbox.enabled }}true{{ else }}{{ .Values.server.serviceAccount.automountServiceAccountToken }}{{ end }}
       securityContext:
         fsGroup: 10001
       {{- include "ai-optimizer.imagePullSecrets" (dict "local" .Values.server.imagePullSecrets "global" .Values.global.imagePullSecrets) | nindent 6 }}
@@ -42,6 +42,7 @@ spec:
           env:
             - name: AIO_ENV
               value: {{ .Values.global.env | quote }}
+            {{- include "ai-optimizer.automation.sandboxEnv" . | nindent 12 }}
             {{- include "ai-optimizer.server.agentMemory.runtimeEnv" . | nindent 12 }}
             {{- if and .Values.server.database .Values.server.database.type }}
             {{- include "ai-optimizer.server.database.authn" . | nindent 12 }}

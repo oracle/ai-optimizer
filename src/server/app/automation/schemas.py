@@ -253,8 +253,12 @@ class ExecutionProfileDefinition(DefinitionSpecBase):
     @field_validator("image")
     @classmethod
     def immutable_image_digest(cls, value: str) -> str:
-        digest = value.rpartition("@sha256:")[2]
-        if not _SHA256_PATTERN.fullmatch(digest):
+        repository, separator, digest = value.rpartition("@sha256:")
+        if (
+            not separator
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", repository)
+            or not _SHA256_PATTERN.fullmatch(digest)
+        ):
             raise ValueError("execution profile image must use an immutable sha256 digest")
         return value
 
@@ -280,6 +284,8 @@ class TaskDefinition(DefinitionSpecBase):
     guardrails: tuple[GuardrailAttachment, ...] = ()
     evaluations: tuple[DefinitionReference, ...] = ()
     execution_profile: DefinitionReference | None = None
+    sandbox_command: tuple[str, ...] = ()
+    sandbox_artifacts: tuple[str, ...] = Field(default=(), max_length=16)
     timeout_seconds: int = Field(default=900, ge=1, le=86_400)
     retry: RetryPolicy = Field(default_factory=RetryPolicy)
 
@@ -292,6 +298,22 @@ class TaskDefinition(DefinitionSpecBase):
             raise ValueError("model requires an agent reference")
         if self.agent is not None and self.model is None:
             raise ValueError("agent tasks require a model")
+        if self.execution_profile and any(tool.name == "sandbox_execute" for tool in self.tools):
+            raise ValueError("sandbox_execute is reserved for the selected execution profile")
+        if self.sandbox_command:
+            if self.execution_profile is None:
+                raise ValueError("sandbox commands require an execution profile")
+            if self.agent or self.model or self.tools or self.skills or self.vector_stores or self.agent_memory:
+                raise ValueError("sandbox commands cannot use LLM task capabilities")
+            if any(not part or "\x00" in part for part in self.sandbox_command):
+                raise ValueError("sandbox commands must contain nonempty arguments")
+        if self.sandbox_artifacts:
+            if not self.sandbox_command:
+                raise ValueError("sandbox artifacts require a sandbox command")
+            for path in self.sandbox_artifacts:
+                if len(path) > 255 or any(part in ("", ".", "..") for part in path.split("/")) or "\x00" in path:
+                    raise ValueError("sandbox artifact paths must be relative and cannot contain traversal")
+            _require_unique(self.sandbox_artifacts, lambda item: item, "sandbox_artifacts")
         _require_unique(self.tools, lambda item: item.name, "tools")
         _require_unique(self.skills, lambda item: (item.definition_id, item.revision), "skills")
         _require_unique(
