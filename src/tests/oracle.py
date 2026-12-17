@@ -68,90 +68,11 @@ def _oracle_container() -> Generator:
 
 
 def _write_startup_scripts(temp_dir: Path) -> None:
-    sql_content = f"""
-    alter system set vector_memory_size=512M scope=spfile;
-
-    alter session set container=FREEPDB1;
-    CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 512M;
-    ALTER DATABASE DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' AUTOEXTEND ON NEXT 64M MAXSIZE 2G;
-    CREATE USER IF NOT EXISTS "{TEST_DB_CONFIG["db_username"]}" IDENTIFIED BY {TEST_DB_CONFIG["db_password"]}
-        DEFAULT TABLESPACE "USERS"
-        TEMPORARY TABLESPACE "TEMP";
-    GRANT "DB_DEVELOPER_ROLE" TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT EXECUTE ON SYS.DBMS_AQ TO "{TEST_DB_CONFIG["db_username"]}";
-    ALTER USER "{TEST_DB_CONFIG["db_username"]}" DEFAULT ROLE ALL;
-    ALTER USER "{TEST_DB_CONFIG["db_username"]}" QUOTA UNLIMITED ON USERS;
-
-    GRANT CREATE DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT DROP DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT ALTER END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT DROP END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE DATA GRANT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT ADMINISTER ANY DATA GRANT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER CONTEXT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER SECURITY CONTEXT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_DATA_ROLES TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_DATA_ROLE_GRANTS TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_END_USERS TO "{TEST_DB_CONFIG["db_username"]}";
-    CREATE ROLE AIO_DDS_ROLE;
-    GRANT CREATE SESSION TO AIO_DDS_ROLE;
-    GRANT AIO_DDS_ROLE TO "{TEST_DB_CONFIG["db_username"]}" WITH ADMIN OPTION;
-    GRANT GRANT ANY DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-
-    DECLARE
-        l_count PLS_INTEGER;
-        l_enqueue_enabled VARCHAR2(8);
-        l_dequeue_enabled VARCHAR2(8);
-        l_queue VARCHAR2(255);
-    BEGIN
-      FOR q IN (
-        SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
-        UNION ALL
-        SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
-        UNION ALL
-        SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION' FROM dual
-      ) LOOP
-        l_queue := '"{TEST_DB_CONFIG["db_username"]}".' || q.queue_name;
-        SELECT COUNT(*) INTO l_count
-          FROM all_queues
-         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = q.queue_name;
-        IF l_count = 0 THEN
-            DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
-                queue_name => l_queue,
-                queue_payload_type => 'RAW',
-                multiple_consumers => FALSE,
-                max_retries => 3,
-                comment => 'AI Optimizer durable automation work'
-            );
-        END IF;
-
-        SELECT COUNT(*) INTO l_count
-          FROM all_queues
-         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = q.exception_name;
-        IF l_count = 0 THEN
-            DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
-                queue_name => l_queue,
-                exception_queue_name => q.exception_name
-            );
-        END IF;
-        SELECT enqueue_enabled, dequeue_enabled
-          INTO l_enqueue_enabled, l_dequeue_enabled
-          FROM all_queues
-         WHERE owner = '{TEST_DB_CONFIG["db_username"]}'
-           AND name = q.queue_name;
-        IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
-            DBMS_AQADM.START_QUEUE(queue_name => l_queue);
-        END IF;
-      END LOOP;
-    END;
-    /
-
-    EXIT;
-    """
-
+    bootstrap = Path(__file__).with_name("oracle_bootstrap.sql").read_text(encoding="utf-8")
+    sql_content = "ALTER SYSTEM SET vector_memory_size=512M SCOPE=SPFILE;\n" + bootstrap
+    sql_content = sql_content.replace("&1", TEST_DB_CONFIG["db_username"])
+    sql_content = sql_content.replace("&2", TEST_DB_CONFIG["db_password"])
+    sql_content += "\nEXIT;\n"
     (temp_dir / "01_db_user.sql").write_text(sql_content, encoding="UTF-8")
 
 

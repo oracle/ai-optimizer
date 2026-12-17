@@ -120,24 +120,9 @@ jobs:
               fail_database "database did not become ready within 300 seconds"
             fi
 
-            docker exec -i "$DB_NAME" sqlplus -s / as sysdba <<'SQL'
-          WHENEVER SQLERROR EXIT SQL.SQLCODE
-          ALTER SESSION SET CONTAINER=FREEPDB1;
-          CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 100M;
-          CREATE USER IF NOT EXISTS SMOKE IDENTIFIED BY OrA_41_3xPl0d3r
-            DEFAULT TABLESPACE USERS
-            TEMPORARY TABLESPACE TEMP;
-          GRANT DB_DEVELOPER_ROLE TO SMOKE;
-          ALTER USER SMOKE DEFAULT ROLE ALL;
-          ALTER USER SMOKE QUOTA UNLIMITED ON USERS;
-          GRANT CREATE DATA ROLE TO SMOKE;
-          GRANT CREATE END USER TO SMOKE;
-          GRANT SELECT ON DBA_DATA_ROLES TO SMOKE;
-          GRANT SELECT ON DBA_END_USERS TO SMOKE;
-          GRANT GRANT ANY DATA ROLE TO SMOKE;
-          CREATE ROLE AIO_DDS_ROLE;
-          GRANT CREATE SESSION TO AIO_DDS_ROLE;
-          GRANT AIO_DDS_ROLE TO SMOKE WITH ADMIN OPTION;
+            docker cp src/tests/oracle_bootstrap.sql "$DB_NAME:/tmp/oracle_bootstrap.sql"
+            docker exec -i "$DB_NAME" sqlplus -s / as sysdba <<SQL
+          @/tmp/oracle_bootstrap.sql $SMOKE_DB_USERNAME $SMOKE_DB_PASSWORD
           EXIT;
           SQL
           }

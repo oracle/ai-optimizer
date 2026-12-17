@@ -493,9 +493,8 @@ def test_authentication_setup_runs_after_database_initialization():
     database_script = next(
         doc for doc in _docs(result.stdout) if doc.get("kind") == "ConfigMap" and "db-init" in doc["metadata"]["name"]
     )["data"]["init.sh"]
-    assert 'GRANT CREATE END USER TO "$AIO_DB_USERNAME"' not in database_script
-    assert 'GRANT ALTER END USER TO "$AIO_DB_USERNAME"' not in database_script
-    assert 'GRANT DROP END USER TO "$AIO_DB_USERNAME"' not in database_script
+    for privilege in ("CREATE END USER", "ALTER END USER", "DROP END USER"):
+        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in database_script
 
 
 def test_automation_worker_and_txeq_bootstrap_render_by_default():
