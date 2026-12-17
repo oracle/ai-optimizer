@@ -217,6 +217,7 @@ def test_member_page_is_read_only():
     }
     page_state = AttrDict({"automation_selected_id": definition_id})
     streamlit = MagicMock()
+    streamlit.button.return_value = False
     streamlit.columns.return_value = [MagicMock(), MagicMock()]
     streamlit.selectbox.side_effect = ["agent", definition_id]
     streamlit.tabs.side_effect = [make_mock_tabs(5), make_mock_tabs(2)]

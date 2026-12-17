@@ -68,6 +68,7 @@ _MEMBER_ENDPOINTS = {
     "get_client_config",
     "list_automation_definitions",
     "get_automation_definition",
+    "export_automation_definition",
     "list_automation_definition_revisions",
     "list_automation_definition_dependencies",
     "get_automation_catalog",

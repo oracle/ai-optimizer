@@ -126,3 +126,9 @@ Oracle Scheduler evaluates the calendar and emits a TXEventQ wakeup for due sche
 Select the terminal states that should generate in-app notifications when submitting a job or saving a schedule. The **Notifications** tab shows unread counts and links to job results. Notifications are stored in Oracle with the job outcome and remain available after restarts. Members see their own schedules, jobs, and notifications; administrators can operate all schedules and jobs.
 
 Definitions store identities, exact revisions, schema hashes, and named secret references. They do not contain resolved model keys, database passwords, OCI credentials, or bearer tokens.
+
+## Export AgentSpec
+
+The **Revisions and dependencies** tab can export an exact agent, task, or pipeline revision as AgentSpec JSON. The report identifies native fields, AI Optimizer metadata, and behavior that needs the AI Optimizer runtime. When behavior cannot be represented faithfully, enable **Allow partial export** to download the supported portion. Agents without a default model use a clearly marked placeholder in partial exports. Some definitions, such as standalone container command tasks, cannot be represented as an AgentSpec agent and have no downloadable export.
+
+Task exports include their input and output properties, instructions, selected skills, and an MCP tool-name filter. Pipeline exports include task nodes and data mappings in dependency order. AI Optimizer validation, guardrails, evaluations, memory and vector retrieval, container execution, and job orchestration are reported when applicable. Configure the MCP URL for the destination environment; the example URL is a placeholder. The export contains no resolved model credentials, database passwords, or MCP bearer credentials. Configure model connections and authentication separately in the consuming environment.

@@ -6,7 +6,7 @@ terraform {
   required_providers {
     oci = {
       source  = "oracle/oci"
-      version = "~> 9.0" // Last evaluated Nov-2027
+      version = "~> 10.0" // Last evaluated Dec-2026
     }
     oci-patched = {
       source  = "local.project/ai-optimizer/oci"

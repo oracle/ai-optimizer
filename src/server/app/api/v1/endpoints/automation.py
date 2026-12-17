@@ -5,6 +5,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -18,6 +19,7 @@ from server.app.auth.models import AuthContext
 from server.app.automation import jobs as job_repository
 from server.app.automation import notifications, repository, schedules
 from server.app.automation.calendar import next_fire
+from server.app.automation.export import ExportResult, export_definition
 from server.app.automation.job_schemas import (
     JobArtifact,
     JobDetail,
@@ -58,6 +60,12 @@ class SchedulePreview(BaseModel):
     timezone: str = Field(min_length=1, max_length=128)
     count: int = Field(default=5, ge=1, le=20)
     after: datetime | None = None
+
+
+class ExportRequest(BaseModel):
+    revision: int | None = Field(default=None, gt=0)
+    partial: bool = False
+    mcp_url: str = Field(default="https://example.invalid/mcp/", max_length=2048)
 
 
 def _translate_repository_error(exc: Exception) -> HTTPException:
@@ -130,6 +138,40 @@ async def get_automation_definition(
     if "admin" not in context.principal.roles and not detail.enabled:
         raise HTTPException(status_code=404, detail="Definition was not found")
     return detail
+
+
+@auth.post("/definitions/{definition_id}/export", response_model=ExportResult)
+async def export_automation_definition(
+    definition_id: str, body: ExportRequest, context: AuthContext = Depends(require_authenticated)
+) -> ExportResult:
+    await get_automation_definition(definition_id, context)
+    try:
+        url = urlsplit(body.mcp_url)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid MCP URL") from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username
+        or url.password
+        or url.query
+        or url.fragment
+    ):
+        raise HTTPException(
+            status_code=422, detail="MCP URL must be an HTTP(S) URL without credentials, query, or fragment"
+        )
+    try:
+        return await export_definition(
+            definition_id,
+            body.revision,
+            partial=body.partial,
+            mcp_url=body.mcp_url,
+            is_admin="admin" in context.principal.roles,
+        )
+    except job_repository.JobSubmissionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
 @auth.put("/definitions/{definition_id}", response_model=DefinitionDetail)

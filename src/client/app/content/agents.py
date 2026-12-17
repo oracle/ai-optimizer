@@ -694,7 +694,7 @@ def _render_editor(
         )
 
 
-def _render_definitions() -> None:
+def _render_definitions() -> None:  # noqa: PLR0912, PLR0915
     try:
         definitions = _load_definitions()
         catalog = _load_catalog()
@@ -756,6 +756,39 @@ def _render_definitions() -> None:
                 _render_history(detail["definition_id"])
             except httpx.HTTPError as exc:
                 st.error(helpers.format_error(exc, context="Could not load revision history"), icon="🚨")
+            if detail["kind"] in {"agent", "task", "pipeline"}:
+                st.subheader("Export AgentSpec")
+                revision = st.number_input(
+                    "Revision to export",
+                    min_value=1,
+                    max_value=detail["current_revision"],
+                    value=detail["current_revision"],
+                    key="automation_export_revision",
+                )
+                mcp_url = st.text_input(
+                    "MCP server URL for exported tools",
+                    value="https://example.invalid/mcp/",
+                    key="automation_export_mcp_url",
+                )
+                partial = st.checkbox("Allow partial export", key="automation_export_partial")
+                if st.button("Prepare export", key="automation_export_prepare"):
+                    try:
+                        state.automation_export_result = api_post(
+                            f"automation/definitions/{detail['definition_id']}/export",
+                            json={"revision": revision, "partial": partial, "mcp_url": mcp_url},
+                        )
+                    except httpx.HTTPError as exc:
+                        st.error(helpers.format_error(exc, context="Could not export definition"), icon="🚨")
+                result = state.get("automation_export_result")
+                if result and result["definition_id"] == detail["definition_id"]:
+                    st.json({key: result[key] for key in ("portable", "native", "metadata", "unsupported")})
+                    if result.get("agentspec"):
+                        st.download_button(
+                            "Download AgentSpec JSON",
+                            _json_text(result["agentspec"]),
+                            file_name=f"{detail['definition_id']}-r{result['revision']}.json",
+                            mime="application/json",
+                        )
         else:
             st.info("Save or select a definition to inspect its revisions.")
 
