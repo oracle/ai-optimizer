@@ -914,6 +914,9 @@ class AutomationWorker:
         claimed: ClaimedStep,
         result: ExecutionResult,
     ) -> None:
+        is_pipeline = claimed.snapshot["target"]["kind"] == "pipeline"
+        if is_pipeline:
+            await execute_sql(conn, "SAVEPOINT aio_before_pipeline_publication", ignored_error_codes=frozenset())
         await self._finish_attempt(conn, claimed, "SUCCEEDED", usage=result.usage)
         await execute_sql(
             conn,
@@ -1003,7 +1006,7 @@ class AutomationWorker:
                 await enqueue_work(
                     conn, QueueEnvelope(job_id=claimed.job_id, step_id=claimed.step_id, evaluation_id=evaluation_id)
                 )
-        if claimed.snapshot["target"]["kind"] != "pipeline":
+        if not is_pipeline:
             await execute_sql(
                 conn,
                 "UPDATE aio_jobs SET status = 'SUCCEEDED', output = :output, finished = SYSTIMESTAMP "
@@ -1015,7 +1018,16 @@ class AutomationWorker:
             await jobs.record_event(conn, claimed.job_id, "JOB_SUCCEEDED", {})
             await conn.commit()
             return
-        await self._advance_pipeline(conn, claimed, result.output)
+        try:
+            await self._advance_pipeline(conn, claimed, result.output)
+        except StepExecutionError as exc:
+            await execute_sql(
+                conn,
+                "ROLLBACK TO SAVEPOINT aio_before_pipeline_publication",
+                ignored_error_codes=frozenset(),
+            )
+            await self._finish_failure(conn, claimed, exc)
+            return
         await conn.commit()
 
     async def _process_evaluation(self, conn: oracledb.AsyncConnection, envelope: QueueEnvelope) -> None:
@@ -1114,6 +1126,11 @@ class AutomationWorker:
         touched: set[str] = set()
         for edge in pipeline.edges:
             if edge.source == claimed.node_name:
+                if edge.source_output not in output:
+                    raise StepExecutionError(
+                        "PIPELINE_MAPPING",
+                        f"Output field {edge.source_output!r} is missing from pipeline node {claimed.node_name!r}",
+                    )
                 state[edge.target]["input"][edge.target_input] = output[edge.source_output]
                 touched.add(edge.target)
 
@@ -1155,7 +1172,13 @@ class AutomationWorker:
             pipeline_output = {}
             for name, mapping in pipeline.outputs.items():
                 node, _separator, field = mapping.partition(".")
-                pipeline_output[name] = state[node]["output"][field]
+                node_output = state[node]["output"]
+                if not isinstance(node_output, dict) or field not in node_output:
+                    raise StepExecutionError(
+                        "PIPELINE_MAPPING",
+                        f"Output field {field!r} is missing from pipeline node {node!r}",
+                    )
+                pipeline_output[name] = node_output[field]
             await execute_sql(
                 conn,
                 "UPDATE aio_jobs SET status = 'SUCCEEDED', output = :output, finished = SYSTIMESTAMP "
