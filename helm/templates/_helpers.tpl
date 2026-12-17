@@ -456,6 +456,11 @@ Secret-mounted file rather than as pod env entries. Operator-supplied
 {{- end -}}
 {{- $_ = set $out "AIO_SERVER_URL_PREFIX" (include "ai-optimizer.getPath" . | trimSuffix "/") -}}
 {{- $_ = set $out "AIO_MAX_CLIENTS" (.Values.server.maxClients | toString) -}}
+{{- with .Values.server.automation.worker -}}
+{{- $_ = set $out "AIO_AUTOMATION_WORKER_CONCURRENCY" (.concurrency | default 2 | toString) -}}
+{{- $_ = set $out "AIO_AUTOMATION_DEQUEUE_WAIT_SECONDS" (.dequeueWaitSeconds | default 5 | toString) -}}
+{{- $_ = set $out "AIO_AUTOMATION_WORKER_HEARTBEAT_SECONDS" (.heartbeatSeconds | default 10 | toString) -}}
+{{- end -}}
 {{- with .Values.server.ssl -}}
 {{- $_ = set $out "AIO_SERVER_SSL" (.enabled | toString) -}}
 {{- if .enabled -}}

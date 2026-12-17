@@ -1,0 +1,142 @@
+---
+title: Automation Definitions
+description: Author and inspect versioned agents, tasks, pipelines, and supporting definitions.
+sidebar_position: 10
+---
+
+{/* Copyright (c) 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+
+Automation definitions are shared deployment configuration stored in the CORE database. Administrators can create and revise definitions. Members can inspect enabled definitions so they can understand the agents, tasks, and pipelines made available to them.
+
+The definition registry, authoring interface, durable job API, and TXEventQ-backed worker provide an executable automation foundation. Tasks can use selected tools, retrieval, Agent Memory, guardrails, evaluations, and approved sandbox execution profiles.
+
+The top-level **Agents** page now provides the authoring experience. Members receive a read-only view of enabled definitions and their revision history. Administrators can create every definition type, validate drafts, save edits as new revisions, disable definitions, clone a revision, and archive definitions.
+
+The **Jobs** page submits and schedules durable jobs and shows their execution history. Jobs pin the selected definition revision and its complete dependency graph, so later definition edits do not change queued work or historical results. Oracle Transactional Event Queues provide competing-worker ownership, transactional fan-out, delayed retries, and rollback redelivery; ordinary CORE tables remain the queryable record of inputs, steps, attempts, events, results, and bounded text artifacts.
+
+## Definition types
+
+The registry accepts these strict definition types:
+
+- `agent` describes a reusable role and its instructions;
+- `task` defines typed input and output, an instruction template, model and capability bindings, guardrails, evaluations, timeout, and retry policy;
+- `pipeline` connects exact task revisions in an acyclic graph;
+- `skill` contains reusable instruction material;
+- `guardrail` defines deterministic, LLM-judge, or sandboxed Python checks;
+- `evaluation` defines metrics that measure completed output;
+- `execution_profile` names an immutable container image and its runtime limits.
+
+Every reference pins both a definition ID and a revision. Updating a definition appends a revision instead of changing an existing one. Archived definitions remain available to retained history but disappear from ordinary member selectors.
+
+## Permissions
+
+Clients may supply an `Idempotency-Key` header when creating a definition or submitting a job. Repeating the same request with that key returns the existing result; reusing it for different input returns a conflict. Job keys are scoped to the caller and target. Tasks with automatic retries must identify selected tools that are safe to repeat. If an interrupted attempt could have invoked a tool without that declaration, the job fails rather than automatically invoking it again.
+
+Definition reads and writes use the authenticated application identity:
+
+| Operation                                                                               | Member | Administrator |
+| --------------------------------------------------------------------------------------- | -----: | ------------: |
+| List and inspect enabled definitions                                                    |    Yes |           Yes |
+| Inspect disabled or archived definitions                                                |     No |           Yes |
+| Create, revise, clone, validate, or archive definitions                                 |     No |           Yes |
+| Inspect the safe model, tool, vector-store, Agent Memory, and execution-profile catalog |    Yes |           Yes |
+
+The Server derives the actor from the verified principal. Requests cannot select another user or workspace. Definition revisions record content hashes, while the mutable envelope records the administrator who created or most recently edited it. Factory definitions have no user actor and carry factory provenance in their immutable specification.
+
+## REST API
+
+Authenticated definition routes are under `/v1/automation`:
+
+```text
+GET    /v1/automation/definitions
+POST   /v1/automation/definitions
+GET    /v1/automation/definitions/{definition_id}
+PUT    /v1/automation/definitions/{definition_id}
+GET    /v1/automation/definitions/{definition_id}/revisions
+GET    /v1/automation/definitions/{definition_id}/revisions/{revision}/dependencies
+POST   /v1/automation/definitions/{definition_id}/validate
+POST   /v1/automation/definitions/{definition_id}/clone
+POST   /v1/automation/definitions/{definition_id}/archive
+GET    /v1/automation/catalog
+POST   /v1/automation/jobs
+GET    /v1/automation/jobs
+GET    /v1/automation/jobs/{job_id}
+POST   /v1/automation/jobs/{job_id}/cancel
+POST   /v1/automation/jobs/{job_id}/rerun
+GET    /v1/automation/jobs/{job_id}/events
+GET    /v1/automation/jobs/{job_id}/events/stream
+GET    /v1/automation/jobs/{job_id}/artifacts
+GET    /v1/automation/artifacts/{artifact_id}
+```
+
+Create an agent with an administrator bearer token:
+
+```shell
+curl -X POST https://localhost:8000/v1/automation/definitions \
+  -H "Authorization: Bearer $AIO_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Research assistant",
+    "description": "Investigates a question and reports evidence",
+    "spec": {
+      "kind": "agent",
+      "role": "Research assistant",
+      "instructions": "Distinguish sourced facts from inference."
+    }
+  }'
+```
+
+To revise it, send the complete replacement specification and the revision you observed. A stale `observed_revision` returns HTTP 409 instead of overwriting another administrator's change.
+
+Task templates accept simple `{{ name }}` placeholders. Each placeholder must correspond to a required input-schema property or a property with a default. Control blocks and arbitrary template expressions are rejected.
+
+The task editor proposes missing placeholder fields as required strings, but applies that proposal only after administrator confirmation. Model, tool, skill, vector-store, Agent Memory, guardrail, evaluation, and execution-profile selectors come from the live safe catalog. An existing unavailable selection remains visible so it can be repaired rather than silently removed. If an MCP tool's input contract changed, the editor identifies the changed tool before saving the current schema hash.
+
+The pipeline editor stores a directed acyclic graph even though its first authoring experience is optimized for linear flows. Each node pins an exact task revision. Mapping rows connect a source output to a target input; use `$input` as the source node to map a named pipeline input into a task. The Server rejects cycles, duplicate target mappings, unknown fields, incompatible field types, missing required task inputs, and invalid pipeline outputs.
+
+## Catalog and secrets
+
+`GET /v1/automation/catalog` assembles safe projections directly from the current in-process model, MCP tool, database vector-store, Agent Memory, and execution-profile registries. Tool entries include a canonical input-schema hash so publication can detect a changed contract.
+
+## Durable execution
+
+`POST /v1/automation/jobs` accepts an enabled agent, task, or pipeline revision and a JSON input object. Direct agents require a `prompt` string and a default model. LLM tasks can include ordered skills, selected MCP tools, vector stores and Agent Memory stores, guardrails, and evaluation suites. A sandbox task instead uses an approved execution profile and a command expressed as an array of arguments. It receives the task input as JSON on standard input and returns a JSON object on standard output. Their exact definition revisions are saved in the job snapshot. Agent Memory access uses the submitting user's scope and the selected stores' read or append permissions. Task writes use a separate conversation for each job step, leaving the active conversation unchanged. Clear **Use selected Agent Memory stores** when submitting a job to bypass memory reads and writes; job inputs and results remain part of job history. Guardrail decisions appear in job events and rejection can trigger the task retry policy. Evaluations run after successful task execution and appear in job history without changing the task outcome. Skills with references fail job preflight until those capabilities are available.
+
+Python guardrails require an administrator-approved execution profile and an explicitly enabled runner. The image must provide `python3` and run as UID 65532. The snippet defines `check(value)` and returns an object with a Boolean `passed` and an optional string `message`. The local Podman runner requires a locally cached image, disables networking, and accepts no secret references. Configure the same runner settings on the API and worker processes.
+
+The Kubernetes runner requires dedicated sandbox namespaces with network policies already enforced by the cluster's network plugin. Use separate namespaces for disabled and restricted networking; configure the restricted namespace's egress policy before enabling it. Verify that the cluster also blocks access to node services and cloud metadata endpoints where required. The administrator must label a dedicated node pool and configure its kubelets with a per-pod PID ceiling no greater than the execution profile's process limit. The worker creates Jobs and short-lived input Secrets in those namespaces using its dedicated service account. Jobs do not receive a service-account token or deployment credentials. The sandbox image must provide `python3`; Kubernetes Job execution is disabled by default. Enabling the dedicated worker service account may require updating workload-identity policies that name the original service account.
+
+When an LLM task selects an execution profile, its agent can use the `sandbox_execute` tool to run commands in that profile. Each invocation uses a fresh, temporary workspace and returns bounded standard output and error; files do not persist between invocations.
+
+For a sandbox command task, list relative paths under **Sandbox text artifacts** to save UTF-8 files from `/workspace` with the job. Artifacts record their producing attempt and a SHA-256 content digest. Artifacts created before this tracking was introduced do not have those fields. Artifact collection requires `python3` in the image. Paths cannot traverse outside the workspace or follow symbolic links, and the combined collected content is limited to 8 MiB. Sandbox stderr streams into job events and is also saved as an attempt log.
+
+The API process writes a job and its initial queue messages in one Oracle transaction. A separate `entrypoint.py worker` process transactionally dequeues work. Successful step state, output, and newly runnable pipeline nodes commit together with acknowledgement of the current message. If the worker loses its database session, Oracle rolls back that dequeue and exposes the same message to another worker—there is no application lease or reaper.
+
+Members see and operate only their own jobs. Administrators can inspect all job history. The worker revalidates that the submitting user is still active before beginning every attempt, and it never persists the request bearer token. Cancellation is durable: queued messages are acknowledged without execution, while running model calls are cancelled when the worker observes the request.
+
+**Rerun saved revision** uses the original job's saved input, definitions, and model parameters, even after a definition is revised or archived. **Rerun current revision** submits the saved input against the current enabled definition and validates it again. The rerun API uses the saved revision by default. Pass `use_current_revision=true` to select the current revision. Both options run as the user requesting the rerun.
+
+The Helm chart runs the worker as a separate Deployment by default. Configure its replica and slot counts under `server.automation.worker`. Worker heartbeats let the Job History tab distinguish durable queued work from a currently unavailable worker pool. The same status reports messages that Oracle has marked retry-expired or routed to the exception queue, so an operator can investigate them instead of silently losing work.
+
+The worker uses the server image and its `worker` entrypoint. Its resource limits, node selector, affinity, and tolerations are configured under `server.automation.worker`. Kubernetes sandbox jobs use separate administrator-approved images, a dedicated service account, and the configured sandbox node and namespaces. Network policies must already be enforced by the cluster. Local Podman execution is also opt-in; see [sandbox environment settings](../guides/env-vars#local-automation-sandbox).
+
+Job records, attempts, events, artifacts, schedules, and notifications remain in CORE across application upgrades. By default, workers remove events and artifacts from terminal jobs after 30 days and retain job metadata indefinitely. Operators can configure the event, artifact, and job retention periods independently; zero disables the corresponding automatic cleanup. A job with queued evaluations is retained. Changing the authentication authority deliberately resets user-owned automation data as described in [access control](../guides/access-control). Guardrails decide whether input or output may proceed; evaluations measure completed task output without changing its outcome. Vector stores supply selected document context, while Agent Memory is scoped to the submitting user and selected memory stores.
+
+The API and worker can export OpenTelemetry traces and logs using the existing opt-in settings. Automation operation spans and logs record operation, outcome, elapsed time, and queue delay without adding prompts, inputs, outputs, or credentials. The worker uses the service name `ai-optimizer-automation-worker`.
+
+## Schedules and notifications
+
+The **Schedules** tab lets a signed-in user select an enabled agent, task, or pipeline revision, provide its input, and specify a five-field numeric cron expression and an IANA timezone. The expression supports numeric lists, ranges, wildcards, and steps. When both the day-of-month and day-of-week fields are restricted, either may match. Preview runs before saving; the next-run time is displayed in the schedule's timezone.
+
+Oracle Scheduler evaluates the calendar and emits a TXEventQ wakeup for due schedules. Workers claim schedules with database row locks and create the job, fire record, and queue message in one transaction. A disabled owner pauses the schedule. Choose **skip** to skip missed occurrences outside the one-minute grace period, **run_once** to submit one job after downtime, or **catch_up** to submit up to the configured bound and skip any older remaining occurrences. For daylight-saving changes, the Scheduler's calendar evaluation skips a nonexistent local minute and can produce both occurrences of a repeated local minute.
+
+Select the terminal states that should generate in-app notifications when submitting a job or saving a schedule. The **Notifications** tab shows unread counts and links to job results. Notifications are stored in Oracle with the job outcome and remain available after restarts. Members see their own schedules, jobs, and notifications; administrators can operate all schedules and jobs.
+
+Definitions store identities, exact revisions, schema hashes, and named secret references. They do not contain resolved model keys, database passwords, OCI credentials, or bearer tokens.
+
+## Export AgentSpec
+
+The **Revisions and dependencies** tab can export an exact agent, task, or pipeline revision as AgentSpec JSON. The report identifies native fields, AI Optimizer metadata, and behavior that needs the AI Optimizer runtime. When behavior cannot be represented faithfully, enable **Allow partial export** to download the supported portion. Agents without a default model use a clearly marked placeholder in partial exports. Some definitions, such as standalone container command tasks, cannot be represented as an AgentSpec agent and have no downloadable export.
+
+Task exports include their input and output properties, instructions, selected skills, and an MCP tool-name filter. Pipeline exports include task nodes and data mappings in dependency order. AI Optimizer validation, guardrails, evaluations, memory and vector retrieval, container execution, and job orchestration are reported when applicable. Configure the MCP URL for the destination environment; the example URL is a placeholder. The export contains no resolved model credentials, database passwords, or MCP bearer credentials. Configure model connections and authentication separately in the consuming environment.

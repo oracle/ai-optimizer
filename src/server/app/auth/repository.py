@@ -95,10 +95,34 @@ async def _reset_authentication_realm(
     )
     if memory_rows:
         raise ValueError("Authentication realm reset requires all user Agent Memory data to be deleted first")
-    for table in ("aio_auth_sessions", "aio_auth_audit", "aio_users", "aio_settings", "aio_embed_jobs"):
+    automation_tables = (
+        "aio_automation_requests",
+        "aio_notifications",
+        "aio_job_notification_preferences",
+        "aio_schedule_fires",
+        "aio_schedules",
+        "aio_job_evaluations",
+        "aio_guardrail_results",
+        "aio_job_artifacts",
+        "aio_job_events",
+        "aio_job_attempts",
+        "aio_job_steps",
+        "aio_jobs",
+        "aio_worker_heartbeats",
+    )
+    for table in (
+        "aio_auth_sessions",
+        "aio_auth_audit",
+        *automation_tables,
+        "aio_users",
+        "aio_settings",
+        "aio_embed_jobs",
+    ):
         await execute_sql(conn, f"LOCK TABLE {table} IN EXCLUSIVE MODE")
     await execute_sql(conn, "DELETE FROM aio_auth_sessions")
     await execute_sql(conn, "DELETE FROM aio_auth_audit")
+    for table in automation_tables:
+        await execute_sql(conn, f"DELETE FROM {table}")
     await execute_sql(conn, "DELETE FROM aio_embed_jobs WHERE client LIKE 'user:%'")
     await execute_sql(conn, "DELETE FROM aio_settings WHERE client LIKE 'user:%'")
     await execute_sql(conn, "DELETE FROM aio_users")

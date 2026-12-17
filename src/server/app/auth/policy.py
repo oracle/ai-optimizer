@@ -66,6 +66,29 @@ _MEMBER_ENDPOINTS = {
     "list_resources",
     "list_prompts",
     "get_client_config",
+    "list_automation_definitions",
+    "get_automation_definition",
+    "export_automation_definition",
+    "list_automation_definition_revisions",
+    "list_automation_definition_dependencies",
+    "get_automation_catalog",
+    "submit_automation_job",
+    "list_automation_jobs",
+    "get_automation_job",
+    "cancel_automation_job",
+    "rerun_automation_job",
+    "list_automation_job_events",
+    "stream_automation_job_events",
+    "list_automation_job_artifacts",
+    "get_automation_artifact",
+    "list_automation_notifications",
+    "mark_automation_notification_read",
+    "preview_automation_schedule",
+    "list_automation_schedules",
+    "create_automation_schedule",
+    "get_automation_schedule",
+    "update_automation_schedule",
+    "delete_automation_schedule",
 }
 
 _ADMIN_ENDPOINTS = {
@@ -115,6 +138,11 @@ _ADMIN_ENDPOINTS = {
     "revoke_data_role",
     "create_data_grant",
     "drop_data_grant",
+    "create_automation_definition",
+    "update_automation_definition",
+    "validate_automation_definition",
+    "clone_automation_definition",
+    "archive_automation_definition",
 }
 
 _SYSTEM_ENDPOINTS = {"create_client_settings", "delete_client_settings"}

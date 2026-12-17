@@ -17,6 +17,8 @@ on:
     paths:
       - "tests/opentofu/**"
       - "opentofu/**"
+      - "helm/templates/server/database/init-configmap.yaml"
+      - "src/tests/oracle_bootstrap.sql"
       - ".github/workflows/opentofu.yml"
 
   workflow_dispatch:

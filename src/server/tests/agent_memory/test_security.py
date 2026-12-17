@@ -71,9 +71,12 @@ async def test_database_token_is_reused_and_refreshed_per_request(monkeypatch):
     )
     monkeypatch.setattr(security.oracledb, "create_end_user_security_context", create_context)
     resolver = MemorySecurityContextResolver(_config())
+    job_user = uuid4()
+    job_context = await resolver.for_user(job_user)
+    assert job_context == ("database-token-1", (memory_end_user_name(job_user), None))
 
     assert await resolver(_context(auth_source="database_end_user")) is None
-    assert post.await_count == 0
+    assert post.await_count == 1
     first, second = _context(token="first"), _context(token="second")
     assert await asyncio.gather(resolver(first), resolver(second)) == [
         ("database-token-1", (memory_end_user_name(first.principal.user_id), None)),

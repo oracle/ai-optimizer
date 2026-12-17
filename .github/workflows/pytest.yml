@@ -91,7 +91,7 @@ jobs:
           fi
 
           # OpenTofu — module sources, the pytest suite, or CI wiring.
-          if echo "$CHANGED" | grep -qE "^opentofu/|^tests/opentofu/|$CI_INFRA_RE"; then
+          if echo "$CHANGED" | grep -qE "^opentofu/|^tests/opentofu/|^helm/templates/server/database/init-configmap\.yaml$|^src/tests/oracle_bootstrap\.sql$|$CI_INFRA_RE"; then
             echo "opentofu=true" >> $GITHUB_OUTPUT
           else
             echo "opentofu=false" >> $GITHUB_OUTPUT

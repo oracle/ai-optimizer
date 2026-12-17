@@ -151,6 +151,40 @@ helm install ai-optimizer . \
 > orphaned row `failed` within ~3 minutes so polling clients
 > observe a terminal state instead of polling indefinitely.
 
+Agent, task, and pipeline jobs use a different execution path. The chart creates
+an Oracle Transactional Event Queue during privileged database initialization
+and runs a separate `automation-worker` Deployment. Oracle owns competing-worker
+delivery and rollback redelivery; job state and history remain in CORE tables.
+Scale that worker independently from the API:
+
+```yaml
+server:
+  automation:
+    worker:
+      enabled: true
+      replicaCount: 2
+      concurrency: 3
+      dequeueWaitSeconds: 5
+      heartbeatSeconds: 10
+      resources: {}
+      nodeSelector: {}
+      affinity: {}
+      tolerations: []
+```
+
+Set the CORE database pool size to at least the worker concurrency plus four.
+Disabling the worker does not discard submitted work: messages remain durable in
+TXEventQ, and the Agents job-history view reports that no worker is currently
+available.
+
+The worker pod has the `app.kubernetes.io/component: automation-worker` label,
+which operators can select in their network policies. Kubernetes sandbox execution
+is disabled by default and requires pre-existing, enforced network policies in
+dedicated sandbox namespaces; the chart does not create those policies. The worker
+uses the server image, while sandbox Jobs use the image in an approved execution
+profile. See [automation definitions](../docs/content/server/automation-definitions.mdx)
+for sandbox and upgrade requirements.
+
 ### Example 5b: OKE Hands-On Demo with 50 Attendees
 
 For a workshop where attendees concurrently use chat, Vector Search, NL2SQL,

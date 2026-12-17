@@ -29,6 +29,30 @@ _DEFAULT_DATABASE_ARGS = (
 _DEFAULT_AUTH_ARGS = ()
 
 
+def test_sandbox_requires_explicit_isolation_and_uses_dedicated_worker_identity():
+    rejected = _render("server.automation.kubernetesSandbox.enabled=true")
+    assert rejected.returncode != 0
+    rendered = _render(
+        "server.automation.kubernetesSandbox.enabled=true",
+        "server.automation.kubernetesSandbox.networkEnforced=true",
+        "server.automation.kubernetesSandbox.isolatedNamespace=aio-isolated",
+        "server.automation.kubernetesSandbox.restrictedNamespace=aio-restricted",
+        "server.automation.kubernetesSandbox.nodeLabel=aio-sandbox-node",
+        "server.automation.kubernetesSandbox.podPidsLimit=32",
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    documents = [doc for doc in yaml.safe_load_all(rendered.stdout) if doc]
+    worker = next(
+        doc
+        for doc in documents
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"].endswith("automation-worker")
+    )
+    assert worker["spec"]["template"]["spec"]["automountServiceAccountToken"] is True
+    assert worker["spec"]["template"]["spec"]["serviceAccountName"].endswith("sandbox-worker")
+    roles = [doc for doc in documents if doc["kind"] == "Role" and doc["metadata"]["name"].endswith("-sandbox")]
+    assert {role["metadata"]["namespace"] for role in roles} == {"aio-isolated", "aio-restricted"}
+
+
 def _default_database_args(args: tuple[str, ...]) -> tuple[str, ...]:
     if any(arg.startswith("server.database.type=") for arg in args):
         return ()
@@ -392,9 +416,19 @@ def test_oci_memory_credentials_are_scoped_to_server_and_setup():
         return {item["name"]: item for item in doc["spec"]["template"]["spec"]["containers"][0]["env"]}
 
     server = env(_server_deployment(docs))
+    worker = env(
+        next(
+            doc
+            for doc in docs
+            if doc.get("kind") == "Deployment"
+            and doc.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+        )
+    )
     client = env(_client_deployment(docs))
     job = env(next(doc for doc in docs if doc.get("kind") == "Job" and "-auth-setup-" in doc["metadata"]["name"]))
     assert server["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
+    assert worker["AIO_MEMORY_OCI_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-runtime"
+    assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in worker
     assert job["AIO_MEMORY_OCI_DB_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "memory-setup"
     assert "AIO_MEMORY_OCI_DB_CLIENT_SECRET" not in server
     assert "AIO_MEMORY_OCI_GROUP" not in server
@@ -459,9 +493,56 @@ def test_authentication_setup_runs_after_database_initialization():
     database_script = next(
         doc for doc in _docs(result.stdout) if doc.get("kind") == "ConfigMap" and "db-init" in doc["metadata"]["name"]
     )["data"]["init.sh"]
-    assert 'GRANT CREATE END USER TO "$AIO_DB_USERNAME"' not in database_script
-    assert 'GRANT ALTER END USER TO "$AIO_DB_USERNAME"' not in database_script
-    assert 'GRANT DROP END USER TO "$AIO_DB_USERNAME"' not in database_script
+    for privilege in ("CREATE END USER", "ALTER END USER", "DROP END USER"):
+        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in database_script
+
+
+def test_automation_worker_and_txeq_bootstrap_render_by_default():
+    result = _render(
+        "client.cookieSecret=cccccccccccccccccccccccccccccccc",
+        "server.database.type=SIDB-FREE",
+        "server.database.image.repository=database/free",
+        "server.database.image.tag=1.0.0",
+        "server.automation.worker.replicaCount=2",
+        "server.automation.worker.concurrency=3",
+        "server.automation.worker.nodeSelector.workload=automation",
+        "server.automation.worker.tolerations[0].key=dedicated",
+        "server.automation.worker.tolerations[0].operator=Exists",
+    )
+    assert result.returncode == 0, result.stderr
+    documents = _docs(result.stdout)
+    worker = next(
+        document
+        for document in documents
+        if document.get("kind") == "Deployment"
+        and document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+    )
+    assert worker["spec"]["replicas"] == 2
+    pod = worker["spec"]["template"]["spec"]
+    assert pod["containers"][0]["args"] == ["worker"]
+    assert pod["nodeSelector"] == {"workload": "automation"}
+    assert pod["tolerations"][0]["key"] == "dedicated"
+    environment = _server_env_content(documents)
+    assert "AIO_AUTOMATION_WORKER_CONCURRENCY=3" in environment
+    database_script = next(
+        document
+        for document in documents
+        if document.get("kind") == "ConfigMap" and "db-init" in document["metadata"]["name"]
+    )["data"]["init.sh"]
+    assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" in database_script
+    assert "AIO_JOB_WORK_EXCEPTION_QUEUE" in database_script
+    assert "AIO_JOB_EVALUATION_QUEUE" in database_script
+    assert "AIO_JOB_EVAL_EXCEPTION_QUEUE" in database_script
+
+
+def test_automation_worker_can_be_disabled():
+    result = _render("server.automation.worker.enabled=false")
+    assert result.returncode == 0, result.stderr
+    assert not any(
+        document.get("kind") == "Deployment"
+        and document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
+        for document in _docs(result.stdout)
+    )
 
 
 def test_external_database_authentication_setup_has_zero_touch_privileged_fallback():

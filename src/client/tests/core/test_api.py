@@ -233,6 +233,17 @@ class TestApiGet:
             result = api_get("test/path")
         assert result == {"key": "value"}
 
+    def test_get_bytes_preserves_artifact_content(self):
+        resp = _resp(200, content=b"artifact content")
+        ctx, _client = _mock_client_ctx(response=resp)
+        with (
+            patch(f"{MODULE}.settings", _mock_settings()),
+            patch(f"{MODULE}.httpx.Client", return_value=ctx),
+        ):
+            from client.app.core.api import api_get_bytes
+
+            assert api_get_bytes("automation/artifacts/example") == b"artifact content"
+
     def test_params_forwarded(self):
         """Verify query params are forwarded to the underlying GET call."""
         resp = _resp(200, json_data={})

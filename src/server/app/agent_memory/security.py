@@ -105,6 +105,10 @@ class MemorySecurityContextResolver:
     async def __call__(self, context: AuthContext) -> oracledb.EndUserSecurityContext | None:
         if context.principal.auth_source != "oidc" or not context.principal.subject or not context.credential.value:
             return None
+        return await self.for_user(context.principal.user_id)
+
+    async def for_user(self, user_id: UUID) -> oracledb.EndUserSecurityContext:
+        """Create a database security context for a server-verified job owner."""
         return oracledb.create_end_user_security_context(
-            await self._database_token(), end_user_identity=(memory_end_user_name(context.principal.user_id), None)
+            await self._database_token(), end_user_identity=(memory_end_user_name(user_id), None)
         )

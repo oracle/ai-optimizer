@@ -23,7 +23,11 @@ def build_llm_config(client_settings: ClientSettings) -> LiteLlmConfig:
     normalization, then converts the resolved attributes into an AgentSpec
     ``LiteLlmConfig`` suitable for serialization or runtime loading.
     """
-    spec = LiteLlmModelSpec.from_ll_model_settings(client_settings.ll_model)
+    return build_llm_config_from_spec(LiteLlmModelSpec.from_ll_model_settings(client_settings.ll_model))
+
+
+def build_llm_config_from_spec(spec: LiteLlmModelSpec) -> LiteLlmConfig:
+    """Convert resolved model settings into an in-memory AgentSpec configuration."""
 
     gen_params = {}
     if spec.temperature is not None:
@@ -51,7 +55,11 @@ def build_llm_only_agentspec(
     system_prompt: str,
 ) -> AgentSpecAgent:
     """Build a pyagentspec Agent definition for LLM-only conversation."""
-    llm_config = build_llm_config(client_settings)
+    return build_llm_only_agent(build_llm_config(client_settings), system_prompt, interactive=True)
+
+
+def build_llm_only_agent(llm_config: LiteLlmConfig, system_prompt: str, *, interactive: bool) -> AgentSpecAgent:
+    """Build the tool-free AgentSpec agent used by chat and automation."""
     return AgentSpecAgent(
         id="llm-only-agent",
         name="LLM Only Agent",
@@ -59,5 +67,5 @@ def build_llm_only_agentspec(
         system_prompt=system_prompt,
         tools=[],
         toolboxes=[],
-        human_in_the_loop=True,
+        human_in_the_loop=interactive,
     )

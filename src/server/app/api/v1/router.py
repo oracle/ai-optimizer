@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 
 from server.app.api.v1.endpoints import (
     agentspec,
+    automation,
     chat,
     databases,
     deepsec,
@@ -61,6 +62,11 @@ router.include_router(
 router.include_router(
     agentspec.auth,
     tags=["AgentSpec"],
+    dependencies=[Depends(enforce_route_policy)],
+)
+router.include_router(
+    automation.auth,
+    tags=["Automation"],
     dependencies=[Depends(enforce_route_policy)],
 )
 router.include_router(

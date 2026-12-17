@@ -136,6 +136,15 @@ class TestMainConnectionLogic:
         assert about_values[-1].endswith("User: Admin")
         assert all("Client:" not in value for value in about_values)
 
+    def test_navigation_includes_agents_page(self):
+        state = AttrDict({"optimizer_client": "test-123"})
+        valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
+
+        with patch("streamlit.Page") as page:
+            _import_main(state, get_settings_side_effect=[valid_settings])
+
+        assert any(call.kwargs.get("title") == "Agents" for call in page.call_args_list)
+
     def test_connection_retry_after_start(self):
         """When first connection fails, starts server and retries."""
         state = AttrDict({"optimizer_client": "test-456"})

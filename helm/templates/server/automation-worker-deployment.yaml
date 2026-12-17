@@ -1,0 +1,120 @@
+# Copyright (c) 2026, Oracle and/or its affiliates.
+# Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/upl.
+{{- if .Values.server.automation.worker.enabled }}
+{{- include "ai-optimizer.server.database.required" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ai-optimizer.fullname" . }}-automation-worker
+  labels:
+    app.kubernetes.io/component: automation-worker
+    {{- include "ai-optimizer.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.server.automation.worker.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: automation-worker
+      {{- include "ai-optimizer.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/server-env-secret: {{ include "ai-optimizer.server.envSecretChecksum" . | quote }}
+      labels:
+        app.kubernetes.io/component: automation-worker
+        {{- include "ai-optimizer.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ if .Values.server.automation.kubernetesSandbox.enabled }}{{ include "ai-optimizer.fullname" . }}-sandbox-worker{{ else }}{{ include "ai-optimizer.server.serviceAccountName" . }}{{ end }}
+      automountServiceAccountToken: {{ if .Values.server.automation.kubernetesSandbox.enabled }}true{{ else }}{{ .Values.server.serviceAccount.automountServiceAccountToken }}{{ end }}
+      securityContext:
+        fsGroup: 10001
+      {{- with .Values.server.automation.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.automation.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.automation.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "ai-optimizer.imagePullSecrets" (dict "local" .Values.server.imagePullSecrets "global" .Values.global.imagePullSecrets) | nindent 6 }}
+      containers:
+        - name: automation-worker
+          image: {{ include "ai-optimizer.image" (dict "image" .Values.server.image "global" .Values.global "appVersion" .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy | default "IfNotPresent" }}
+          args: ["worker"]
+          securityContext:
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+          env:
+            - name: AIO_ENV
+              value: {{ .Values.global.env | quote }}
+            {{- include "ai-optimizer.automation.sandboxEnv" . | nindent 12 }}
+            {{- include "ai-optimizer.server.agentMemory.runtimeEnv" . | nindent 12 }}
+            {{- if and .Values.server.database .Values.server.database.type }}
+            {{- include "ai-optimizer.server.database.authn" . | nindent 12 }}
+              {{- if eq (include "ai-optimizer.server.database.isADBS" .) "true" }}
+            - name: AIO_DB_WALLET_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ai-optimizer.server.database.adbWalletPassSecret" . }}
+                  key: {{ include "ai-optimizer.server.database.adbWalletPassSecretKey" . }}
+              {{- end }}
+            {{- end }}
+            {{- with .Values.server.models }}
+              {{- $models := . }}
+              {{- $envMap := dict "openai" "AIO_OPENAI_API_KEY" "perplexity" "AIO_PPLX_API_KEY" "cohere" "AIO_COHERE_API_KEY" }}
+              {{- range $key, $envName := $envMap }}
+                {{- with index $models $key }}
+                  {{- if .secretName }}
+            - name: {{ $envName }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName }}
+                  key: {{ .secretKey | default "apiKey" }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+            {{- end }}
+          {{- with .Values.server.automation.worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /app/tmp
+            {{- if eq (include "ai-optimizer.server.database.isADBS" .) "true" }}
+            - name: tns-admin
+              mountPath: /app/tns_admin
+            {{- end }}
+            {{- if and .Values.server.ociConfig .Values.server.ociConfig.fileSecretName }}
+            - name: oci-config
+              mountPath: /app/.oci
+            {{- end }}
+            - name: env-config
+              mountPath: /app/src/.env.{{ .Values.global.env }}
+              subPath: {{ include "ai-optimizer.server.envSecretKey" . }}
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq (include "ai-optimizer.server.database.isADBS" .) "true" }}
+        - name: tns-admin
+          secret:
+            secretName: {{ include "ai-optimizer.server.database.adbTnsAdminSecret" . }}
+        {{- end }}
+        {{- if and .Values.server.ociConfig .Values.server.ociConfig.fileSecretName }}
+        - name: oci-config
+          secret:
+            secretName: {{ .Values.server.ociConfig.fileSecretName | quote }}
+            optional: true
+        {{- end }}
+        - name: env-config
+          secret:
+            secretName: {{ include "ai-optimizer.server.envSecretName" . }}
+{{- end }}
