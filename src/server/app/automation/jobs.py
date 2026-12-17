@@ -366,6 +366,116 @@ async def _resolve_submission(
     return body, snapshot, spec, revision, kind
 
 
+async def enqueue_job_in_transaction(
+    conn: oracledb.AsyncConnection,
+    body: JobSubmit | None,
+    user_id: UUID,
+    roles: frozenset[str],
+    *,
+    job_id: UUID,
+    rerun_of_job_id: UUID | None = None,
+    use_current_revision: bool = False,
+) -> None:
+    """Freeze and enqueue a job in the caller's existing transaction."""
+    body, snapshot, spec, revision, kind = await _resolve_submission(
+        conn, body, user_id, roles, rerun_of_job_id, use_current_revision
+    )
+    if len(json.dumps(body.input, ensure_ascii=False).encode("utf-8")) > _MAX_JOB_INPUT_BYTES:
+        raise JobSubmissionError("Job input exceeds the 1 MB limit")
+    if len(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")) > _MAX_EXECUTION_SNAPSHOT_BYTES:
+        raise JobSubmissionError("The resolved execution snapshot exceeds the 8 MB limit")
+    if isinstance(spec, AgentDefinition):
+        if set(body.input) != {"prompt"} or not isinstance(body.input.get("prompt"), str):
+            raise JobSubmissionError("Direct agent input must be an object containing only string field 'prompt'")
+    elif isinstance(spec, (TaskDefinition, PipelineDefinition)):
+        _validate_instance(body.input, spec.input_schema, "input")
+
+    await execute_sql(
+        conn,
+        """
+        INSERT INTO aio_jobs
+            (job_id, submitted_by_user_id, target_definition_id, target_revision,
+             target_kind, status, input, execution_snapshot, rerun_of_job_id, queued)
+        VALUES
+            (:job_id, :user_id, :definition_id, :revision,
+             :kind, 'QUEUED', :input, :snapshot, :rerun_of_job_id, SYSTIMESTAMP)
+        """,
+        binds={
+            "job_id": job_id.bytes,
+            "user_id": user_id.bytes,
+            "definition_id": body.target_definition_id,
+            "revision": revision,
+            "kind": kind,
+            "input": body.input,
+            "snapshot": snapshot,
+            "rerun_of_job_id": rerun_of_job_id.bytes if rerun_of_job_id else None,
+        },
+        input_sizes=_JSON_SIZE,
+        ignored_error_codes=frozenset(),
+    )
+
+    if body.notify_states:
+        await execute_sql(
+            conn,
+            "INSERT INTO aio_job_notification_preferences (job_id, owner_user_id, notify_states) "
+            "VALUES (:job_id, :owner, :states)",
+            {"job_id": job_id.bytes, "owner": user_id.bytes, "states": list(body.notify_states)},
+            input_sizes={"states": oracledb.DB_TYPE_JSON},
+            ignored_error_codes=frozenset(),
+        )
+
+    if isinstance(spec, AgentDefinition):
+        step_specs = [("agent", body.target_definition_id, revision, body.input, True)]
+    elif isinstance(spec, TaskDefinition):
+        step_specs = [("task", body.target_definition_id, revision, body.input, True)]
+    elif isinstance(spec, PipelineDefinition):
+        inputs = _pipeline_step_inputs(spec, body.input)
+        ready = _initial_nodes(spec)
+        step_specs = [
+            (node.name, node.task.definition_id, node.task.revision, inputs[node.name], node.name in ready)
+            for node in spec.nodes
+        ]
+    else:  # pragma: no cover - _build_snapshot rejects other kinds
+        raise JobSubmissionError("Unsupported job target")
+
+    for node_name, definition_id, step_revision, step_input, ready in step_specs:
+        step_id = uuid4()
+        if ready and isinstance(spec, PipelineDefinition):
+            task_spec = TaskDefinition.model_validate(snapshot["tasks"][node_name]["spec"])
+            _validate_instance(step_input, task_spec.input_schema, f"steps.{node_name}.input")
+        await execute_sql(
+            conn,
+            """
+            INSERT INTO aio_job_steps
+                (step_id, job_id, node_name, definition_id, revision, status, input, queued)
+            VALUES
+                (:step_id, :job_id, :node_name, :definition_id, :revision,
+                 :status, :input, CASE WHEN :ready = 1 THEN SYSTIMESTAMP END)
+            """,
+            binds={
+                "step_id": step_id.bytes,
+                "job_id": job_id.bytes,
+                "node_name": node_name,
+                "definition_id": definition_id,
+                "revision": step_revision,
+                "status": "QUEUED" if ready else "WAITING",
+                "input": step_input,
+                "ready": int(ready),
+            },
+            input_sizes={"input": oracledb.DB_TYPE_JSON},
+            ignored_error_codes=frozenset(),
+        )
+        if ready:
+            await enqueue_work(conn, QueueEnvelope(job_id=job_id, step_id=step_id))
+            await record_event(conn, job_id, "STEP_QUEUED", {"node_name": node_name}, step_id=step_id)
+    await record_event(
+        conn,
+        job_id,
+        "JOB_SUBMITTED",
+        {"target_definition_id": body.target_definition_id, "target_revision": revision},
+    )
+
+
 async def submit_job(
     body: JobSubmit | None,
     user_id: UUID,
@@ -381,94 +491,14 @@ async def submit_job(
         previous_autocommit = conn.autocommit
         conn.autocommit = False
         try:
-            body, snapshot, spec, revision, kind = await _resolve_submission(
-                conn, body, user_id, roles, rerun_of_job_id, use_current_revision
-            )
-            if len(json.dumps(body.input, ensure_ascii=False).encode("utf-8")) > _MAX_JOB_INPUT_BYTES:
-                raise JobSubmissionError("Job input exceeds the 1 MB limit")
-            if len(json.dumps(snapshot, ensure_ascii=False).encode("utf-8")) > _MAX_EXECUTION_SNAPSHOT_BYTES:
-                raise JobSubmissionError("The resolved execution snapshot exceeds the 8 MB limit")
-            if isinstance(spec, AgentDefinition):
-                if set(body.input) != {"prompt"} or not isinstance(body.input.get("prompt"), str):
-                    raise JobSubmissionError(
-                        "Direct agent input must be an object containing only string field 'prompt'"
-                    )
-            elif isinstance(spec, (TaskDefinition, PipelineDefinition)):
-                _validate_instance(body.input, spec.input_schema, "input")
-
-            await execute_sql(
+            await enqueue_job_in_transaction(
                 conn,
-                """
-                INSERT INTO aio_jobs
-                    (job_id, submitted_by_user_id, target_definition_id, target_revision,
-                     target_kind, status, input, execution_snapshot, rerun_of_job_id, queued)
-                VALUES
-                    (:job_id, :user_id, :definition_id, :revision,
-                     :kind, 'QUEUED', :input, :snapshot, :rerun_of_job_id, SYSTIMESTAMP)
-                """,
-                binds={
-                    "job_id": job_id.bytes,
-                    "user_id": user_id.bytes,
-                    "definition_id": body.target_definition_id,
-                    "revision": revision,
-                    "kind": kind,
-                    "input": body.input,
-                    "snapshot": snapshot,
-                    "rerun_of_job_id": rerun_of_job_id.bytes if rerun_of_job_id else None,
-                },
-                input_sizes=_JSON_SIZE,
-                ignored_error_codes=frozenset(),
-            )
-
-            if isinstance(spec, AgentDefinition):
-                step_specs = [("agent", body.target_definition_id, revision, body.input, True)]
-            elif isinstance(spec, TaskDefinition):
-                step_specs = [("task", body.target_definition_id, revision, body.input, True)]
-            elif isinstance(spec, PipelineDefinition):
-                inputs = _pipeline_step_inputs(spec, body.input)
-                ready = _initial_nodes(spec)
-                step_specs = [
-                    (node.name, node.task.definition_id, node.task.revision, inputs[node.name], node.name in ready)
-                    for node in spec.nodes
-                ]
-            else:  # pragma: no cover - _build_snapshot rejects other kinds
-                raise JobSubmissionError("Unsupported job target")
-
-            for node_name, definition_id, step_revision, step_input, ready in step_specs:
-                step_id = uuid4()
-                if ready and isinstance(spec, PipelineDefinition):
-                    task_spec = TaskDefinition.model_validate(snapshot["tasks"][node_name]["spec"])
-                    _validate_instance(step_input, task_spec.input_schema, f"steps.{node_name}.input")
-                await execute_sql(
-                    conn,
-                    """
-                    INSERT INTO aio_job_steps
-                        (step_id, job_id, node_name, definition_id, revision, status, input, queued)
-                    VALUES
-                        (:step_id, :job_id, :node_name, :definition_id, :revision,
-                         :status, :input, CASE WHEN :ready = 1 THEN SYSTIMESTAMP END)
-                    """,
-                    binds={
-                        "step_id": step_id.bytes,
-                        "job_id": job_id.bytes,
-                        "node_name": node_name,
-                        "definition_id": definition_id,
-                        "revision": step_revision,
-                        "status": "QUEUED" if ready else "WAITING",
-                        "input": step_input,
-                        "ready": int(ready),
-                    },
-                    input_sizes={"input": oracledb.DB_TYPE_JSON},
-                    ignored_error_codes=frozenset(),
-                )
-                if ready:
-                    await enqueue_work(conn, QueueEnvelope(job_id=job_id, step_id=step_id))
-                    await record_event(conn, job_id, "STEP_QUEUED", {"node_name": node_name}, step_id=step_id)
-            await record_event(
-                conn,
-                job_id,
-                "JOB_SUBMITTED",
-                {"target_definition_id": body.target_definition_id, "target_revision": revision},
+                body,
+                user_id,
+                roles,
+                job_id=job_id,
+                rerun_of_job_id=rerun_of_job_id,
+                use_current_revision=use_current_revision,
             )
             await conn.commit()
         except BaseException:
@@ -535,6 +565,10 @@ async def worker_availability(conn: oracledb.AsyncConnection, stale_seconds: int
             SELECT COUNT(*) AS total FROM "AQ$AIO_JOB_EVALUATION_QUEUE"
              WHERE (queue = 'AIO_JOB_EVAL_EXCEPTION_QUEUE' AND msg_state = 'READY')
                 OR (queue = 'AIO_JOB_EVALUATION_QUEUE' AND msg_state = 'RETRYEXPIRED')
+            UNION ALL
+            SELECT COUNT(*) AS total FROM "AQ$AIO_SCHEDULE_TICK_QUEUE"
+             WHERE (queue = 'AIO_SCHEDULE_TICK_EXCEPTION' AND msg_state = 'READY')
+                OR (queue = 'AIO_SCHEDULE_TICK_QUEUE' AND msg_state = 'RETRYEXPIRED')
         )
         """,
         max_rows=1,

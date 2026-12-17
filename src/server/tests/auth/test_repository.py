@@ -137,7 +137,7 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     identity = ("LOGICAL_DB", "APP_SCHEMA")
     now = datetime.now(UTC)
     existing = (*repository._configured_authority(oidc_settings, identity), now, now)
-    execute = AsyncMock(side_effect=[[existing], *([None] * 29)])
+    execute = AsyncMock(side_effect=[[existing], *([None] * 37)])
     conn = SimpleNamespace(autocommit=True, commit=AsyncMock(), rollback=AsyncMock())
     expected = SimpleNamespace(auth_mode="local_users")
     monkeypatch.setattr(repository, "authority_identity", AsyncMock(return_value=identity))
@@ -155,7 +155,10 @@ async def test_bind_authority_resets_oidc_realm_to_database_authentication(monke
     assert statements[0].endswith("FOR UPDATE")
     assert "SELECT 1 FROM aio_memory_active_threads" in statements[1]
     assert "aio_memory_pending_turns" in statements[1]
-    assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 13
+    assert sum(statement.startswith("LOCK TABLE") for statement in statements) == 17
+    assert "DELETE FROM aio_notifications" in statements
+    assert "DELETE FROM aio_schedule_fires" in statements
+    assert "DELETE FROM aio_schedules" in statements
     assert "DELETE FROM aio_job_evaluations" in statements
     assert "DELETE FROM aio_jobs" in statements
     assert "DELETE FROM aio_worker_heartbeats" in statements

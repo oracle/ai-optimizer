@@ -20,7 +20,7 @@ from server.app.database.sql import execute_sql
 
 from .execution import ExecutionResult, StepExecutionError, execute_frozen_step
 from .job_schemas import QueueEnvelope
-from .queue import decode_envelope, dequeue_queue, enqueue_work, verify_work_queue
+from .queue import decode_envelope, dequeue_queue, dequeue_schedule_queue, enqueue_work, verify_work_queue
 from .schemas import PipelineDefinition, TaskDefinition
 
 LOGGER = logging.getLogger(__name__)
@@ -58,9 +58,9 @@ class AutomationWorker:
 
     async def run(self) -> None:
         pool = require_core_pool()
-        if settings.db_pool_size < self.concurrency + 3:
+        if settings.db_pool_size < self.concurrency + 4:
             raise RuntimeError(
-                "AIO_DB_POOL_SIZE must be at least automation worker concurrency + 3 "
+                "AIO_DB_POOL_SIZE must be at least automation worker concurrency + 4 "
                 "for dequeue ownership, cancellation checks, and heartbeat"
             )
         async with pool.acquire() as conn:
@@ -77,6 +77,7 @@ class AutomationWorker:
                 name=f"automation-evaluations:{self.worker_id}",
             )
         )
+        consumers.append(asyncio.create_task(self._schedule_consumer(), name=f"automation-schedules:{self.worker_id}"))
         stop = asyncio.create_task(self._stop.wait())
         tasks = [stop, heartbeat, *consumers]
         if settings.automation_local_runner_enabled:
@@ -139,6 +140,35 @@ class AutomationWorker:
             except Exception:
                 LOGGER.warning("Sandbox resource reconciliation could not complete", exc_info=True)
             await asyncio.sleep(60)
+
+    async def _schedule_consumer(self) -> None:
+        from .scheduler import process_due_schedules  # noqa: PLC0415
+
+        pool = require_core_pool()
+        while True:
+            async with pool.acquire() as conn:
+                previous_autocommit = conn.autocommit
+                conn.autocommit = False
+                try:
+                    message = await dequeue_schedule_queue(conn, self.dequeue_wait_seconds).deqone()
+                    if message is None:
+                        await conn.rollback()
+                        continue
+                    if message.payload != b"tick":
+                        LOGGER.warning("Discarding an invalid schedule wakeup")
+                        await conn.commit()
+                        continue
+                    await process_due_schedules(conn)
+                    await conn.commit()
+                except asyncio.CancelledError:
+                    await conn.rollback()
+                    raise
+                except Exception:
+                    await conn.rollback()
+                    LOGGER.exception("Schedule wakeup processing failed")
+                    await asyncio.sleep(1)
+                finally:
+                    conn.autocommit = previous_autocommit
 
     async def _consumer(self, _index: int, *, evaluation: bool = False) -> None:
         pool = require_core_pool()

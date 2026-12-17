@@ -3,19 +3,21 @@
 import asyncio
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from fastmcp import Client
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from server.app.agent_memory.lifecycle import get_agent_memory_lifecycle
 from server.app.auth.dependencies import require_admin, require_authenticated
 from server.app.auth.models import AuthContext
 from server.app.automation import jobs as job_repository
-from server.app.automation import repository
+from server.app.automation import notifications, repository, schedules
+from server.app.automation.calendar import next_fire
 from server.app.automation.job_schemas import (
     JobArtifact,
     JobDetail,
@@ -42,11 +44,20 @@ from server.app.automation.schemas import (
 from server.app.automation.validation import validate_definition
 from server.app.core.mcp import mcp
 from server.app.core.settings import settings
+from server.app.database.config import require_core_pool
+from server.app.database.sql import execute_sql
 
 auth = APIRouter(prefix="/automation")
 
 PageLimit = Annotated[int, Query(ge=1, le=200)]
 PageOffset = Annotated[int, Query(ge=0)]
+
+
+class SchedulePreview(BaseModel):
+    cron_expression: str = Field(min_length=1, max_length=255)
+    timezone: str = Field(min_length=1, max_length=128)
+    count: int = Field(default=5, ge=1, le=20)
+    after: datetime | None = None
 
 
 def _translate_repository_error(exc: Exception) -> HTTPException:
@@ -316,6 +327,109 @@ async def submit_automation_job(
         return await job_repository.submit_job(body, context.principal.user_id, context.principal.roles)
     except Exception as exc:
         raise _translate_job_error(exc) from None
+
+
+@auth.post("/schedules/preview", response_model=list[datetime])
+async def preview_automation_schedule(
+    body: SchedulePreview, context: AuthContext = Depends(require_authenticated)
+) -> list[datetime]:
+    del context
+    result = []
+    current = body.after
+    try:
+        async with require_core_pool().acquire() as conn:
+            if current is None:
+                clock = await execute_sql(conn, "SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP) FROM dual", max_rows=1)
+                if not clock:
+                    raise RuntimeError("Database clock is unavailable")
+                current = clock[0][0].replace(tzinfo=UTC)
+            for _ in range(body.count):
+                current = await next_fire(conn, body.cron_expression, body.timezone, current)
+                result.append(current)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return result
+
+
+@auth.get("/schedules", response_model=list[schedules.Schedule])
+async def list_automation_schedules(context: AuthContext = Depends(require_authenticated)) -> list[schedules.Schedule]:
+    return await schedules.list_schedules(context.principal.user_id, is_admin="admin" in context.principal.roles)
+
+
+@auth.post("/schedules", response_model=schedules.Schedule, status_code=status.HTTP_201_CREATED)
+async def create_automation_schedule(
+    body: schedules.ScheduleInput, context: AuthContext = Depends(require_authenticated)
+) -> schedules.Schedule:
+    try:
+        return await schedules.save_schedule(body, context.principal.user_id, context.principal.roles)
+    except (ValueError, job_repository.JobSubmissionError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@auth.get("/schedules/{schedule_id}", response_model=schedules.Schedule)
+async def get_automation_schedule(
+    schedule_id: UUID, context: AuthContext = Depends(require_authenticated)
+) -> schedules.Schedule:
+    try:
+        return await schedules.get_schedule(
+            schedule_id, context.principal.user_id, is_admin="admin" in context.principal.roles
+        )
+    except schedules.ScheduleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@auth.put("/schedules/{schedule_id}", response_model=schedules.Schedule)
+async def update_automation_schedule(
+    schedule_id: UUID, body: schedules.ScheduleInput, context: AuthContext = Depends(require_authenticated)
+) -> schedules.Schedule:
+    try:
+        return await schedules.save_schedule(
+            body, context.principal.user_id, context.principal.roles, schedule_id=schedule_id
+        )
+    except schedules.ScheduleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except (ValueError, job_repository.JobSubmissionError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@auth.delete("/schedules/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_automation_schedule(
+    schedule_id: UUID, context: AuthContext = Depends(require_authenticated)
+) -> Response:
+    try:
+        await schedules.delete_schedule(
+            schedule_id, context.principal.user_id, is_admin="admin" in context.principal.roles
+        )
+    except schedules.ScheduleNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@auth.get("/notifications", response_model=notifications.NotificationList)
+async def list_automation_notifications(
+    include_all: bool = False,
+    context: AuthContext = Depends(require_authenticated),
+) -> notifications.NotificationList:
+    try:
+        return await notifications.list_notifications(
+            context.principal.user_id, is_admin="admin" in context.principal.roles, include_all=include_all
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+
+
+@auth.post("/notifications/{notification_id}/read")
+async def mark_automation_notification_read(
+    notification_id: UUID,
+    context: AuthContext = Depends(require_authenticated),
+) -> dict[str, bool]:
+    try:
+        await notifications.mark_read(
+            notification_id, context.principal.user_id, is_admin="admin" in context.principal.roles
+        )
+    except notifications.NotificationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return {"read": True}
 
 
 @auth.get("/jobs", response_model=JobList)

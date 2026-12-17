@@ -15,7 +15,7 @@ from server.app.agent_memory.lifecycle import close_agent_memory, initialize_age
 from server.app.agent_memory.repository import delete_user_memory_state
 from server.app.agent_memory.schemas import DEFAULT_MEMORY_STORE_ID
 from server.app.agent_memory.service import get_agent_memory_service
-from server.app.automation import jobs, repository
+from server.app.automation import jobs, notifications, repository
 from server.app.automation import worker as worker_module
 from server.app.automation.execution import ExecutionResult, execute_frozen_step
 from server.app.automation.job_schemas import JobSubmit, QueueEnvelope
@@ -61,6 +61,7 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
     monkeypatch.setattr(repository, "require_core_pool", lambda: pool)
     monkeypatch.setattr(jobs, "require_core_pool", lambda: pool)
     monkeypatch.setattr(worker_module, "require_core_pool", lambda: pool)
+    monkeypatch.setattr(notifications, "require_core_pool", lambda: pool)
     actor = uuid4()
     created_ids: list[str] = []
     original_models = settings.model_configs
@@ -193,12 +194,39 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         created_ids.append(pipeline.definition_id)
 
         job = await jobs.submit_job(
-            JobSubmit(target_definition_id=pipeline.definition_id, input={"question": "why"}),
+            JobSubmit(
+                target_definition_id=pipeline.definition_id, input={"question": "why"}, notify_states=("SUCCEEDED",)
+            ),
             actor,
             frozenset({"member"}),
         )
         assert job.status == "QUEUED"
         assert [step.status for step in job.steps] == ["QUEUED", "WAITING"]
+        schedule_id = uuid4()
+        async with pool.acquire() as conn:
+            await execute_sql(
+                conn,
+                "INSERT INTO aio_schedules (schedule_id, owner_user_id, name, target_definition_id, target_revision, "
+                "cron_expression, timezone, input, misfire_policy, next_run_at, notify_states) "
+                "VALUES (:id, :owner, 'test', :target, 1, '* * * * *', 'UTC', :input, 'skip', SYSTIMESTAMP, :states)",
+                {
+                    "id": schedule_id.bytes,
+                    "owner": actor.bytes,
+                    "target": pipeline.definition_id,
+                    "input": {"question": "why"},
+                    "states": ["SUCCEEDED"],
+                },
+                input_sizes={"input": oracledb.DB_TYPE_JSON, "states": oracledb.DB_TYPE_JSON},
+                ignored_error_codes=frozenset(),
+            )
+            await execute_sql(
+                conn,
+                "INSERT INTO aio_schedule_fires (schedule_id, scheduled_for, job_id) "
+                "VALUES (:id, SYS_EXTRACT_UTC(SYSTIMESTAMP), :job)",
+                {"id": schedule_id.bytes, "job": job.job_id.bytes},
+                ignored_error_codes=frozenset(),
+            )
+            await conn.commit()
 
         async def execute(_snapshot, node_name, step_input):
             if node_name == "first":
@@ -228,6 +256,13 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
 
         completed = await jobs.get_job(job.job_id, actor, is_admin=False)
         assert completed.status == "SUCCEEDED"
+        notices = await notifications.list_notifications(actor)
+        assert notices.unread_count == 1 and notices.items[0].job_id == job.job_id
+        assert (await notifications.list_notifications(uuid4())).items == ()
+        with pytest.raises(notifications.NotificationNotFoundError):
+            await notifications.mark_read(notices.items[0].notification_id, uuid4())
+        await notifications.mark_read(notices.items[0].notification_id, actor)
+        assert (await notifications.list_notifications(actor)).unread_count == 0
         assert completed.output == {"result": "done"}
         assert [step.status for step in completed.steps] == ["SUCCEEDED", "SUCCEEDED"]
         assert [attempt.status for attempt in completed.attempts] == ["SUCCEEDED", "SUCCEEDED"]
@@ -518,6 +553,9 @@ async def test_pipeline_submission_and_worker_fanout_are_transactional(configure
         await close_agent_memory()
         async with pool.acquire() as conn:
             await delete_user_memory_state(conn, actor)
+            await execute_sql(
+                conn, "DELETE FROM aio_schedules WHERE owner_user_id = :user_id", {"user_id": actor.bytes}
+            )
             await execute_sql(
                 conn,
                 "DELETE FROM aio_jobs WHERE submitted_by_user_id = :user_id",

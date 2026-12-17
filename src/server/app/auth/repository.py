@@ -96,6 +96,10 @@ async def _reset_authentication_realm(
     if memory_rows:
         raise ValueError("Authentication realm reset requires all user Agent Memory data to be deleted first")
     automation_tables = (
+        "aio_notifications",
+        "aio_job_notification_preferences",
+        "aio_schedule_fires",
+        "aio_schedules",
         "aio_job_evaluations",
         "aio_guardrail_results",
         "aio_job_artifacts",

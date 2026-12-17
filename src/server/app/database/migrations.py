@@ -504,6 +504,167 @@ MIGRATIONS = (
         required_tables=frozenset({"AIO_JOB_EVALUATIONS"}),
         required_indexes=frozenset({"AIO_JOB_EVALUATIONS_JOB_IX"}),
     ),
+    SchemaMigration(
+        version=6,
+        name="automation_schedules_and_notifications",
+        statements=(
+            """
+            CREATE TABLE IF NOT EXISTS aio_schedules (
+                schedule_id RAW(16) NOT NULL,
+                owner_user_id RAW(16) NOT NULL,
+                name VARCHAR2(255) NOT NULL,
+                target_definition_id VARCHAR2(64) NOT NULL,
+                target_revision NUMBER(9) NOT NULL,
+                cron_expression VARCHAR2(255) NOT NULL,
+                timezone VARCHAR2(128) NOT NULL,
+                input JSON NOT NULL,
+                enabled BOOLEAN DEFAULT TRUE NOT NULL,
+                misfire_policy VARCHAR2(16) NOT NULL,
+                catch_up_limit NUMBER(4) DEFAULT 1 NOT NULL,
+                next_run_at TIMESTAMP(9) WITH TIME ZONE NOT NULL,
+                notify_states JSON NOT NULL,
+                last_error VARCHAR2(2000),
+                created TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                updated TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                CONSTRAINT aio_schedules_pk PRIMARY KEY (schedule_id),
+                CONSTRAINT aio_schedules_owner_fk FOREIGN KEY (owner_user_id) REFERENCES aio_users(user_id),
+                CONSTRAINT aio_schedules_target_fk FOREIGN KEY (target_definition_id, target_revision)
+                    REFERENCES aio_definition_revisions(definition_id, revision),
+                CONSTRAINT aio_schedules_misfire_ck CHECK (misfire_policy IN ('skip', 'run_once', 'catch_up')),
+                CONSTRAINT aio_schedules_catchup_ck CHECK (catch_up_limit BETWEEN 1 AND 100)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS aio_schedule_fires (
+                schedule_id RAW(16) NOT NULL,
+                scheduled_for TIMESTAMP(9) NOT NULL,
+                job_id RAW(16) NOT NULL,
+                created TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                CONSTRAINT aio_schedule_fires_pk PRIMARY KEY (schedule_id, scheduled_for),
+                CONSTRAINT aio_schedule_fires_schedule_fk FOREIGN KEY (schedule_id)
+                    REFERENCES aio_schedules(schedule_id) ON DELETE CASCADE,
+                CONSTRAINT aio_schedule_fires_job_fk FOREIGN KEY (job_id) REFERENCES aio_jobs(job_id) ON DELETE CASCADE,
+                CONSTRAINT aio_schedule_fires_job_uq UNIQUE (job_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS aio_notifications (
+                notification_id RAW(16) NOT NULL,
+                owner_user_id RAW(16) NOT NULL,
+                job_id RAW(16) NOT NULL,
+                event_type VARCHAR2(16) NOT NULL,
+                created TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                read_at TIMESTAMP(9) WITH TIME ZONE,
+                CONSTRAINT aio_notifications_pk PRIMARY KEY (notification_id),
+                CONSTRAINT aio_notifications_owner_fk FOREIGN KEY (owner_user_id) REFERENCES aio_users(user_id),
+                CONSTRAINT aio_notifications_job_fk FOREIGN KEY (job_id) REFERENCES aio_jobs(job_id) ON DELETE CASCADE,
+                CONSTRAINT aio_notifications_event_ck CHECK (event_type IN ('SUCCEEDED', 'FAILED', 'CANCELLED')),
+                CONSTRAINT aio_notifications_job_event_uq UNIQUE (job_id, event_type)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS aio_job_notification_preferences (
+                job_id RAW(16) NOT NULL,
+                owner_user_id RAW(16) NOT NULL,
+                notify_states JSON NOT NULL,
+                CONSTRAINT aio_job_notify_pref_pk PRIMARY KEY (job_id),
+                CONSTRAINT aio_job_notify_pref_job_fk FOREIGN KEY (job_id)
+                    REFERENCES aio_jobs(job_id) ON DELETE CASCADE,
+                CONSTRAINT aio_job_notify_pref_owner_fk FOREIGN KEY (owner_user_id) REFERENCES aio_users(user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS aio_notification_delivery_attempts (
+                attempt_id RAW(16) NOT NULL,
+                notification_id RAW(16) NOT NULL,
+                channel VARCHAR2(32) NOT NULL,
+                status VARCHAR2(16) NOT NULL,
+                attempted_at TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                CONSTRAINT aio_notify_attempt_pk PRIMARY KEY (attempt_id),
+                CONSTRAINT aio_notify_attempt_notification_fk FOREIGN KEY (notification_id)
+                    REFERENCES aio_notifications(notification_id) ON DELETE CASCADE,
+                CONSTRAINT aio_notify_attempt_status_ck CHECK (status IN ('DELIVERED', 'FAILED'))
+            )
+            """,
+            """
+            CREATE OR REPLACE TRIGGER aio_notify_in_app_delivery
+            AFTER INSERT ON aio_notifications
+            FOR EACH ROW
+            BEGIN
+                INSERT INTO aio_notification_delivery_attempts
+                    (attempt_id, notification_id, channel, status)
+                VALUES (SYS_GUID(), :NEW.notification_id, 'in_app', 'DELIVERED');
+            END;
+            """,
+            """
+            CREATE OR REPLACE TRIGGER aio_job_notify_terminal
+            AFTER UPDATE OF status ON aio_jobs
+            FOR EACH ROW
+            BEGIN
+                IF :NEW.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND :OLD.status <> :NEW.status THEN
+                    INSERT INTO aio_notifications (notification_id, owner_user_id, job_id, event_type)
+                    SELECT SYS_GUID(), :NEW.submitted_by_user_id, :NEW.job_id, :NEW.status
+                      FROM dual
+                     WHERE EXISTS (
+                         SELECT 1 FROM aio_job_notification_preferences p,
+                             JSON_TABLE(p.notify_states, '$[*]' COLUMNS (event_state VARCHAR2(16) PATH '$')) states
+                          WHERE p.job_id = :NEW.job_id AND states.event_state = :NEW.status
+                     );
+                END IF;
+            END;
+            """,
+            "CREATE INDEX IF NOT EXISTS aio_schedules_due_ix ON aio_schedules (enabled, next_run_at)",
+            "CREATE INDEX IF NOT EXISTS aio_schedules_owner_ix ON aio_schedules (owner_user_id, created)",
+            "CREATE INDEX IF NOT EXISTS aio_notifications_owner_ix "
+            "ON aio_notifications (owner_user_id, read_at, created)",
+            """
+            DECLARE
+                job_count PLS_INTEGER;
+            BEGIN
+                SELECT COUNT(*) INTO job_count FROM user_scheduler_jobs WHERE job_name = 'AIO_SCHEDULE_TICK';
+                IF job_count = 0 THEN
+                    DBMS_SCHEDULER.CREATE_JOB(
+                        job_name => 'AIO_SCHEDULE_TICK',
+                        job_type => 'PLSQL_BLOCK',
+                        job_action => q'~
+                            DECLARE
+                                due_count PLS_INTEGER;
+                                options DBMS_AQ.ENQUEUE_OPTIONS_T;
+                                properties DBMS_AQ.MESSAGE_PROPERTIES_T;
+                                message_id RAW(16);
+                            BEGIN
+                                SELECT COUNT(*) INTO due_count FROM aio_schedules
+                                 WHERE enabled = TRUE AND next_run_at <= SYSTIMESTAMP;
+                                IF due_count > 0 THEN
+                                    options.visibility := DBMS_AQ.ON_COMMIT;
+                                    properties.exception_queue := SYS_CONTEXT('USERENV','CURRENT_SCHEMA')
+                                        || '.AIO_SCHEDULE_TICK_EXCEPTION';
+                                    DBMS_AQ.ENQUEUE(queue_name => 'AIO_SCHEDULE_TICK_QUEUE', enqueue_options => options,
+                                        message_properties => properties, payload => UTL_RAW.CAST_TO_RAW('tick'),
+                                        msgid => message_id);
+                                    COMMIT;
+                                END IF;
+                            END;~',
+                        start_date => SYSTIMESTAMP,
+                        repeat_interval => 'FREQ=MINUTELY;INTERVAL=1;BYSECOND=0',
+                        enabled => TRUE,
+                        auto_drop => FALSE
+                    );
+                END IF;
+            END;
+            """,
+        ),
+        required_tables=frozenset(
+            {
+                "AIO_SCHEDULES",
+                "AIO_SCHEDULE_FIRES",
+                "AIO_NOTIFICATIONS",
+                "AIO_JOB_NOTIFICATION_PREFERENCES",
+                "AIO_NOTIFICATION_DELIVERY_ATTEMPTS",
+            }
+        ),
+        required_indexes=frozenset({"AIO_SCHEDULES_DUE_IX", "AIO_SCHEDULES_OWNER_IX", "AIO_NOTIFICATIONS_OWNER_IX"}),
+    ),
 )
 
 

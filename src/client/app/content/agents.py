@@ -2,14 +2,16 @@
 
 import json
 import re
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import streamlit as st
 from streamlit import session_state as state
 
 from client.app.core import helpers
-from client.app.core.api import api_get, api_post, api_put
+from client.app.core.api import api_delete, api_get, api_post, api_put
 from client.app.core.auth import is_admin, locked_notice
 
 DEFINITION_KINDS = (
@@ -784,6 +786,7 @@ def _render_job_submit() -> None:
     selected = next(item for item in definitions if item["definition_id"] == target)
     default_input = {"prompt": ""} if selected["kind"] == "agent" else {}
     raw_input = st.text_area("Input (JSON)", value=_json_text(default_input), height=220)
+    notify_states = st.multiselect("Notify when this job", ("SUCCEEDED", "FAILED", "CANCELLED"))
     if st.button("Submit Job", type="primary"):
         try:
             job_input = _parse_json_object(raw_input, "Job input")
@@ -793,6 +796,7 @@ def _render_job_submit() -> None:
                     "target_definition_id": target,
                     "target_revision": selected["current_revision"],
                     "input": job_input,
+                    "notify_states": notify_states,
                 },
             )
         except ValueError as exc:
@@ -859,7 +863,7 @@ def _render_job_history() -> None:
     _render_job_detail(job_id)
 
 
-def _render_job_detail(job_id: str) -> None:
+def _render_job_detail(job_id: str, *, key_suffix: str = "") -> None:
     try:
         detail = api_get(f"automation/jobs/{job_id}")
         events = api_get(f"automation/jobs/{job_id}/events")
@@ -870,7 +874,9 @@ def _render_job_detail(job_id: str) -> None:
     st.subheader(f"{detail['target_kind'].title()} job · {detail['status']}")
     st.json({"input": detail["input"], "output": detail.get("output"), "error": detail.get("error")})
     action_one, action_two, action_three = st.columns(3)
-    if detail["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"} and action_one.button("Cancel"):
+    if detail["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"} and action_one.button(
+        "Cancel", key=f"cancel-job{key_suffix}"
+    ):
         try:
             api_post(f"automation/jobs/{job_id}/cancel")
         except httpx.HTTPStatusError as exc:
@@ -878,8 +884,8 @@ def _render_job_detail(job_id: str) -> None:
         else:
             state.pop("automation_jobs", None)
             st.rerun()
-    rerun_pinned = action_two.button("Rerun saved revision")
-    rerun_current = action_three.button("Rerun current revision")
+    rerun_pinned = action_two.button("Rerun saved revision", key=f"rerun-pinned{key_suffix}")
+    rerun_current = action_three.button("Rerun current revision", key=f"rerun-current{key_suffix}")
     if rerun_pinned or rerun_current:
         try:
             rerun = api_post(f"automation/jobs/{job_id}/rerun", params={"use_current_revision": rerun_current})
@@ -903,16 +909,134 @@ def _render_job_detail(job_id: str) -> None:
         st.dataframe(artifacts, width="stretch", hide_index=True)
 
 
+def _render_notifications(result: dict[str, Any]) -> None:
+    if st.button("Refresh notifications"):
+        st.rerun()
+    items = result.get("items", [])
+    if not items:
+        st.info("No notifications.")
+        return
+    for item in items:
+        with st.container(border=True):
+            st.write(f"Job {item['event_type'].lower()} · {item['created']}")
+            if st.button("View job", key=f"view-notification-{item['notification_id']}"):
+                state.automation_notification_job = item["job_id"]
+            if item.get("read_at") is None and st.button(
+                "Mark read", key=f"read-notification-{item['notification_id']}"
+            ):
+                api_post(f"automation/notifications/{item['notification_id']}/read")
+                st.rerun()
+    if state.get("automation_notification_job"):
+        _render_job_detail(state.automation_notification_job, key_suffix="-notification")
+
+
+def _render_schedules() -> None:  # noqa: PLR0915
+    try:
+        definitions = _load_definitions()
+        existing = api_get("automation/schedules")
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load schedules"), icon="🚨")
+        return
+    target_options, target_labels = _job_targets(definitions)
+    if not target_options:
+        st.info("Create an enabled agent, task, or pipeline to schedule.")
+        return
+    labels = {item["schedule_id"]: item["name"] for item in existing}
+    selected = st.selectbox("Schedule", [None, *labels], format_func=lambda key: labels[key] if key else "New schedule")
+    current = next((item for item in existing if item["schedule_id"] == selected), {})
+    name = st.text_input("Schedule name", value=current.get("name", ""))
+    target_default = current.get("target_definition_id")
+    target = st.selectbox(
+        "Scheduled target",
+        target_options,
+        index=target_options.index(target_default) if target_default in target_options else 0,
+        format_func=lambda key: target_labels[key],
+    )
+    selected_definition = next(item for item in definitions if item["definition_id"] == target)
+    cron = st.text_input("Cron expression", value=current.get("cron_expression", "0 9 * * *"))
+    timezone = st.text_input("IANA timezone", value=current.get("timezone", "UTC"))
+    raw_input = st.text_area("Scheduled input (JSON)", value=_json_text(current.get("input", {})), height=150)
+    policies = ("skip", "run_once", "catch_up")
+    policy = st.selectbox("Missed runs", policies, index=policies.index(current.get("misfire_policy", "skip")))
+    catch_up_limit = st.number_input(
+        "Maximum catch-up runs", min_value=1, max_value=100, value=int(current.get("catch_up_limit", 1))
+    )
+    states = st.multiselect(
+        "Notify when the job", ("SUCCEEDED", "FAILED", "CANCELLED"), default=current.get("notify_states", [])
+    )
+    enabled = st.checkbox("Schedule enabled", value=current.get("enabled", True))
+    if current.get("next_run_at"):
+        try:
+            next_run = datetime.fromisoformat(current["next_run_at"].replace("Z", "+00:00")).astimezone(
+                ZoneInfo(current["timezone"])
+            )
+            st.caption(f"Next run: {next_run.isoformat()} ({current['timezone']})")
+        except (ValueError, KeyError):
+            st.caption(f"Next run: {current['next_run_at']}")
+    if current.get("last_error"):
+        st.warning(current["last_error"])
+    preview, save, delete = st.columns(3)
+    if preview.button("Preview runs"):
+        try:
+            st.json(api_post("automation/schedules/preview", json={"cron_expression": cron, "timezone": timezone}))
+        except httpx.HTTPError as exc:
+            st.error(helpers.format_error(exc, context="Could not preview schedule"))
+    if save.button("Save schedule", type="primary"):
+        try:
+            revision = (
+                current.get("target_revision") if target == target_default else selected_definition["current_revision"]
+            )
+            body = {
+                "name": name,
+                "target_definition_id": target,
+                "target_revision": revision,
+                "cron_expression": cron,
+                "timezone": timezone,
+                "input": _parse_json_object(raw_input, "Scheduled input"),
+                "enabled": enabled,
+                "misfire_policy": policy,
+                "catch_up_limit": catch_up_limit,
+                "notify_states": states,
+            }
+            if selected:
+                api_put(f"automation/schedules/{selected}", json=body)
+            else:
+                api_post("automation/schedules", json=body)
+        except (ValueError, httpx.HTTPError) as exc:
+            st.error(str(exc))
+        else:
+            st.rerun()
+    if selected and delete.button("Delete schedule"):
+        try:
+            api_delete(f"automation/schedules/{selected}")
+        except httpx.HTTPError as exc:
+            st.error(helpers.format_error(exc, context="Could not delete schedule"))
+        else:
+            st.rerun()
+
+
 def main() -> None:
     st.title("Agents")
     st.caption("Create versioned automation definitions, submit durable work, and inspect execution history.")
-    definitions_tab, submit_tab, jobs_tab = st.tabs(["Definitions", "Submit Job", "Job History"])
+    try:
+        notification_list = api_get("automation/notifications")
+    except httpx.HTTPError:
+        notification_list = {"items": [], "unread_count": 0}
+    count = notification_list.get("unread_count", 0)
+    notification_label = f"Notifications ({count})" if count else "Notifications"
+    definitions_tab, submit_tab, jobs_tab, schedules_tab, notifications_tab = st.tabs(
+        ["Definitions", "Submit Job", "Job History", "Schedules", notification_label]
+    )
     with definitions_tab:
         _render_definitions()
     with submit_tab:
         _render_job_submit()
     with jobs_tab:
         _render_job_history()
+    with schedules_tab:
+        _render_schedules()
+    with notifications_tab:
+        _render_notifications(notification_list)
 
 
 if __name__ == "__main__":

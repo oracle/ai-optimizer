@@ -17,6 +17,7 @@ class JobSubmit(StrictModel):
     target_definition_id: str = Field(min_length=1, max_length=64)
     target_revision: int | None = Field(default=None, gt=0)
     input: dict[str, Any] = Field(default_factory=dict)
+    notify_states: tuple[Literal["SUCCEEDED", "FAILED", "CANCELLED"], ...] = ()
 
 
 class QueueEnvelope(StrictModel):

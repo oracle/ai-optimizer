@@ -63,6 +63,8 @@ data:
         SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
         UNION ALL
         SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
+        UNION ALL
+        SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION' FROM dual
       ) LOOP
       l_queue := '"$AIO_DB_USERNAME".' || q.queue_name;
       SELECT COUNT(*) INTO l_count

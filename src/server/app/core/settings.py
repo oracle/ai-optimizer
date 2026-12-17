@@ -71,7 +71,7 @@ class Settings(SettingsBase, BaseSettings):
     db_dsn: Optional[str] = Field(default=None, exclude=True)
     db_wallet_password: Optional[SecretStr] = Field(default=None, exclude=True)
     db_wallet_location: Optional[str] = Field(default=None, exclude=True)
-    db_pool_size: int = Field(default=5, ge=1, exclude=True)
+    db_pool_size: int = Field(default=6, ge=1, exclude=True)
 
     automation_worker_concurrency: int = Field(default=2, ge=1, le=64, exclude=True)
     automation_dequeue_wait_seconds: int = Field(default=5, ge=1, le=60, exclude=True)

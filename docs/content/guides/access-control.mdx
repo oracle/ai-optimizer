@@ -9,7 +9,7 @@ sidebar_position: 10
 
 AI Optimizer supports Oracle AI Database and OIDC authentication. Each deployment starts with an administrator identity.
 
-Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, automation jobs, schedules and notifications, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, automation definitions, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
 Complete an authentication-authority rollout before admitting traffic. A Server replica whose configured authority differs from the persisted authority remains unready and does not accept authentication.
 

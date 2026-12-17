@@ -73,6 +73,7 @@ def _write_startup_scripts(temp_dir: Path) -> None:
 
     alter session set container=FREEPDB1;
     CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 512M;
+    ALTER DATABASE DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' AUTOEXTEND ON NEXT 64M MAXSIZE 2G;
     CREATE USER IF NOT EXISTS "{TEST_DB_CONFIG["db_username"]}" IDENTIFIED BY {TEST_DB_CONFIG["db_password"]}
         DEFAULT TABLESPACE "USERS"
         TEMPORARY TABLESPACE "TEMP";
@@ -108,6 +109,8 @@ def _write_startup_scripts(temp_dir: Path) -> None:
         SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
         UNION ALL
         SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
+        UNION ALL
+        SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION' FROM dual
       ) LOOP
         l_queue := '"{TEST_DB_CONFIG["db_username"]}".' || q.queue_name;
         SELECT COUNT(*) INTO l_count
@@ -161,12 +164,23 @@ def _wait_for_ready(container, timeout: int = 300) -> None:
         logs = container.logs(tail=200).decode("utf-8", errors="ignore")
         if READY_LOG_MARKER in logs:
             try:
-                with oracledb.connect(
-                    user=TEST_DB_CONFIG["db_username"],
-                    password=TEST_DB_CONFIG["db_password"],
-                    dsn=TEST_DB_CONFIG["db_dsn"],
+                with (
+                    oracledb.connect(
+                        user=TEST_DB_CONFIG["db_username"],
+                        password=TEST_DB_CONFIG["db_password"],
+                        dsn=TEST_DB_CONFIG["db_dsn"],
+                    ) as connection,
+                    connection.cursor() as cursor,
                 ):
-                    return
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM user_queues WHERE name IN "
+                        "('AIO_JOB_WORK_QUEUE','AIO_JOB_WORK_EXCEPTION_QUEUE',"
+                        "'AIO_JOB_EVALUATION_QUEUE','AIO_JOB_EVAL_EXCEPTION_QUEUE',"
+                        "'AIO_SCHEDULE_TICK_QUEUE','AIO_SCHEDULE_TICK_EXCEPTION') "
+                        "AND TRIM(dequeue_enabled) = 'YES'"
+                    )
+                    if cursor.fetchone()[0] == 6:
+                        return
             except oracledb.Error as exc:
                 last_error = exc
         time.sleep(5)

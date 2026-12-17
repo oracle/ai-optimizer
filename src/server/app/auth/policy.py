@@ -80,6 +80,14 @@ _MEMBER_ENDPOINTS = {
     "stream_automation_job_events",
     "list_automation_job_artifacts",
     "get_automation_artifact",
+    "list_automation_notifications",
+    "mark_automation_notification_read",
+    "preview_automation_schedule",
+    "list_automation_schedules",
+    "create_automation_schedule",
+    "get_automation_schedule",
+    "update_automation_schedule",
+    "delete_automation_schedule",
 }
 
 _ADMIN_ENDPOINTS = {

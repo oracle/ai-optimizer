@@ -34,7 +34,7 @@ Server startup requires complete database settings, a successful connection, and
 
 AI Optimizer Server uses [Oracle Agent Memory](https://www.oracle.com/uk/database/ai-agent-memory/) to save conversations and reusable memory in the application database. When AI Optimizer Server starts, it creates or updates the required database objects automatically.
 
-The Oracle AI Database user configured for AI Optimizer needs the [database privileges](#database-user) described in this guide. Grant `CREATE JOB` to this user so Oracle Agent Memory can schedule cleanup.
+The Oracle AI Database user configured for AI Optimizer needs the [database privileges](#database-user) described in this guide. Grant `CREATE JOB` to this user so Oracle Agent Memory can schedule cleanup and automation can schedule jobs.
 
 AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. To use semantic search, an administrator can create a [vector-backed memory store](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/api/stores.html) and select an enabled embedding model. Vector-backed memory stores require Oracle AI Vector Search.
 
@@ -193,6 +193,19 @@ BEGIN
     DBMS_AQADM.START_QUEUE(
         queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_EVALUATION_QUEUE'
     );
+    DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE',
+        queue_payload_type => 'RAW',
+        multiple_consumers => FALSE,
+        max_retries => 3
+    );
+    DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE',
+        exception_queue_name => 'AIO_SCHEDULE_TICK_EXCEPTION'
+    );
+    DBMS_AQADM.START_QUEUE(
+        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE'
+    );
 END;
 /
 EXIT;
@@ -204,7 +217,7 @@ Creating multiple users in the same database allows developers to separate their
 
 :::
 
-Each transactional event queue allocates its own partitioned storage. Allow at least 128 MB beyond the space required by the application tables, indexes, Agent Memory, and vector stores. Server startup reports an automation TXEventQ capability error when a queue is missing, stopped, or unavailable to the application identity.
+Each transactional event queue allocates its own partitioned storage. Provision and monitor tablespace for all three queues as well as the application tables, indexes, Agent Memory, and vector stores. Server startup reports an automation TXEventQ capability error when a queue is missing, stopped, or unavailable to the application identity.
 
 ### Automation Transactional Event Queue
 
@@ -224,6 +237,8 @@ BEGIN
         SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
         UNION ALL
         SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
+        UNION ALL
+        SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION' FROM dual
     ) LOOP
     l_queue := DBMS_ASSERT.ENQUOTE_NAME(c_owner, FALSE) || '.' || q.queue_name;
     SELECT COUNT(*) INTO l_count

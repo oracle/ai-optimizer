@@ -117,4 +117,12 @@ Members see and operate only their own jobs. Administrators can inspect all job 
 
 The Helm chart runs the worker as a separate Deployment by default. Configure its replica and slot counts under `server.automation.worker`. Worker heartbeats let the Job History tab distinguish durable queued work from a currently unavailable worker pool. The same status reports messages that Oracle has marked retry-expired or routed to the exception queue, so an operator can investigate them instead of silently losing work.
 
+## Schedules and notifications
+
+The **Schedules** tab lets a signed-in user select an enabled agent, task, or pipeline revision, provide its input, and specify a five-field numeric cron expression and an IANA timezone. The expression supports numeric lists, ranges, wildcards, and steps. When both the day-of-month and day-of-week fields are restricted, either may match. Preview runs before saving; the next-run time is displayed in the schedule's timezone.
+
+Oracle Scheduler evaluates the calendar and emits a TXEventQ wakeup for due schedules. Workers claim schedules with database row locks and create the job, fire record, and queue message in one transaction. A disabled owner pauses the schedule. Choose **skip** to skip missed occurrences outside the one-minute grace period, **run_once** to submit one job after downtime, or **catch_up** to submit up to the configured bound and skip any older remaining occurrences. For daylight-saving changes, the Scheduler's calendar evaluation skips a nonexistent local minute and can produce both occurrences of a repeated local minute.
+
+Select the terminal states that should generate in-app notifications when submitting a job or saving a schedule. The **Notifications** tab shows unread counts and links to job results. Notifications are stored in Oracle with the job outcome and remain available after restarts. Members see their own schedules, jobs, and notifications; administrators can operate all schedules and jobs.
+
 Definitions store identities, exact revisions, schema hashes, and named secret references. They do not contain resolved model keys, database passwords, OCI credentials, or bearer tokens.

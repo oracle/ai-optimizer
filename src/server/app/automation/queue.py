@@ -14,6 +14,8 @@ WORK_QUEUE = "AIO_JOB_WORK_QUEUE"
 EXCEPTION_QUEUE = "AIO_JOB_WORK_EXCEPTION_QUEUE"
 EVALUATION_QUEUE = "AIO_JOB_EVALUATION_QUEUE"
 EVALUATION_EXCEPTION_QUEUE = "AIO_JOB_EVAL_EXCEPTION_QUEUE"
+SCHEDULE_QUEUE = "AIO_SCHEDULE_TICK_QUEUE"
+SCHEDULE_EXCEPTION_QUEUE = "AIO_SCHEDULE_TICK_EXCEPTION"
 
 
 class WorkQueueUnavailable(RuntimeError):
@@ -27,17 +29,30 @@ async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
         """
         SELECT name, queue_type, enqueue_enabled, dequeue_enabled
           FROM user_queues
-         WHERE name IN (:work_queue, :exception_queue, :evaluation_queue, :evaluation_exception_queue)
+         WHERE name IN (:work_queue, :exception_queue, :evaluation_queue, :evaluation_exception_queue,
+                        :schedule_queue, :schedule_exception_queue)
         """,
         binds={
             "work_queue": WORK_QUEUE,
             "exception_queue": EXCEPTION_QUEUE,
             "evaluation_queue": EVALUATION_QUEUE,
             "evaluation_exception_queue": EVALUATION_EXCEPTION_QUEUE,
+            "schedule_queue": SCHEDULE_QUEUE,
+            "schedule_exception_queue": SCHEDULE_EXCEPTION_QUEUE,
         },
     )
     queues = {str(row[0]).upper(): row for row in rows or []}
-    missing = sorted({WORK_QUEUE, EXCEPTION_QUEUE, EVALUATION_QUEUE, EVALUATION_EXCEPTION_QUEUE} - set(queues))
+    missing = sorted(
+        {
+            WORK_QUEUE,
+            EXCEPTION_QUEUE,
+            EVALUATION_QUEUE,
+            EVALUATION_EXCEPTION_QUEUE,
+            SCHEDULE_QUEUE,
+            SCHEDULE_EXCEPTION_QUEUE,
+        }
+        - set(queues)
+    )
     if missing:
         raise WorkQueueUnavailable("Automation TXEventQ bootstrap is incomplete; missing " + ", ".join(missing))
     work = queues[WORK_QUEUE]
@@ -56,6 +71,19 @@ async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
     exception = queues[EVALUATION_EXCEPTION_QUEUE]
     if str(exception[1]).upper() != "EXCEPTION_QUEUE" or str(exception[3]).strip().upper() != "YES":
         raise WorkQueueUnavailable(f"{EVALUATION_EXCEPTION_QUEUE} must be an enabled exception queue")
+    schedule = queues[SCHEDULE_QUEUE]
+    if str(schedule[1]).upper() != "NORMAL_QUEUE" or any(
+        str(value).strip().upper() != "YES" for value in schedule[2:4]
+    ):
+        raise WorkQueueUnavailable(f"{SCHEDULE_QUEUE} must be started for enqueue and dequeue")
+    exception = queues[SCHEDULE_EXCEPTION_QUEUE]
+    if str(exception[1]).upper() != "EXCEPTION_QUEUE" or str(exception[3]).strip().upper() != "YES":
+        raise WorkQueueUnavailable(f"{SCHEDULE_EXCEPTION_QUEUE} must be an enabled exception queue")
+    scheduler = await execute_sql(
+        conn, "SELECT enabled FROM user_scheduler_jobs WHERE job_name='AIO_SCHEDULE_TICK'", max_rows=1
+    )
+    if not scheduler or str(scheduler[0][0]).upper() != "TRUE":
+        raise WorkQueueUnavailable("The AIO_SCHEDULE_TICK Oracle Scheduler job must be enabled")
     try:
         await execute_sql(
             conn,
@@ -111,6 +139,13 @@ def dequeue_queue(
 ) -> oracledb.AsyncQueue:
     """Return a competing-consumer queue configured for transactional ownership."""
     queue = cast(oracledb.AsyncQueue, conn.queue(EVALUATION_QUEUE if evaluation else WORK_QUEUE))
+    queue.deqoptions.visibility = oracledb.DEQ_ON_COMMIT
+    queue.deqoptions.wait = wait_seconds
+    return queue
+
+
+def dequeue_schedule_queue(conn: oracledb.AsyncConnection, wait_seconds: int) -> oracledb.AsyncQueue:
+    queue = cast(oracledb.AsyncQueue, conn.queue(SCHEDULE_QUEUE))
     queue.deqoptions.visibility = oracledb.DEQ_ON_COMMIT
     queue.deqoptions.wait = wait_seconds
     return queue

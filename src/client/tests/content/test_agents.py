@@ -219,7 +219,7 @@ def test_member_page_is_read_only():
     streamlit = MagicMock()
     streamlit.columns.return_value = [MagicMock(), MagicMock()]
     streamlit.selectbox.side_effect = ["agent", definition_id]
-    streamlit.tabs.side_effect = [make_mock_tabs(3), make_mock_tabs(2)]
+    streamlit.tabs.side_effect = [make_mock_tabs(5), make_mock_tabs(2)]
     with (
         patch(f"{MODULE}.state", page_state),
         patch(f"{MODULE}.st", streamlit),
@@ -232,6 +232,9 @@ def test_member_page_is_read_only():
         patch(f"{MODULE}._render_history"),
         patch(f"{MODULE}._render_job_submit"),
         patch(f"{MODULE}._render_job_history"),
+        patch(f"{MODULE}._render_schedules"),
+        patch(f"{MODULE}._render_notifications"),
+        patch(f"{MODULE}.api_get", return_value={"items": [], "unread_count": 0}),
         patch(f"{MODULE}.locked_notice") as notice,
     ):
         main()
