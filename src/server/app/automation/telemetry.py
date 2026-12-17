@@ -5,8 +5,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from functools import wraps
 from time import monotonic
-from types import CoroutineType
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, Coroutine, ParamSpec, TypeVar
 
 try:
     from opentelemetry import trace
@@ -18,10 +17,10 @@ P = ParamSpec("P")
 T = TypeVar("T")
 
 
-def operation(name: str) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, CoroutineType[Any, Any, T]]]:
+def operation(name: str) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, Coroutine[Any, Any, T]]]:
     """Measure an operation without capturing arguments, return values, or exception text."""
 
-    def decorate(func: Callable[P, Awaitable[T]]) -> Callable[P, CoroutineType[Any, Any, T]]:
+    def decorate(func: Callable[P, Awaitable[T]]) -> Callable[P, Coroutine[Any, Any, T]]:
         @wraps(func)
         async def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
             started = monotonic()
