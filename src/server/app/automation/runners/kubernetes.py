@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from server.app.automation.telemetry import operation
+
 from ..schemas import ExecutionLimits
 from .base import RunnerError, RunnerOutputLimit, RunnerRequest, RunnerResult, log_sink, validate_request
 
@@ -155,6 +157,7 @@ class KubernetesRunner:
             },
         }
 
+    @operation("runner.kubernetes.create")
     async def create(self, request: RunnerRequest) -> str:
         validate_request(request, self.maxima)
         if request.profile.runner != "kubernetes" or request.profile.secret_references:

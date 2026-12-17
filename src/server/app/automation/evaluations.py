@@ -5,12 +5,14 @@ import re
 
 from jsonschema import Draft202012Validator
 
+from server.app.automation.telemetry import operation
 from server.app.models.judge import parse_judge_json
 
 from .execution import _invoke_model
 from .schemas import ModelBinding
 
 
+@operation("evaluation.execute")
 async def evaluate(metrics: list[dict], task_input: dict, output: dict) -> list[dict]:
     results = []
     for metric in metrics:

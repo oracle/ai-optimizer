@@ -14,6 +14,7 @@ import oracledb
 from jsonschema import Draft202012Validator
 
 from server.app.automation import jobs
+from server.app.automation.telemetry import operation, queue_delay
 from server.app.core.settings import settings
 from server.app.database.config import require_core_pool
 from server.app.database.sql import execute_sql
@@ -137,8 +138,8 @@ class AutomationWorker:
             try:
                 async with require_core_pool().acquire() as conn:
                     await runner.reconcile(conn)
-            except Exception:
-                LOGGER.warning("Sandbox resource reconciliation could not complete", exc_info=True)
+            except Exception as exc:
+                LOGGER.warning("Sandbox resource reconciliation failed category=%s", type(exc).__name__)
             await asyncio.sleep(60)
 
     async def _schedule_consumer(self) -> None:
@@ -163,9 +164,9 @@ class AutomationWorker:
                 except asyncio.CancelledError:
                     await conn.rollback()
                     raise
-                except Exception:
+                except Exception as exc:
                     await conn.rollback()
-                    LOGGER.exception("Schedule wakeup processing failed")
+                    LOGGER.warning("Schedule wakeup processing failed category=%s", type(exc).__name__)
                     await asyncio.sleep(1)
                 finally:
                     conn.autocommit = previous_autocommit
@@ -188,22 +189,23 @@ class AutomationWorker:
                         envelope = decode_envelope(payload)
                         if (envelope.evaluation_id is not None) != evaluation:
                             raise ValueError("Message was sent to the wrong automation queue")
-                    except Exception:
-                        LOGGER.exception("Discarding an invalid automation queue envelope")
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "Discarding an invalid automation queue envelope category=%s", type(exc).__name__
+                        )
                         await conn.commit()
                         continue
                     await self.process_message(conn, envelope, bytes(message.msgid))
                 except asyncio.CancelledError:
                     await conn.rollback()
                     raise
-                except Exception:
-                    LOGGER.exception(
-                        "Automation work failed before its terminal transaction; rolling back for redelivery"
-                    )
+                except Exception as exc:
+                    LOGGER.warning("Automation work rolled back for redelivery category=%s", type(exc).__name__)
                     await conn.rollback()
                 finally:
                     conn.autocommit = previous_autocommit
 
+    @operation("attempt.process")
     async def process_message(
         self,
         dequeue_conn: oracledb.AsyncConnection,
@@ -235,7 +237,9 @@ class AutomationWorker:
                     """
                     SELECT j.status, j.cancel_requested, JSON_SERIALIZE(j.execution_snapshot RETURNING CLOB),
                            u.status, u.role, s.status, s.node_name,
-                           JSON_SERIALIZE(s.input RETURNING CLOB), s.attempt_count
+                           JSON_SERIALIZE(s.input RETURNING CLOB), s.attempt_count,
+                           (CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS DATE) -
+                            CAST(SYS_EXTRACT_UTC(s.queued) AS DATE)) * 86400
                       FROM aio_jobs j
                       JOIN aio_job_steps s ON s.job_id = j.job_id
                       JOIN aio_users u ON u.user_id = j.submitted_by_user_id
@@ -258,6 +262,7 @@ class AutomationWorker:
                     node_name,
                     step_input,
                     count,
+                    delay_seconds,
                 ) = rows[0]
                 if cancel_requested or job_status in {"CANCELLED", "FAILED", "SUCCEEDED"}:
                     if step_status not in {"SUCCEEDED", "FAILED", "CANCELLED"}:
@@ -332,6 +337,8 @@ class AutomationWorker:
                     return None
 
                 attempt_number = int(count) + 1
+                if delay_seconds is not None:
+                    queue_delay(float(delay_seconds))
                 attempt_id = uuid4()
                 await execute_sql(
                     conn,

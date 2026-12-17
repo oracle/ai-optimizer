@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import oracledb
 
+from server.app.automation.telemetry import operation
 from server.app.database.sql import execute_sql
 
 from .calendar import next_fire
@@ -18,6 +19,7 @@ _MAX_DUE_PER_TICK = 50
 _MISFIRE_GRACE = timedelta(seconds=60)
 
 
+@operation("schedule.process")
 async def process_due_schedules(conn: oracledb.AsyncConnection, *, now: datetime | None = None) -> int:
     """Claim due schedules; the caller commits jobs, schedule updates, and the wakeup together."""
     if now is None:

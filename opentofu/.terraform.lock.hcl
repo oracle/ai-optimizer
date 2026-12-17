@@ -2,11 +2,11 @@
 # Manual edits may be lost in future updates.
 
 provider "local.project/ai-optimizer/oci" {
-  version     = "9.0.0-patched.1"
-  constraints = "9.0.0-patched.1"
+  version     = "10.0.0-patched.1"
+  constraints = "10.0.0-patched.1"
   hashes = [
-    "h1:26w47fF3xGfrYP4yfMO00Pz6SQwTqVNdg9Hs1noqBAg=",
-    "h1:kAcWqU4ZwbnYpu0osn3H3I4urDg3hwltkf0UhN+emZk=",
+    "h1:UW3v4sNqaEnVMHK3qjVlIiD11tP1HYzQ8iiTlFdHGWw=",
+    "h1:Wbtkoe21omnyBwNQfJOvFs5dlLql04md1nXZwWTPlls=",
   ]
 }
 

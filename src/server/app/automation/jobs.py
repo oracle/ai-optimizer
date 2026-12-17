@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import oracledb
 from jsonschema import Draft202012Validator
 
+from server.app.automation.telemetry import operation
 from server.app.database.config import require_core_pool
 from server.app.database.sql import execute_sql
 from server.app.models.litellm_utils import find_model
@@ -476,6 +477,7 @@ async def enqueue_job_in_transaction(
     )
 
 
+@operation("job.submit")
 async def submit_job(
     body: JobSubmit | None,
     user_id: UUID,

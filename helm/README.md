@@ -167,12 +167,23 @@ server:
       dequeueWaitSeconds: 5
       heartbeatSeconds: 10
       resources: {}
+      nodeSelector: {}
+      affinity: {}
+      tolerations: []
 ```
 
 Set the CORE database pool size to at least the worker concurrency plus four.
 Disabling the worker does not discard submitted work: messages remain durable in
 TXEventQ, and the Agents job-history view reports that no worker is currently
 available.
+
+The worker pod has the `app.kubernetes.io/component: automation-worker` label,
+which operators can select in their network policies. Kubernetes sandbox execution
+is disabled by default and requires pre-existing, enforced network policies in
+dedicated sandbox namespaces; the chart does not create those policies. The worker
+uses the server image, while sandbox Jobs use the image in an approved execution
+profile. See [automation definitions](../docs/content/server/automation-definitions.mdx)
+for sandbox and upgrade requirements.
 
 ### Example 5b: OKE Hands-On Demo with 50 Attendees
 

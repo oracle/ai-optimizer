@@ -5,6 +5,7 @@ import json
 import re
 from uuid import UUID
 
+from server.app.automation.telemetry import operation
 from server.app.database.sql import execute_sql
 
 from ..schemas import ExecutionLimits
@@ -46,6 +47,7 @@ class PodmanRunner:
             raise RunnerError("Invalid sandbox handle")
         return handle
 
+    @operation("runner.local.create")
     async def create(self, request: RunnerRequest) -> str:
         validate_request(request, self._maxima)
         profile = request.profile

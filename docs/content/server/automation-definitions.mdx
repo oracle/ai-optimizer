@@ -9,7 +9,7 @@ sidebar_position: 10
 
 Automation definitions are shared deployment configuration stored in the CORE database. Administrators can create and revise definitions. Members can inspect enabled definitions so they can understand the agents, tasks, and pipelines made available to them.
 
-The definition registry, authoring interface, durable job API, and TXEventQ-backed worker provide an executable automation foundation. Tasks can use selected tools, retrieval, Agent Memory, guardrails, and evaluations. A later milestone adds sandbox capabilities.
+The definition registry, authoring interface, durable job API, and TXEventQ-backed worker provide an executable automation foundation. Tasks can use selected tools, retrieval, Agent Memory, guardrails, evaluations, and approved sandbox execution profiles.
 
 The top-level **Agents** page now provides the authoring experience. Members receive a read-only view of enabled definitions and their revision history. Administrators can create every definition type, validate drafts, save edits as new revisions, disable definitions, clone a revision, and archive definitions.
 
@@ -116,6 +116,12 @@ Members see and operate only their own jobs. Administrators can inspect all job 
 **Rerun saved revision** uses the original job's saved input, definitions, and model parameters, even after a definition is revised or archived. **Rerun current revision** submits the saved input against the current enabled definition and validates it again. The rerun API uses the saved revision by default. Pass `use_current_revision=true` to select the current revision. Both options run as the user requesting the rerun.
 
 The Helm chart runs the worker as a separate Deployment by default. Configure its replica and slot counts under `server.automation.worker`. Worker heartbeats let the Job History tab distinguish durable queued work from a currently unavailable worker pool. The same status reports messages that Oracle has marked retry-expired or routed to the exception queue, so an operator can investigate them instead of silently losing work.
+
+The worker uses the server image and its `worker` entrypoint. Its resource limits, node selector, affinity, and tolerations are configured under `server.automation.worker`. Kubernetes sandbox jobs use separate administrator-approved images, a dedicated service account, and the configured sandbox node and namespaces. Network policies must already be enforced by the cluster. Local Podman execution is also opt-in; see [sandbox environment settings](../guides/env-vars#local-automation-sandbox).
+
+Job records, attempts, events, artifacts, schedules, and notifications remain in CORE across application upgrades. There is currently no automatic retention or purge policy for automation history; plan database capacity and manage retention operationally. Changing the authentication authority deliberately resets user-owned automation data as described in [access control](../guides/access-control). Guardrails decide whether input or output may proceed; evaluations measure completed task output without changing its outcome. Vector stores supply selected document context, while Agent Memory is scoped to the submitting user and selected memory stores.
+
+The API and worker can export OpenTelemetry traces and logs using the existing opt-in settings. Automation operation spans and logs record operation, outcome, elapsed time, and queue delay without adding prompts, inputs, outputs, or credentials. The worker uses the service name `ai-optimizer-automation-worker`.
 
 ## Schedules and notifications
 

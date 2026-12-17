@@ -27,6 +27,18 @@ spec:
       automountServiceAccountToken: {{ if .Values.server.automation.kubernetesSandbox.enabled }}true{{ else }}{{ .Values.server.serviceAccount.automountServiceAccountToken }}{{ end }}
       securityContext:
         fsGroup: 10001
+      {{- with .Values.server.automation.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.automation.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.automation.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- include "ai-optimizer.imagePullSecrets" (dict "local" .Values.server.imagePullSecrets "global" .Values.global.imagePullSecrets) | nindent 6 }}
       containers:
         - name: automation-worker

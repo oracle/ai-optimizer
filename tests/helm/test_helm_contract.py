@@ -506,6 +506,9 @@ def test_automation_worker_and_txeq_bootstrap_render_by_default():
         "server.database.image.tag=1.0.0",
         "server.automation.worker.replicaCount=2",
         "server.automation.worker.concurrency=3",
+        "server.automation.worker.nodeSelector.workload=automation",
+        "server.automation.worker.tolerations[0].key=dedicated",
+        "server.automation.worker.tolerations[0].operator=Exists",
     )
     assert result.returncode == 0, result.stderr
     documents = _docs(result.stdout)
@@ -516,7 +519,10 @@ def test_automation_worker_and_txeq_bootstrap_render_by_default():
         and document.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "automation-worker"
     )
     assert worker["spec"]["replicas"] == 2
-    assert worker["spec"]["template"]["spec"]["containers"][0]["args"] == ["worker"]
+    pod = worker["spec"]["template"]["spec"]
+    assert pod["containers"][0]["args"] == ["worker"]
+    assert pod["nodeSelector"] == {"workload": "automation"}
+    assert pod["tolerations"][0]["key"] == "dedicated"
     environment = _server_env_content(documents)
     assert "AIO_AUTOMATION_WORKER_CONCURRENCY=3" in environment
     database_script = next(

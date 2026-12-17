@@ -18,6 +18,7 @@ from server.app.models.connectivity import check_model_reachability
 from server.app.models.ollama import load_ollama_models
 from server.app.models.registry import apply_env_overrides, load_default_models
 from server.app.oci.registry import load_oci_profiles
+from server.app.otel import init_telemetry
 
 from .worker import AutomationWorker
 
@@ -69,6 +70,7 @@ async def run_worker() -> None:
 
 
 def main() -> None:
+    init_telemetry("ai-optimizer-automation-worker")
     asyncio.run(run_worker())
 
 

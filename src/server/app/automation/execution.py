@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 from langchain_core.messages import HumanMessage
 
 from server.app.agentspec.agent_llm_only import build_llm_config_from_spec, build_llm_only_agent
+from server.app.automation.telemetry import operation
 from server.app.core.settings import settings
 from server.app.models.litellm_utils import LiteLlmModelSpec
 from server.app.runtime.common import llm_error_detail
@@ -70,6 +71,7 @@ def _render_template(template: str, values: dict[str, Any]) -> str:
     return _PLACEHOLDER.sub(replace, template)
 
 
+@operation("model.invoke")
 async def _invoke_model(
     binding: ModelBinding, prompt: str, *, tools: list | None = None
 ) -> tuple[str, dict[str, Any] | None]:
@@ -95,6 +97,7 @@ async def _invoke_model(
     return extract_response_text(result.content), usage.model_dump() if usage is not None else None
 
 
+@operation("guardrail.evaluate")
 async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str, Any]) -> list[dict]:
     checks = []
     for binding in bindings:

@@ -12,6 +12,7 @@ from mcp.server.auth.provider import AccessToken
 from server.app.auth.models import workspace_key
 from server.app.auth.repository import get_user_by_id
 from server.app.auth.workspace import ensure_workspace
+from server.app.automation.telemetry import operation
 from server.app.core.mcp import mcp
 
 from .retrieval import retrieve_context
@@ -53,6 +54,7 @@ async def selected_tools(task: TaskDefinition, user_id: UUID) -> list[Structured
 
             return call_tool
 
+        @operation("tool.invoke")
         async def invoke_tool(tool_name, arguments):
             user = await get_user_by_id(user_id)
             if user is None or user.status != "active":

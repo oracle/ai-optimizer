@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import oracledb
 import pytest
@@ -16,6 +16,7 @@ from server.app.automation.schemas import AgentDefinition, DefinitionCreate, Mod
 from server.app.automation.worker import AutomationWorker
 from server.app.core.settings import settings
 from server.app.database.config import close_pool
+from server.app.database.migrations import run_schema_migrations
 from server.app.database.registry import init_core_database
 from server.app.database.sql import execute_sql
 from server.app.models.schemas import ModelConfig
@@ -140,12 +141,20 @@ async def test_scheduler_wakeup_concurrent_claim_and_notification(configure_db_e
         notice = await notifications.list_notifications(owner)
         assert notice.unread_count == 1 and notice.items[0].job_id.bytes == job_id
         async with pool.acquire() as conn:
+            # Replay the idempotent scheduling migration as an upgrade over existing data.
+            await execute_sql(conn, "DELETE FROM aio_schema_migrations WHERE version=6")
+            await conn.commit()
+            await run_schema_migrations(conn)
+            await conn.commit()
             attempts = await execute_sql(
                 conn,
                 "SELECT channel, status FROM aio_notification_delivery_attempts WHERE notification_id=:id",
                 {"id": notice.items[0].notification_id.bytes},
             )
             assert attempts == [("in_app", "DELIVERED")]
+        assert (await schedules.get_schedule(schedule.schedule_id, owner, is_admin=False)).target_revision == 1
+        assert (await notifications.list_notifications(owner)).items[0].job_id.bytes == job_id
+        assert (await jobs.get_job(UUID(bytes=job_id), owner, is_admin=False)).status == "SUCCEEDED"
         assert (await notifications.list_notifications(outsider)).items == ()
         with pytest.raises(notifications.NotificationNotFoundError):
             await notifications.mark_read(notice.items[0].notification_id, outsider)

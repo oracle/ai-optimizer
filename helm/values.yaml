@@ -110,6 +110,9 @@ server:
       dequeueWaitSeconds: 5
       heartbeatSeconds: 10
       resources: {}
+      nodeSelector: {}
+      affinity: {}
+      tolerations: []
   # -- Number of desired pod replicas for the Deployment when autoscaling is disabled
   # NOTE on multi-replica + the embed pipeline:
   #   * Embed JOB STATUS is shared via the AI Optimizer application database (aio_embed_jobs),
