@@ -130,7 +130,7 @@ podman exec -it ai-optimizer-db sqlplus '/ as sysdba'
 ALTER SESSION SET CONTAINER=FREEPDB1;
 ```
 
-Use the following local-development example to create a database user. It grants `DB_DEVELOPER_ROLE` and an unlimited quota on the default permanent tablespace. For other environments, grant only the privileges and quota required for the intended use. Change the value of `c_user_password`:
+Use the following local-development example to create a database user. It grants `DB_DEVELOPER_ROLE`, `CREATE ROLE`, and an unlimited quota on the default permanent tablespace. For other environments, grant only the privileges and quota required for the intended use. Change the value of `c_user_password`:
 
 ```sql
 DECLARE
@@ -157,6 +157,8 @@ BEGIN
     EXECUTE IMMEDIATE v_sql;
 
     EXECUTE IMMEDIATE 'GRANT DB_DEVELOPER_ROLE TO ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
+    EXECUTE IMMEDIATE 'GRANT CREATE ROLE TO ' ||
         DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
     EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQ TO ' ||
         DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
