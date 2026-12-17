@@ -10,6 +10,7 @@ import oracledb
 from jsonschema import Draft202012Validator
 
 from server.app.automation.telemetry import operation
+from server.app.core.settings import settings
 from server.app.database.config import require_core_pool
 from server.app.database.sql import execute_sql
 from server.app.models.litellm_utils import find_model
@@ -145,6 +146,8 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
     definition_id: str,
     revision: int,
     user_id: UUID,
+    *,
+    use_agent_memory: bool = True,
 ) -> dict[str, Any]:
     name, kind, resolved_revision, spec = await _definition_revision(conn, definition_id, revision)
     if kind != "task" or not isinstance(spec, TaskDefinition):
@@ -167,7 +170,7 @@ async def _snapshot_task(  # noqa: PLR0912, PLR0915
     profile_snapshot = await _snapshot_profile(conn, spec.execution_profile) if spec.execution_profile else None
     from .validation import _validate_memory_stores, _validate_vector_stores  # noqa: PLC0415
 
-    store_issues = _validate_vector_stores(spec) + _validate_memory_stores(spec)
+    store_issues = _validate_vector_stores(spec) + (_validate_memory_stores(spec) if use_agent_memory else [])
     if store_issues:
         raise JobSubmissionError("; ".join(f"{issue.field}: {issue.message}" for issue in store_issues))
     if spec.tools:
@@ -269,6 +272,8 @@ async def _build_snapshot(
     target_revision: int | None,
     submitted_by: UUID,
     submitted_roles: frozenset[str],
+    *,
+    use_agent_memory: bool = True,
 ) -> tuple[dict[str, Any], DefinitionSpec, int, str]:
     name, kind, revision, spec = await _definition_revision(conn, target_definition_id, target_revision)
     if kind not in {"agent", "task", "pipeline"}:
@@ -290,7 +295,9 @@ async def _build_snapshot(
             raise JobSubmissionError("Direct agent execution requires a default model")
         snapshot["target"]["resolved_model"] = _resolved_model(spec.default_model)
     elif isinstance(spec, TaskDefinition):
-        snapshot["tasks"]["task"] = await _snapshot_task(conn, target_definition_id, revision, submitted_by)
+        snapshot["tasks"]["task"] = await _snapshot_task(
+            conn, target_definition_id, revision, submitted_by, use_agent_memory=use_agent_memory
+        )
     elif isinstance(spec, PipelineDefinition):
         for node in spec.nodes:
             snapshot["tasks"][node.name] = await _snapshot_task(
@@ -298,6 +305,7 @@ async def _build_snapshot(
                 node.task.definition_id,
                 node.task.revision,
                 submitted_by,
+                use_agent_memory=use_agent_memory,
             )
     return snapshot, spec, revision, kind
 
@@ -351,7 +359,11 @@ async def _resolve_submission(
 ) -> tuple[JobSubmit, dict[str, Any], DefinitionSpec, int, str]:
     if rerun_of_job_id is not None:
         original = await _get_job_with_connection(conn, rerun_of_job_id, user_id, "admin" in roles)
-        body = JobSubmit(target_definition_id=original.target_definition_id, input=original.input)
+        body = JobSubmit(
+            target_definition_id=original.target_definition_id,
+            input=original.input,
+            use_agent_memory=original.execution_snapshot.get("use_agent_memory", True),
+        )
         if not use_current_revision:
             snapshot = {
                 **original.execution_snapshot,
@@ -362,8 +374,9 @@ async def _resolve_submission(
     if body is None:
         raise JobSubmissionError("Job input is required")
     snapshot, spec, revision, kind = await _build_snapshot(
-        conn, body.target_definition_id, body.target_revision, user_id, roles
+        conn, body.target_definition_id, body.target_revision, user_id, roles, use_agent_memory=body.use_agent_memory
     )
+    snapshot["use_agent_memory"] = body.use_agent_memory
     return body, snapshot, spec, revision, kind
 
 
@@ -485,6 +498,7 @@ async def submit_job(
     *,
     rerun_of_job_id: UUID | None = None,
     use_current_revision: bool = False,
+    idempotency_key: str | None = None,
 ) -> JobDetail:
     """Freeze an exact execution graph and enqueue its runnable steps atomically."""
     pool = require_core_pool()
@@ -493,6 +507,21 @@ async def submit_job(
         previous_autocommit = conn.autocommit
         conn.autocommit = False
         try:
+            if idempotency_key is not None:
+                from .idempotency import reserve  # noqa: PLC0415
+
+                request = {
+                    "body": body.model_dump(mode="json") if body else None,
+                    "rerun_of": str(rerun_of_job_id) if rerun_of_job_id else None,
+                    "use_current_revision": use_current_revision,
+                }
+                if body is None:
+                    raise JobSubmissionError("Idempotency requires an explicit job target")
+                scoped_key = f"{body.target_definition_id}:{idempotency_key}"
+                previous_id = await reserve(conn, user_id, "job", scoped_key, request, str(job_id))
+                if previous_id != str(job_id):
+                    await conn.rollback()
+                    return await get_job(UUID(previous_id), user_id, is_admin="admin" in roles)
             await enqueue_job_in_transaction(
                 conn,
                 body,
@@ -649,6 +678,11 @@ async def _get_job_with_connection(
     job_id: UUID,
     user_id: UUID,
     is_admin: bool,
+    *,
+    detail_limit: int = 200,
+    steps_offset: int = 0,
+    attempts_offset: int = 0,
+    evaluations_offset: int = 0,
 ) -> JobDetail:
     owner_clause = "" if is_admin else "AND submitted_by_user_id = :user_id"
     rows = await execute_sql(
@@ -670,9 +704,10 @@ async def _get_job_with_connection(
                attempt_count, created, queued, started, finished
           FROM aio_job_steps
          WHERE job_id = :job_id
-         ORDER BY created, node_name
+         ORDER BY created, node_name OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
         """,
-        binds={"job_id": job_id.bytes},
+        binds={"job_id": job_id.bytes, "offset": steps_offset, "limit": detail_limit},
+        max_rows=detail_limit,
     )
     attempt_rows = await execute_sql(
         conn,
@@ -682,21 +717,26 @@ async def _get_job_with_connection(
           FROM aio_job_attempts a
           JOIN aio_job_steps s ON s.step_id = a.step_id
          WHERE s.job_id = :job_id
-         ORDER BY a.started, a.attempt_number
+         ORDER BY a.started, a.attempt_number, a.attempt_id OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
         """,
-        binds={"job_id": job_id.bytes},
+        binds={"job_id": job_id.bytes, "offset": attempts_offset, "limit": detail_limit},
+        max_rows=detail_limit,
     )
     evaluation_rows = await execute_sql(
         conn,
         """
         SELECT evaluation_id, step_id, definition_id, revision, status, report, created, finished
           FROM aio_job_evaluations WHERE job_id = :job_id ORDER BY created, evaluation_id
+          OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
         """,
-        binds={"job_id": job_id.bytes},
+        binds={"job_id": job_id.bytes, "offset": evaluations_offset, "limit": detail_limit},
+        max_rows=detail_limit,
         ignored_error_codes=frozenset(),
     )
     return JobDetail(
         **summary.model_dump(),
+        event_retention_days=settings.automation_event_retention_days,
+        artifact_retention_days=settings.automation_artifact_retention_days,
         input=json.loads(row[12]),
         output=row[13],
         error=row[14],
@@ -719,10 +759,28 @@ async def _get_job_with_connection(
     )
 
 
-async def get_job(job_id: UUID, user_id: UUID, *, is_admin: bool) -> JobDetail:
+async def get_job(
+    job_id: UUID,
+    user_id: UUID,
+    *,
+    is_admin: bool,
+    detail_limit: int = 200,
+    steps_offset: int = 0,
+    attempts_offset: int = 0,
+    evaluations_offset: int = 0,
+) -> JobDetail:
     pool = require_core_pool()
     async with pool.acquire() as conn:
-        return await _get_job_with_connection(conn, job_id, user_id, is_admin)
+        return await _get_job_with_connection(
+            conn,
+            job_id,
+            user_id,
+            is_admin,
+            detail_limit=detail_limit,
+            steps_offset=steps_offset,
+            attempts_offset=attempts_offset,
+            evaluations_offset=evaluations_offset,
+        )
 
 
 async def cancel_job(job_id: UUID, user_id: UUID, *, is_admin: bool) -> JobDetail:
@@ -820,6 +878,8 @@ async def list_artifacts(
     user_id: UUID,
     *,
     is_admin: bool,
+    limit: int = 200,
+    offset: int = 0,
 ) -> tuple[JobArtifact, ...]:
     pool = require_core_pool()
     async with pool.acquire() as conn:
@@ -827,10 +887,12 @@ async def list_artifacts(
         rows = await execute_sql(
             conn,
             """
-            SELECT artifact_id, job_id, step_id, name, media_type, size_bytes, created
-              FROM aio_job_artifacts WHERE job_id = :job_id ORDER BY created
+            SELECT artifact_id, job_id, step_id, name, media_type, size_bytes, created, attempt_id, sha256
+              FROM aio_job_artifacts WHERE job_id = :job_id ORDER BY created, artifact_id
+              OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY
             """,
-            binds={"job_id": job_id.bytes},
+            binds={"job_id": job_id.bytes, "limit": limit, "offset": offset},
+            max_rows=limit,
         )
     return tuple(
         JobArtifact(
@@ -841,6 +903,8 @@ async def list_artifacts(
             media_type=row[4],
             size_bytes=int(row[5]),
             created=row[6],
+            attempt_id=_optional_uuid(row[7]),
+            sha256=row[8],
         )
         for row in rows or []
     )
@@ -859,7 +923,7 @@ async def get_artifact(
             conn,
             f"""
             SELECT a.artifact_id, a.job_id, a.step_id, a.name, a.media_type,
-                   a.size_bytes, a.created, a.content
+                   a.size_bytes, a.created, a.content, a.attempt_id, a.sha256
               FROM aio_job_artifacts a
               JOIN aio_jobs j ON j.job_id = a.job_id
              WHERE a.artifact_id = :artifact_id {owner_clause}
@@ -882,4 +946,6 @@ async def get_artifact(
         size_bytes=int(row[5]),
         created=row[6],
         content=row[7],
+        attempt_id=_optional_uuid(row[8]),
+        sha256=row[9],
     )

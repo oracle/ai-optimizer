@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 
+import oracledb
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastmcp.utilities.lifespan import combine_lifespans
@@ -249,6 +250,12 @@ instrument_fastapi(app)
 async def core_database_unavailable_handler(_request: Request, _exc: CoreDatabaseUnavailable) -> JSONResponse:
     """Translate required CORE dependency failures into a retryable response."""
     return JSONResponse(status_code=503, content={"detail": "CORE database is unavailable"})
+
+
+@app.exception_handler(oracledb.OperationalError)
+async def database_operational_error_handler(_request: Request, _exc: oracledb.OperationalError) -> JSONResponse:
+    """Report a temporary database connection failure without exposing connection details."""
+    return JSONResponse(status_code=503, content={"detail": "Database is unavailable"}, headers={"Retry-After": "5"})
 
 
 app.include_router(v1_router, prefix=API_PREFIX)

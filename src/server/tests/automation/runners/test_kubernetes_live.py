@@ -1,6 +1,7 @@
 """Opt-in Kubernetes runner integration against an isolated, policy-enforcing cluster."""
 
 import asyncio
+import hashlib
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -198,7 +199,10 @@ async def test_real_oracle_job_kubernetes_saved_rerun(configure_db_env, monkeypa
                 event.event_type == "SANDBOX_LOG" and "running" in event.payload["content"]
                 for event in await jobs.list_events(job_id, actor, is_admin=False)
             )
-            assert any(item.name == "out.txt" for item in await jobs.list_artifacts(job_id, actor, is_admin=False))
+            artifacts = await jobs.list_artifacts(job_id, actor, is_admin=False)
+            output_artifact = next(item for item in artifacts if item.name == "out.txt")
+            assert output_artifact.attempt_id == completed.attempts[0].attempt_id
+            assert output_artifact.sha256 == hashlib.sha256(b"data").hexdigest()
             return completed
 
         first = await process(first.job_id)

@@ -18,6 +18,7 @@ class JobSubmit(StrictModel):
     target_revision: int | None = Field(default=None, gt=0)
     input: dict[str, Any] = Field(default_factory=dict)
     notify_states: tuple[Literal["SUCCEEDED", "FAILED", "CANCELLED"], ...] = ()
+    use_agent_memory: bool = True
 
 
 class QueueEnvelope(StrictModel):
@@ -90,6 +91,8 @@ class JobDetail(JobSummary):
     steps: tuple[JobStep, ...] = ()
     attempts: tuple[JobAttempt, ...] = ()
     evaluations: tuple[JobEvaluation, ...] = ()
+    event_retention_days: int = 0
+    artifact_retention_days: int = 0
 
 
 class JobEvent(StrictModel):
@@ -106,6 +109,8 @@ class JobArtifact(StrictModel):
     artifact_id: UUID
     job_id: UUID
     step_id: UUID | None
+    attempt_id: UUID | None = None
+    sha256: str | None = None
     name: str
     media_type: str
     size_bytes: int

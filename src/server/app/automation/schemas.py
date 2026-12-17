@@ -53,6 +53,8 @@ class ModelBinding(StrictModel):
 class ToolBinding(StrictModel):
     name: str = Field(min_length=1, max_length=255)
     schema_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    retry_safety: Literal["unknown", "idempotent"] = "unknown"
+    required_role: Literal["member", "admin"] = "member"
 
 
 class VectorStoreBinding(StrictModel):
@@ -285,6 +287,7 @@ class TaskDefinition(DefinitionSpecBase):
     evaluations: tuple[DefinitionReference, ...] = ()
     execution_profile: DefinitionReference | None = None
     sandbox_command: tuple[str, ...] = ()
+    sandbox_retry_safety: Literal["unknown", "idempotent"] = "unknown"
     sandbox_artifacts: tuple[str, ...] = Field(default=(), max_length=16)
     timeout_seconds: int = Field(default=900, ge=1, le=86_400)
     retry: RetryPolicy = Field(default_factory=RetryPolicy)

@@ -1,6 +1,7 @@
 """Real Oracle Scheduler, TxEventQ, schedule ownership, and notification integration."""
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -218,6 +219,10 @@ async def test_scheduler_wakeup_concurrent_claim_and_notification(configure_db_e
             )
         direct_notices = await notifications.list_notifications(owner)
         assert direct_notices.unread_count == 1 and any(item.job_id == direct.job_id for item in direct_notices.items)
+        completed_direct = await jobs.get_job(direct.job_id, owner, is_admin=False)
+        direct_artifacts = await jobs.list_artifacts(direct.job_id, owner, is_admin=False)
+        assert direct_artifacts[0].attempt_id == completed_direct.attempts[0].attempt_id
+        assert direct_artifacts[0].sha256 == hashlib.sha256(b"ok").hexdigest()
         cancelled = await jobs.submit_job(
             JobSubmit(target_definition_id=definition_id, input={"prompt": "cancel"}, notify_states=("CANCELLED",)),
             owner,
@@ -254,6 +259,111 @@ async def test_scheduler_wakeup_concurrent_claim_and_notification(configure_db_e
             item.job_id == failed.job_id and item.event_type == "FAILED"
             for item in (await notifications.list_notifications(owner)).items
         )
+        body = JobSubmit(target_definition_id=definition_id, input={"prompt": "deduplicate"})
+        first, second = await asyncio.gather(
+            jobs.submit_job(body, owner, frozenset({"member"}), idempotency_key="same-request"),
+            jobs.submit_job(body, owner, frozenset({"member"}), idempotency_key="same-request"),
+        )
+        assert first.job_id == second.job_id
+        from server.app.automation.idempotency import IdempotencyConflict  # noqa: PLC0415
+
+        with pytest.raises(IdempotencyConflict):
+            await jobs.submit_job(
+                JobSubmit(target_definition_id=definition_id, input={"prompt": "different"}),
+                owner,
+                frozenset({"member"}),
+                idempotency_key="same-request",
+            )
+        # A redelivered attempt with an undeclared tool must not invoke it twice.
+        async with pool.acquire() as conn:
+            conn.autocommit = False
+            message = await dequeue_queue(conn, oracledb.DEQ_NO_WAIT).deqone()
+            assert message is not None and isinstance(message.payload, bytes)
+            envelope = decode_envelope(message.payload)
+            assert envelope.job_id == first.job_id
+            snapshot = dict(first.execution_snapshot)
+            snapshot["tasks"] = {"agent": {"spec": {"tools": [{"name": "unsafe"}]}}}
+            async with pool.acquire() as claim_conn:
+                claim_conn.autocommit = False
+                await execute_sql(
+                    claim_conn,
+                    "UPDATE aio_jobs SET execution_snapshot=:snapshot, status='RUNNING' WHERE job_id=:job",
+                    {"snapshot": snapshot, "job": first.job_id.bytes},
+                    input_sizes={"snapshot": oracledb.DB_TYPE_JSON},
+                )
+                await execute_sql(
+                    claim_conn,
+                    "UPDATE aio_job_steps SET status='RUNNING', attempt_count=1 WHERE step_id=:step",
+                    {"step": envelope.step_id.bytes},
+                )
+                await execute_sql(
+                    claim_conn,
+                    "INSERT INTO aio_job_attempts (attempt_id,step_id,attempt_number,worker_id,"
+                    "queue_message_id,status) "
+                    "VALUES (SYS_GUID(),:step,1,'lost-worker',:message,'RUNNING')",
+                    {"step": envelope.step_id.bytes, "message": bytes(message.msgid)},
+                )
+                other_step = uuid4()
+                await execute_sql(
+                    claim_conn,
+                    "INSERT INTO aio_job_steps (step_id,job_id,node_name,definition_id,revision,status,input) "
+                    "VALUES (:step,:job,'parallel',:definition,1,'QUEUED',:input)",
+                    {"step": other_step.bytes, "job": first.job_id.bytes, "definition": definition_id, "input": {}},
+                    input_sizes={"input": oracledb.DB_TYPE_JSON},
+                )
+                await claim_conn.commit()
+            monkeypatch.setattr(settings, "automation_job_concurrency", 1)
+            with pytest.raises(worker_module.JobCapacityExceeded):
+                await AutomationWorker(concurrency=1)._claim(
+                    QueueEnvelope(job_id=first.job_id, step_id=other_step), b"other"
+                )
+            await AutomationWorker(concurrency=1).process_message(conn, envelope, bytes(message.msgid))
+        stopped = await jobs.get_job(first.job_id, owner, is_admin=False)
+        assert stopped.status == "FAILED" and stopped.error is not None
+        assert stopped.error["category"] == "UNSAFE_REDELIVERY"
+        from server.app.automation.retention import prune_history  # noqa: PLC0415
+
+        async with pool.acquire() as conn:
+            conn.autocommit = False
+            await execute_sql(
+                conn,
+                "UPDATE aio_job_events SET created=SYSTIMESTAMP - INTERVAL '40' DAY WHERE job_id=:id",
+                {"id": direct.job_id.bytes},
+            )
+            await execute_sql(
+                conn,
+                "INSERT INTO aio_job_artifacts (artifact_id, job_id, name, media_type, content, size_bytes, created) "
+                "VALUES (SYS_GUID(), :id, 'old.txt', 'text/plain', 'old', 3, SYSTIMESTAMP - INTERVAL '40' DAY)",
+                {"id": direct.job_id.bytes},
+            )
+            await prune_history(conn, events_days=30, artifacts_days=30, jobs_days=0)
+            await conn.commit()
+            assert (
+                await execute_sql(
+                    conn, "SELECT event_id FROM aio_job_events WHERE job_id=:id", {"id": direct.job_id.bytes}
+                )
+                == []
+            )
+            assert (
+                await execute_sql(
+                    conn,
+                    "SELECT artifact_id FROM aio_job_artifacts WHERE job_id=:id AND name='old.txt'",
+                    {"id": direct.job_id.bytes},
+                )
+                == []
+            )
+        assert (await jobs.get_job(direct.job_id, owner, is_admin=False)).status == "SUCCEEDED"
+        async with pool.acquire() as conn:
+            conn.autocommit = False
+            await execute_sql(
+                conn,
+                "UPDATE aio_jobs SET finished=SYSTIMESTAMP - INTERVAL '40' DAY WHERE job_id=:id",
+                {"id": direct.job_id.bytes},
+            )
+            await prune_history(conn, events_days=0, artifacts_days=0, jobs_days=30)
+            await conn.commit()
+        with pytest.raises(jobs.JobNotFoundError):
+            await jobs.get_job(direct.job_id, owner, is_admin=False)
     finally:
         async with pool.acquire() as conn:
             await execute_sql(conn, "DELETE FROM aio_schedules WHERE owner_user_id=:id", {"id": owner.bytes})

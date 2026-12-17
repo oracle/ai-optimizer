@@ -1,9 +1,11 @@
 """LLM execution for frozen Milestone 3 automation steps."""
 
+import hashlib
 import json
 import logging
 import re
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -38,6 +40,7 @@ class ExecutionResult:
     guardrails: tuple[dict, ...] = ()
     logs: str | None = None
     artifacts: tuple[dict[str, str], ...] = ()
+    instruction_sha256: str | None = None
 
 
 class StepExecutionError(RuntimeError):
@@ -103,6 +106,7 @@ async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str,
     for binding in bindings:
         if binding["placement"] != placement:
             continue
+        started = perf_counter()
         if binding["spec"]["mode"] == "python":
             from .runners.base import RunnerRequest, execution_identity  # noqa: PLC0415
             from .runners.config import configured_runner  # noqa: PLC0415
@@ -123,9 +127,13 @@ async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str,
                 checks.append(
                     {**binding, "passed": False, "message": "Python guardrail execution failed", "status": "ERROR"}
                 )
+            checks[-1]["duration_ms"] = (perf_counter() - started) * 1000
             continue
         if binding["spec"]["mode"] != "llm_judge":
-            checks.extend(evaluate_guardrails([binding], placement, value))
+            measured = evaluate_guardrails([binding], placement, value)
+            for item in measured:
+                item["duration_ms"] = (perf_counter() - started) * 1000
+            checks.extend(measured)
             continue
         config = binding["spec"]["configuration"]
         prompt = (
@@ -165,13 +173,14 @@ async def _run_guardrails(bindings: list[dict], placement: str, value: dict[str,
                     "status": "ERROR",
                 }
             )
+        checks[-1]["duration_ms"] = (perf_counter() - started) * 1000
     return checks
 
 
 async def _run_sandbox_task(
     task: TaskDefinition, task_snapshot: dict, step_input: dict[str, Any]
 ) -> tuple[str, str, tuple[dict[str, str], ...]]:
-    from .runners.base import RunnerOutputLimit, RunnerRequest, execution_identity  # noqa: PLC0415
+    from .runners.base import RunnerOutputLimit, RunnerRequest, cleanup_or_defer, execution_identity  # noqa: PLC0415
     from .runners.config import configured_runner  # noqa: PLC0415
     from .schemas import ExecutionProfileDefinition  # noqa: PLC0415
 
@@ -200,7 +209,7 @@ async def _run_sandbox_task(
         try:
             result = await runner.execute(handle, request)
         finally:
-            await runner.cleanup(handle)
+            await cleanup_or_defer(runner, handle)
         if result.exit_code != 0:
             error = StepExecutionError("RUNNER_ERROR", "Sandbox command failed")
             error.logs = result.stderr.decode("utf-8", errors="replace")
@@ -259,14 +268,20 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
         task = TaskDefinition.model_validate(task_snapshot["spec"])
         checks = await _run_guardrails(task_snapshot.get("guardrails", []), "input", step_input)
         if any(not check["passed"] for check in checks):
-            error = StepExecutionError("GUARDRAIL_REJECTED", "An input guardrail rejected the task input")
+            category = (
+                "GUARDRAIL_ERROR"
+                if any(check.get("status") == "ERROR" and not check["passed"] for check in checks)
+                else "GUARDRAIL_REJECTED"
+            )
+            error = StepExecutionError(category, "An input guardrail did not accept the task input")
             error.guardrails = tuple(checks)
             raise error
         if task.sandbox_command:
             text, logs, artifacts = await _run_sandbox_task(task, task_snapshot, step_input)
             usage = None
+            instruction_sha256 = None
         else:
-            text, usage = await _execute_llm_task(task, task_snapshot, snapshot, step_input)
+            text, usage, instruction_sha256 = await _execute_llm_task(task, task_snapshot, snapshot, step_input)
         if len(text.encode("utf-8")) > _MAX_OUTPUT_BYTES:
             raise StepExecutionError("OUTPUT_TOO_LARGE", "The task output exceeds the 8 MB limit")
         output = _parse_json_object(text)
@@ -281,11 +296,22 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
             raise StepExecutionError("INVALID_OUTPUT", f"{location}: {error.message}")
         checks.extend(await _run_guardrails(task_snapshot.get("guardrails", []), "output", output))
         if any(not check["passed"] for check in checks):
-            error = StepExecutionError("GUARDRAIL_REJECTED", "An output guardrail rejected the task output")
+            category = (
+                "GUARDRAIL_ERROR"
+                if any(check.get("status") == "ERROR" and not check["passed"] for check in checks)
+                else "GUARDRAIL_REJECTED"
+            )
+            error = StepExecutionError(category, "An output guardrail did not accept the task output")
             error.guardrails = tuple(checks)
             raise error
         return ExecutionResult(
-            output=output, text=text, usage=usage, guardrails=tuple(checks), logs=logs, artifacts=artifacts
+            output=output,
+            text=text,
+            usage=usage,
+            guardrails=tuple(checks),
+            logs=logs,
+            artifacts=artifacts,
+            instruction_sha256=instruction_sha256,
         )
     except StepExecutionError as exc:
         if not exc.guardrails:
@@ -301,7 +327,7 @@ async def execute_frozen_step(  # noqa: PLR0912, PLR0915
 
 async def _execute_llm_task(
     task: TaskDefinition, task_snapshot: dict, snapshot: dict, step_input: dict
-) -> tuple[str, dict | None]:
+) -> tuple[str, dict | None, str]:
     agent = AgentDefinition.model_validate(task_snapshot["agent"]["spec"])
     if task.model is None:
         raise StepExecutionError("CONFIGURATION", "The task snapshot has no model")
@@ -311,7 +337,8 @@ async def _execute_llm_task(
         if isinstance(field, dict) and "default" in field
     }
     instruction = _render_template(task.instruction_template, {**defaults, **step_input})
-    if task.agent_memory:
+    instruction_sha256 = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
+    if task.agent_memory and snapshot.get("use_agent_memory", True):
         from uuid import UUID  # noqa: PLC0415
 
         try:
@@ -360,4 +387,4 @@ async def _execute_llm_task(
         text, usage = await _invoke_model(resolved_model, prompt, tools=tools)
     else:
         text, usage = await _invoke_model(resolved_model, prompt)
-    return text, usage
+    return text, usage, instruction_sha256

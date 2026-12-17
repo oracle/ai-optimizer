@@ -55,7 +55,7 @@ def test_build_task_spec_preserves_exact_refs_and_stale_vector_binding():
 
     assert spec["agent"]["revision"] == 3
     assert spec["skills"][0]["revision"] == 4
-    assert spec["tools"] == [{"name": "search", "schema_hash": "a" * 64}]
+    assert spec["tools"] == [{"name": "search", "schema_hash": "a" * 64, "required_role": "member"}]
     assert spec["vector_stores"] == [{"database_alias": "DATA", "vector_store": "OLD_STORE"}]
     assert spec["agent_memory"] == [{"memory_store_id": "AIO_MEMORY_X", "access": "read_write"}]
     assert spec["retry"] == {

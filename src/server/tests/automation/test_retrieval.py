@@ -91,3 +91,20 @@ async def test_real_oracle_retrieval_searches_only_selected_table(oracle_db_cont
                     raise
         connection.close()
         await close_pool(config.pool)
+
+
+async def test_job_does_not_reuse_interactive_dds_connection(monkeypatch):
+    store = SimpleNamespace(vector_store="DOCS", embedding_model=object(), distance_strategy="cosine")
+    database = SimpleNamespace(alias="APP", managed_by=None, usable=True, pool=object(), vector_stores=[store])
+    monkeypatch.setattr(retrieval.settings, "database_configs", [database])
+    monkeypatch.setattr(retrieval, "ensure_workspace", AsyncMock())
+    monkeypatch.setattr(
+        retrieval,
+        "resolve_client",
+        lambda _key: SimpleNamespace(deep_data_security=SimpleNamespace(enabled=True, base_alias="APP")),
+    )
+    search = AsyncMock()
+    monkeypatch.setattr(retrieval, "_search_table", search)
+    with pytest.raises(ValueError, match="cannot reuse"):
+        await retrieval.retrieve_context((VectorStoreBinding(database_alias="APP", vector_store="DOCS"),), "q", uuid4())
+    search.assert_not_awaited()

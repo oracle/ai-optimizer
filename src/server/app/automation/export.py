@@ -94,6 +94,7 @@ async def export_definition(  # noqa: PLR0915
                 "evaluations": [x.model_dump(mode="json") for x in task.evaluations],
                 "execution_profile": task.execution_profile.model_dump(mode="json") if task.execution_profile else None,
                 "retry": task.retry.model_dump(mode="json"),
+                "sandbox_retry_safety": task.sandbox_retry_safety,
                 "timeout_seconds": task.timeout_seconds,
             }
             result.metadata.append(f"{task_name}: revision and AI Optimizer policies")
@@ -159,7 +160,11 @@ async def export_definition(  # noqa: PLR0915
                         client_transport=transport,
                         tool_filter=[tool.name for tool in task.tools],
                         metadata={
-                            "ai_optimizer": {"schema_hashes": {tool.name: tool.schema_hash for tool in task.tools}}
+                            "ai_optimizer": {
+                                "schema_hashes": {tool.name: tool.schema_hash for tool in task.tools},
+                                "required_roles": {tool.name: tool.required_role for tool in task.tools},
+                                "retry_safety": {tool.name: tool.retry_safety for tool in task.tools},
+                            }
                         },
                     )
                 )

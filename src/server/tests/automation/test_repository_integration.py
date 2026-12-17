@@ -56,6 +56,14 @@ async def test_definition_repository_revisions_dependencies_and_archive(configur
             actor,
         )
         created_ids.append(agent.definition_id)
+        duplicate_body = DefinitionCreate(
+            name=f"Idempotent {actor.hex[:8]}",
+            spec=AgentDefinition(kind="agent", role="Researcher", instructions="Use evidence."),
+        )
+        first = await repository.create_definition(duplicate_body, actor, idempotency_key="retry-key")
+        created_ids.append(first.definition_id)
+        again = await repository.create_definition(duplicate_body, actor, idempotency_key="retry-key")
+        assert first.definition_id == again.definition_id
         skill = await repository.create_definition(
             DefinitionCreate(
                 name=f"Evidence skill {actor.hex[:8]}",

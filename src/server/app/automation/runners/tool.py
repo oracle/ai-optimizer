@@ -4,7 +4,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from ..schemas import ExecutionProfileDefinition
-from .base import RunnerError, RunnerRequest, execution_identity
+from .base import RunnerError, RunnerRequest, cleanup_or_defer, execution_identity
 from .config import configured_runner
 
 
@@ -28,7 +28,7 @@ def sandbox_tool(profile: ExecutionProfileDefinition) -> StructuredTool:
         try:
             result = await runner.execute(handle, request)
         finally:
-            await runner.cleanup(handle)
+            await cleanup_or_defer(runner, handle)
         return {
             "exit_code": result.exit_code,
             "stdout": result.logs.decode("utf-8", errors="replace")[:1_000_000],

@@ -665,6 +665,59 @@ MIGRATIONS = (
         ),
         required_indexes=frozenset({"AIO_SCHEDULES_DUE_IX", "AIO_SCHEDULES_OWNER_IX", "AIO_NOTIFICATIONS_OWNER_IX"}),
     ),
+    SchemaMigration(
+        version=7,
+        name="automation_request_idempotency",
+        statements=(
+            """
+            CREATE TABLE IF NOT EXISTS aio_automation_requests (
+                user_id RAW(16) NOT NULL,
+                operation VARCHAR2(16) NOT NULL,
+                key_hash VARCHAR2(64) NOT NULL,
+                request_hash VARCHAR2(64) NOT NULL,
+                result_id VARCHAR2(64) NOT NULL,
+                created TIMESTAMP(9) WITH TIME ZONE DEFAULT SYSTIMESTAMP NOT NULL,
+                CONSTRAINT aio_automation_requests_pk PRIMARY KEY (user_id, operation, key_hash),
+                CONSTRAINT aio_automation_requests_user_fk FOREIGN KEY (user_id)
+                    REFERENCES aio_users(user_id) ON DELETE CASCADE
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS aio_automation_requests_created_ix ON aio_automation_requests (created)",
+        ),
+        required_tables=frozenset({"AIO_AUTOMATION_REQUESTS"}),
+        required_indexes=frozenset({"AIO_AUTOMATION_REQUESTS_CREATED_IX"}),
+    ),
+    SchemaMigration(
+        version=8,
+        name="automation_artifact_provenance",
+        statements=(
+            """
+            DECLARE
+                column_count PLS_INTEGER;
+            BEGIN
+                SELECT COUNT(*) INTO column_count FROM user_tab_columns
+                WHERE table_name='AIO_JOB_ARTIFACTS' AND column_name='ATTEMPT_ID';
+                IF column_count = 0 THEN
+                    EXECUTE IMMEDIATE 'ALTER TABLE aio_job_artifacts ADD (attempt_id RAW(16))';
+                END IF;
+                SELECT COUNT(*) INTO column_count FROM user_tab_columns
+                WHERE table_name='AIO_JOB_ARTIFACTS' AND column_name='SHA256';
+                IF column_count = 0 THEN
+                    EXECUTE IMMEDIATE 'ALTER TABLE aio_job_artifacts ADD (sha256 VARCHAR2(64))';
+                END IF;
+                SELECT COUNT(*) INTO column_count FROM user_constraints
+                WHERE table_name='AIO_JOB_ARTIFACTS' AND constraint_name='AIO_ARTIFACT_ATTEMPT_FK';
+                IF column_count = 0 THEN
+                    EXECUTE IMMEDIATE 'ALTER TABLE aio_job_artifacts ADD CONSTRAINT aio_artifact_attempt_fk '
+                        || 'FOREIGN KEY (attempt_id) REFERENCES aio_job_attempts(attempt_id) ON DELETE CASCADE';
+                END IF;
+            END;
+            """,
+            "CREATE INDEX IF NOT EXISTS aio_job_artifacts_attempt_ix ON aio_job_artifacts (attempt_id)",
+        ),
+        required_tables=frozenset({"AIO_JOB_ARTIFACTS"}),
+        required_indexes=frozenset({"AIO_JOB_ARTIFACTS_ATTEMPT_IX"}),
+    ),
 )
 
 

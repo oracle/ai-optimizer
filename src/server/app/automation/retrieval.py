@@ -1,17 +1,22 @@
 """Retrieve documents only from a task's explicitly selected vector stores."""
 
 import json
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from uuid import UUID
 
 from server.app.auth.models import workspace_key
 from server.app.auth.workspace import ensure_workspace
 from server.app.core.settings import resolve_client, settings
-from server.app.database.config import resolve_effective_tool_alias
 from server.app.mcp.tools.schemas import get_oci_profile
 from server.app.mcp.tools.vs_retriever import _search_table
 from server.app.models.litellm_utils import find_model, get_client_embed
 
 from .schemas import VectorStoreBinding
+
+retrieval_sink: ContextVar[Callable[[VectorStoreBinding], Awaitable[None]] | None] = ContextVar(
+    "automation_retrieval_sink", default=None
+)
 
 
 async def retrieve_context(bindings: tuple[VectorStoreBinding, ...], question: str, user_id: UUID) -> str:
@@ -48,15 +53,7 @@ async def retrieve_context(bindings: tuple[VectorStoreBinding, ...], question: s
         search_database = database
         dds = client_settings.deep_data_security
         if dds.enabled and dds.base_alias and dds.base_alias.casefold() == database.alias.casefold():
-            if client_settings.database.alias.casefold() != database.alias.casefold():
-                raise ValueError("Deep Data Security workspace does not match the selected database")
-            effective_alias = resolve_effective_tool_alias(workspace)
-            search_database = next(
-                (item for item in settings.database_configs if item.alias.casefold() == effective_alias.casefold()),
-                None,
-            )
-            if search_database is None or not search_database.usable or search_database.pool is None:
-                raise ValueError("The selected store's Deep Data Security connection is unavailable")
+            raise ValueError("Background jobs cannot reuse an interactive Deep Data Security connection")
         identity = store.embedding_model
         model = find_model(identity.provider or "", identity.id or "", model_type="embed", enabled_only=True)
         if model is None or model.status != "available":
@@ -74,6 +71,9 @@ async def retrieve_context(bindings: tuple[VectorStoreBinding, ...], question: s
                 client_settings.vector_search,
                 store.distance_strategy,
             )
+        sink = retrieval_sink.get()
+        if sink is not None:
+            await sink(binding)
         documents.extend(results)
     result = json.dumps(documents, ensure_ascii=False, default=str)
     if len(result.encode("utf-8")) > 128_000:

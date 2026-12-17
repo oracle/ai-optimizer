@@ -1,5 +1,6 @@
 """Tests for frozen Milestone 3 LLM execution."""
 
+import hashlib
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -113,6 +114,7 @@ async def test_task_includes_only_snapshotted_skills_in_order(monkeypatch):
     }
     result = await execute_frozen_step(snapshot, "task", {})
     assert result.output == {"answer": "ok"}
+    assert result.instruction_sha256 == hashlib.sha256(b"Answer the question").hexdigest()
     assert invoke.await_args is not None
     prompt = invoke.await_args.args[1]
     assert prompt.index("skill-a revision 2") < prompt.index("skill-b revision 1")
@@ -152,6 +154,10 @@ async def test_task_reads_only_its_bound_memory_as_job_owner(monkeypatch):
     assert load.await_args.args[0] == owner
     assert [binding.memory_store_id for binding in load.await_args.args[1]] == ["AIO_MEMORY_X"]
     assert "selected memory" in invoke.await_args.args[1]
+    load.reset_mock()
+    snapshot["use_agent_memory"] = False
+    await execute_frozen_step(snapshot, "task", {})
+    load.assert_not_awaited()
 
 
 @pytest.mark.unit

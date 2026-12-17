@@ -58,6 +58,18 @@ class Runner(Protocol):
     async def cleanup(self, handle: str) -> None: ...
 
 
+deferred_cleanup: ContextVar[list[tuple[Runner, str]] | None] = ContextVar("automation_deferred_cleanup", default=None)
+
+
+async def cleanup_or_defer(runner: Runner, handle: str) -> None:
+    """Retain attempt resources until the worker commits its terminal result."""
+    pending = deferred_cleanup.get()
+    if pending is None:
+        await runner.cleanup(handle)
+    else:
+        pending.append((runner, handle))
+
+
 def validate_request(request: RunnerRequest, maxima: ExecutionLimits) -> None:
     """Enforce the operator's resource ceilings before invoking a runtime."""
     if not request.command or any(not part or "\x00" in part for part in request.command):

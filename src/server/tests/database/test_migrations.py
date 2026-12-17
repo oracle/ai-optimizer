@@ -7,6 +7,7 @@ Tests for ordered CORE schema migrations.
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import oracledb
 import pytest
@@ -188,8 +189,39 @@ async def test_run_schema_migrations_real(async_oracle_connection):
         input_sizes={"settings": oracledb.DB_TYPE_JSON},
         ignored_error_codes=frozenset(),
     )
+    user, session, testset, evaluation = (uuid4().bytes for _ in range(4))
+    await execute_sql(
+        conn,
+        "INSERT INTO aio_users (user_id,username,auth_source,database_username,role,status) "
+        "VALUES (:id,'MIGRATION_USER','DATABASE_END_USER','MIGRATION_USER','MEMBER','ACTIVE')",
+        {"id": user},
+    )
+    await execute_sql(
+        conn,
+        "INSERT INTO aio_auth_sessions (session_id,user_id,token_digest,expires) "
+        "VALUES (:id,:user_id,:digest,SYSTIMESTAMP + INTERVAL '1' DAY)",
+        {"id": session, "user_id": user, "digest": bytes(32)},
+    )
+    await execute_sql(
+        conn,
+        "INSERT INTO aio_memory_stores (memory_store_id,alias,search_strategy,created_by) "
+        "VALUES ('MIGRATION_TEST','MIGRATION_TEST','KEYWORD',:user_id)",
+        {"user_id": user},
+    )
+    await execute_sql(conn, "INSERT INTO aio_testsets (tid,name) VALUES (:id,'MIGRATION_TEST')", {"id": testset})
+    await execute_sql(
+        conn,
+        "INSERT INTO aio_evaluations (eid,tid,correctness) VALUES (:id,:tid,1)",
+        {"id": evaluation, "tid": testset},
+    )
+    await execute_sql(
+        conn,
+        "INSERT INTO aio_embed_jobs (job_id,client,owner_pod,status,target_db) "
+        "VALUES ('MIGRATION_TEST','MIGRATION_TEST','test','SUCCEEDED','CORE')",
+    )
     baseline_counts = await _baseline_counts(conn)
     await execute_sql(conn, "DELETE FROM aio_schema_migrations", ignored_error_codes=frozenset())
+    await execute_sql(conn, "DROP TABLE aio_automation_requests PURGE", ignored_error_codes=frozenset())
     await run_schema_migrations(conn)
 
     rows = await execute_sql(
@@ -205,7 +237,22 @@ async def test_run_schema_migrations_real(async_oracle_connection):
         ignored_error_codes=frozenset(),
     )
     assert settings_rows == [({"preserved": True},)]
+    assert await execute_sql(conn, "SELECT role FROM aio_users WHERE user_id=:id", {"id": user}) == [("MEMBER",)]
+    assert await execute_sql(conn, "SELECT user_id FROM aio_auth_sessions WHERE session_id=:id", {"id": session})
+    assert await execute_sql(
+        conn, "SELECT search_strategy FROM aio_memory_stores WHERE memory_store_id='MIGRATION_TEST'"
+    ) == [("KEYWORD",)]
+    assert await execute_sql(conn, "SELECT correctness FROM aio_evaluations WHERE eid=:id", {"id": evaluation}) == [
+        (1,)
+    ]
+    assert await execute_sql(conn, "SELECT status FROM aio_embed_jobs WHERE job_id='MIGRATION_TEST'") == [
+        ("SUCCEEDED",)
+    ]
     assert await _baseline_counts(conn) == baseline_counts
+    await execute_sql(conn, "DELETE FROM aio_memory_stores WHERE memory_store_id='MIGRATION_TEST'")
+    await execute_sql(conn, "DELETE FROM aio_users WHERE user_id=:id", {"id": user})
+    await execute_sql(conn, "DELETE FROM aio_testsets WHERE tid=:id", {"id": testset})
+    await execute_sql(conn, "DELETE FROM aio_embed_jobs WHERE job_id='MIGRATION_TEST'")
     await execute_sql(
         conn,
         "DELETE FROM aio_settings WHERE client = :client",

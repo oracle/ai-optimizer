@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit import session_state as state
 
 from client.app.core import helpers
-from client.app.core.api import api_delete, api_get, api_post, api_put
+from client.app.core.api import api_delete, api_get, api_get_bytes, api_post, api_put
 from client.app.core.auth import is_admin, locked_notice
 
 DEFINITION_KINDS = (
@@ -133,6 +133,7 @@ def _tool_bindings(
         {
             "name": key,
             "schema_hash": by_key.get(key, {}).get("metadata", {}).get("schema_hash") or existing_hashes.get(key, ""),
+            "required_role": by_key.get(key, {}).get("metadata", {}).get("required_role", "member"),
         }
         for key in values
     ]
@@ -190,6 +191,9 @@ def _build_task_spec(values: dict[str, Any], catalog: dict[str, Any]) -> dict[st
             "retryable_categories": values.get("retryable_categories", []),
         },
     }
+    for tool in spec["tools"]:
+        if tool["name"] in values.get("idempotent_tools", []):
+            tool["retry_safety"] = "idempotent"
     agent = _parse_ref(values.get("agent"))
     if agent:
         spec["agent"] = agent
@@ -197,6 +201,8 @@ def _build_task_spec(values: dict[str, Any], catalog: dict[str, Any]) -> dict[st
     profile = _parse_ref(values.get("execution_profile"))
     if profile:
         spec["execution_profile"] = profile
+        if values.get("sandbox_retry_safe"):
+            spec["sandbox_retry_safety"] = "idempotent"
     command = values.get("sandbox_command", "").strip()
     if command:
         try:
@@ -391,7 +397,7 @@ def _sandbox_fields(spec: dict[str, Any], definitions: list[dict[str, Any]]) -> 
     return profile, command, artifacts
 
 
-def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalog: dict[str, Any]) -> dict[str, Any]:
+def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalog: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0915
     agent_options, agent_labels = _definition_options(
         definitions, "agent", [spec["agent"]] if spec.get("agent") else []
     )
@@ -419,6 +425,22 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
     input_schema = st.text_area(
         "Input schema (JSON Schema)", value=_json_text(spec.get("input_schema", _EMPTY_OBJECT_SCHEMA)), height=220
     )
+    if st.checkbox("Add an input field"):
+        field_name = st.text_input("Field name")
+        field_type = st.selectbox("Field type", ["string", "integer", "number", "boolean", "object", "array"])
+        field_required = st.checkbox("Required field", value=True)
+        if field_name:
+            draft = _parse_json_object(input_schema, "Input schema")
+            properties = draft.setdefault("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError("Input schema properties must be a JSON object")
+            properties[field_name] = {"type": field_type}
+            if field_type == "array":
+                properties[field_name]["items"] = {}
+            required_fields = draft.setdefault("required", [])
+            if field_required and field_name not in required_fields:
+                required_fields.append(field_name)
+            input_schema = _json_text(draft)
     instruction_template = (
         st.text_area("Instruction template", value=spec.get("instruction_template", ""), height=160) or ""
     )
@@ -426,6 +448,22 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
     output_schema = st.text_area(
         "Output schema (JSON Schema)", value=_json_text(spec.get("output_schema", _EMPTY_OBJECT_SCHEMA)), height=220
     )
+    if st.checkbox("Add an output field"):
+        field_name = st.text_input("Output field name")
+        field_type = st.selectbox("Output field type", ["string", "integer", "number", "boolean", "object", "array"])
+        field_required = st.checkbox("Required output field", value=True)
+        if field_name:
+            draft = _parse_json_object(output_schema, "Output schema")
+            properties = draft.setdefault("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError("Output schema properties must be a JSON object")
+            properties[field_name] = {"type": field_type}
+            if field_type == "array":
+                properties[field_name]["items"] = {}
+            required_fields = draft.setdefault("required", [])
+            if field_required and field_name not in required_fields:
+                required_fields.append(field_name)
+            output_schema = _json_text(draft)
     parsed_input = _parse_json_object(input_schema, "Input schema")
     _draft, missing = _placeholder_schema_draft(parsed_input, instruction_template)
     add_placeholders = False
@@ -450,6 +488,16 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
         options=tool_options,
         default=current_tools,
         format_func=lambda key: tool_labels[key],
+    )
+    idempotent_tools = st.multiselect(
+        "Tools safe to retry",
+        options=tools,
+        default=[
+            item["name"]
+            for item in spec.get("tools", [])
+            if item.get("retry_safety") == "idempotent" and item["name"] in tools
+        ],
+        help="Select only tools whose operations are safe to repeat after an uncertain result.",
     )
 
     skill_options, skill_labels = _definition_options(definitions, "skill", spec.get("skills", []))
@@ -507,6 +555,11 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
         format_func=lambda key: evaluation_labels[key],
     )
     execution_profile, sandbox_command, sandbox_artifacts = _sandbox_fields(spec, definitions)
+    sandbox_retry_safe = st.checkbox(
+        "Sandbox operations are safe to retry",
+        value=spec.get("sandbox_retry_safety") == "idempotent",
+        disabled=not execution_profile,
+    )
     timeout_seconds = st.number_input(
         "Timeout (seconds)", min_value=1, max_value=86_400, value=spec.get("timeout_seconds", 900)
     )
@@ -539,6 +592,7 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
             "output_schema": output_schema,
             "add_placeholders": add_placeholders,
             "tools": tools,
+            "idempotent_tools": idempotent_tools,
             "tool_hashes": {tool["name"]: tool["schema_hash"] for tool in spec.get("tools", [])},
             "skills": skills,
             "vector_stores": vector_stores,
@@ -550,6 +604,7 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
             "execution_profile": execution_profile,
             "sandbox_command": sandbox_command,
             "sandbox_artifacts": sandbox_artifacts,
+            "sandbox_retry_safe": sandbox_retry_safe,
             "timeout_seconds": timeout_seconds,
             "max_retries": max_retries,
             "initial_backoff_seconds": initial_backoff_seconds,
@@ -563,6 +618,18 @@ def _task_editor(spec: dict[str, Any], definitions: list[dict[str, Any]], catalo
 def _pipeline_editor(spec: dict[str, Any], definitions: list[dict[str, Any]]) -> dict[str, Any]:
     existing_nodes = spec.get("nodes", [])
     task_options, task_labels = _definition_options(definitions, "task", [node["task"] for node in existing_nodes])
+    for definition in definitions:
+        if definition["kind"] != "task" or not definition.get("enabled") or definition.get("archived"):
+            continue
+        try:
+            revisions = api_get(f"automation/definitions/{definition['definition_id']}/revisions")
+        except httpx.HTTPError:
+            continue
+        for revision in revisions:
+            key = f"{definition['definition_id']}@{revision['revision']}"
+            if key not in task_labels:
+                task_options.append(key)
+                task_labels[key] = f"{definition['name']} · r{revision['revision']}"
     input_schema = st.text_area(
         "Pipeline input schema",
         value=_json_text(spec.get("input_schema", _EMPTY_OBJECT_SCHEMA)),
@@ -805,7 +872,7 @@ def _job_targets(definitions: list[dict[str, Any]]) -> tuple[list[str], dict[str
     )
 
 
-def _render_job_submit() -> None:
+def _render_job_submit() -> None:  # noqa: PLR0912, PLR0915
     try:
         definitions = _load_definitions()
     except httpx.HTTPError as exc:
@@ -817,19 +884,63 @@ def _render_job_submit() -> None:
         return
     target = st.selectbox("Agent, task, or pipeline", options, format_func=lambda value: labels[value])
     selected = next(item for item in definitions if item["definition_id"] == target)
+    try:
+        revisions = api_get(f"automation/definitions/{target}/revisions")
+    except httpx.HTTPError as exc:
+        st.error(helpers.format_error(exc, context="Could not load target revisions"), icon="🚨")
+        return
+    if not revisions:
+        st.info("This definition has no available revisions.")
+        return
+    revision_numbers = [item["revision"] for item in revisions]
+    revision = st.selectbox("Revision", revision_numbers, index=revision_numbers.index(selected["current_revision"]))
     default_input = {"prompt": ""} if selected["kind"] == "agent" else {}
-    raw_input = st.text_area("Input (JSON)", value=_json_text(default_input), height=220)
-    notify_states = st.multiselect("Notify when this job", ("SUCCEEDED", "FAILED", "CANCELLED"))
-    if st.button("Submit Job", type="primary"):
+    form_input = None
+    raw_input = "{}"
+    use_fields = st.checkbox("Use input fields", value=True)
+    if use_fields:
         try:
-            job_input = _parse_json_object(raw_input, "Job input")
+            spec = next(item["spec"] for item in revisions if item["revision"] == revision)
+            schema = (
+                {"properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
+                if selected["kind"] == "agent"
+                else spec.get("input_schema", {})
+            )
+            form_input = {}
+            required = set(schema.get("required", []))
+            for name, field in schema.get("properties", {}).items():
+                if name not in required and not st.checkbox(f"Include {name}", key=f"job-include-{target}-{name}"):
+                    continue
+                kind = field.get("type")
+                key = f"job-input-{target}-{name}"
+                if kind == "boolean":
+                    form_input[name] = st.checkbox(name, value=bool(field.get("default", False)), key=key)
+                elif kind in {"integer", "number"}:
+                    default = field.get("default", 0 if kind == "integer" else 0.0)
+                    form_input[name] = st.number_input(name, value=default, key=key)
+                elif kind == "string":
+                    form_input[name] = st.text_input(name, value=field.get("default", ""), key=key)
+                else:
+                    encoded = st.text_area(f"{name} (JSON)", value=json.dumps(field.get("default", None)), key=key)
+                    form_input[name] = json.loads(encoded)
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            st.error(f"Could not render input fields: {exc}")
+            form_input = None
+    else:
+        raw_input = st.text_area("Input (JSON)", value=_json_text(default_input), height=220)
+    notify_states = st.multiselect("Notify when this job", ("SUCCEEDED", "FAILED", "CANCELLED"))
+    use_agent_memory = st.checkbox("Use selected Agent Memory stores", value=True)
+    if st.button("Submit Job", type="primary", disabled=use_fields and form_input is None):
+        try:
+            job_input = form_input if form_input is not None else _parse_json_object(raw_input, "Job input")
             job = api_post(
                 "automation/jobs",
                 json={
                     "target_definition_id": target,
-                    "target_revision": selected["current_revision"],
+                    "target_revision": revision,
                     "input": job_input,
                     "notify_states": notify_states,
+                    "use_agent_memory": use_agent_memory,
                 },
             )
         except ValueError as exc:
@@ -843,19 +954,29 @@ def _render_job_submit() -> None:
         st.success(f"Job {job['job_id']} was queued.")
 
 
-def _load_jobs(force: bool = False) -> dict[str, Any]:
-    if force or "automation_jobs" not in state:
-        state.automation_jobs = api_get("automation/jobs")
+def _load_jobs(force: bool = False, *, include_all: bool = False, offset: int = 0) -> dict[str, Any]:
+    if (
+        force
+        or "automation_jobs" not in state
+        or state.get("automation_jobs_all") != include_all
+        or state.get("automation_jobs_offset") != offset
+    ):
+        state.automation_jobs = api_get("automation/jobs", params={"include_all": include_all, "offset": offset})
+        state.automation_jobs_all = include_all
+        state.automation_jobs_offset = offset
     return state.automation_jobs
 
 
+@st.fragment(run_every=5)
 def _render_job_history() -> None:
+    include_all = st.checkbox("Show jobs from all users", value=False) if is_admin() else False
+    page = st.number_input("Jobs page", min_value=1, value=1, step=1, key="automation_jobs_page")
     refresh, _space = st.columns([0.25, 0.75])
     if refresh.button("Refresh jobs"):
         state.pop("automation_jobs", None)
         st.rerun()
     try:
-        result = _load_jobs()
+        result = _load_jobs(force=True, include_all=include_all, offset=(page - 1) * 100)
     except httpx.HTTPError as exc:
         st.error(helpers.format_error(exc, context="Could not load jobs"), icon="🚨")
         return
@@ -877,7 +998,10 @@ def _render_job_history() -> None:
         st.info("No jobs have been submitted.")
         return
     labels = {
-        item["job_id"]: f"{item['created']} · {item['status']} · {item['target_kind']} · {item['job_id']}"
+        item["job_id"]: (
+            f"{item['created']} · {item['status']} · {item['target_kind']} · {item['job_id']}"
+            + (f" · user {item['submitted_by_user_id']}" if include_all else "")
+        )
         for item in jobs
     }
     selected = state.get("automation_selected_job")
@@ -896,11 +1020,24 @@ def _render_job_history() -> None:
     _render_job_detail(job_id)
 
 
-def _render_job_detail(job_id: str, *, key_suffix: str = "") -> None:
+def _render_job_detail(job_id: str, *, key_suffix: str = "") -> None:  # noqa: PLR0915
+    page = st.number_input(
+        "Step, attempt, and evaluation page", min_value=1, value=1, step=1, key=f"job-detail-page-{job_id}{key_suffix}"
+    )
+    offset = (page - 1) * 200
+    event_after = st.number_input(
+        "Events after sequence", min_value=0, value=0, step=1, key=f"job-event-cursor-{job_id}{key_suffix}"
+    )
+    artifact_page = st.number_input(
+        "Artifact page", min_value=1, value=1, step=1, key=f"job-artifact-page-{job_id}{key_suffix}"
+    )
     try:
-        detail = api_get(f"automation/jobs/{job_id}")
-        events = api_get(f"automation/jobs/{job_id}/events")
-        artifacts = api_get(f"automation/jobs/{job_id}/artifacts")
+        detail = api_get(
+            f"automation/jobs/{job_id}",
+            params={"steps_offset": offset, "attempts_offset": offset, "evaluations_offset": offset},
+        )
+        events = api_get(f"automation/jobs/{job_id}/events", params={"after": event_after})
+        artifacts = api_get(f"automation/jobs/{job_id}/artifacts", params={"offset": (artifact_page - 1) * 200})
     except httpx.HTTPError as exc:
         st.error(helpers.format_error(exc, context="Could not load job detail"), icon="🚨")
         return
@@ -931,18 +1068,59 @@ def _render_job_detail(job_id: str, *, key_suffix: str = "") -> None:
             st.rerun()
     st.markdown("#### Steps")
     st.dataframe(detail["steps"], width="stretch", hide_index=True)
+    with st.expander("Attempts and model usage"):
+        st.dataframe(detail.get("attempts", []), width="stretch", hide_index=True)
+
+    def with_expiry(items: list[dict[str, Any]], days: int) -> list[dict[str, Any]]:
+        if not days:
+            return items
+        return [
+            {
+                **item,
+                "eligible_for_removal_after": (
+                    datetime.fromisoformat(item["created"]) + timedelta(days=days)
+                ).isoformat(),
+            }
+            for item in items
+        ]
+
     with st.expander("Events"):
-        st.dataframe(events, width="stretch", hide_index=True)
+        st.dataframe(with_expiry(events, detail.get("event_retention_days", 0)), width="stretch", hide_index=True)
     evaluations = detail.get("evaluations", [])
     if evaluations:
         with st.expander("Evaluations", expanded=True):
             for evaluation in evaluations:
                 st.json(evaluation)
     with st.expander("Artifacts"):
-        st.dataframe(artifacts, width="stretch", hide_index=True)
+        st.dataframe(with_expiry(artifacts, detail.get("artifact_retention_days", 0)), width="stretch", hide_index=True)
+        for artifact in artifacts:
+            artifact_key = f"automation_artifact_data_{artifact['artifact_id']}"
+            if st.button(f"Load {artifact['name']}", key=f"artifact-{artifact['artifact_id']}{key_suffix}"):
+                try:
+                    state[artifact_key] = api_get_bytes(f"automation/artifacts/{artifact['artifact_id']}")
+                except httpx.HTTPError as exc:
+                    st.error(helpers.format_error(exc, context="Could not load artifact"))
+            if artifact_key in state:
+                st.download_button(
+                    "Download",
+                    state[artifact_key],
+                    file_name=artifact["name"],
+                    mime=artifact["media_type"],
+                    key=f"download-{artifact['artifact_id']}{key_suffix}",
+                )
 
 
 def _render_notifications(result: dict[str, Any]) -> None:
+    include_all = is_admin() and st.checkbox("Show notifications from all users", key="automation_notifications_all")
+    page = st.number_input("Notifications page", min_value=1, value=1, step=1, key="automation_notifications_page")
+    if include_all or page > 1:
+        try:
+            result = api_get(
+                "automation/notifications", params={"include_all": include_all, "offset": (page - 1) * 200}
+            )
+        except httpx.HTTPError as exc:
+            st.error(helpers.format_error(exc, context="Could not load notifications"))
+            return
     if st.button("Refresh notifications"):
         st.rerun()
     items = result.get("items", [])
@@ -964,9 +1142,11 @@ def _render_notifications(result: dict[str, Any]) -> None:
 
 
 def _render_schedules() -> None:  # noqa: PLR0915
+    include_all = st.checkbox("Show schedules from all users", value=False) if is_admin() else False
+    page = st.number_input("Schedules page", min_value=1, value=1, step=1, key="automation_schedules_page")
     try:
         definitions = _load_definitions()
-        existing = api_get("automation/schedules")
+        existing = api_get("automation/schedules", params={"include_all": include_all, "offset": (page - 1) * 200})
     except httpx.HTTPError as exc:
         st.error(helpers.format_error(exc, context="Could not load schedules"), icon="🚨")
         return

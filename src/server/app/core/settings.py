@@ -74,9 +74,13 @@ class Settings(SettingsBase, BaseSettings):
     db_pool_size: int = Field(default=6, ge=1, exclude=True)
 
     automation_worker_concurrency: int = Field(default=2, ge=1, le=64, exclude=True)
+    automation_job_concurrency: int = Field(default=2, ge=1, le=64, exclude=True)
     automation_dequeue_wait_seconds: int = Field(default=5, ge=1, le=60, exclude=True)
     automation_worker_heartbeat_seconds: int = Field(default=10, ge=1, le=300, exclude=True)
     automation_agent_timeout_seconds: int = Field(default=900, ge=1, le=86_400, exclude=True)
+    automation_event_retention_days: int = Field(default=30, ge=0, le=36_500, exclude=True)
+    automation_artifact_retention_days: int = Field(default=30, ge=0, le=36_500, exclude=True)
+    automation_job_retention_days: int = Field(default=0, ge=0, le=36_500, exclude=True)
     automation_local_runner_enabled: bool = Field(default=False, exclude=True)
     automation_kubernetes_runner_enabled: bool = Field(default=False, exclude=True)
     automation_kubernetes_isolated_namespace: str = Field(default="", exclude=True)

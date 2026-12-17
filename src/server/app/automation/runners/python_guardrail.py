@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from .base import Runner, RunnerError, RunnerRequest
+from .base import Runner, RunnerError, RunnerRequest, cleanup_or_defer
 
 _BOOTSTRAP = r"""
 import json, sys
@@ -26,7 +26,7 @@ async def run_python_guardrail(
     try:
         result = await runner.execute(handle, request)
     finally:
-        await runner.cleanup(handle)
+        await cleanup_or_defer(runner, handle)
     if result.exit_code != 0:
         raise RunnerError("Python guardrail did not complete successfully")
     try:

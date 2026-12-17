@@ -228,6 +228,7 @@ async def create_definition(
     actor: UUID | None,
     *,
     definition_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> DefinitionDetail:
     """Create an envelope and its first immutable revision atomically."""
     pool = require_core_pool()
@@ -237,6 +238,22 @@ async def create_definition(
         previous_autocommit = conn.autocommit
         conn.autocommit = False
         try:
+            if idempotency_key is not None:
+                if actor is None:
+                    raise ValueError("Idempotency keys require an authenticated actor")
+                from .idempotency import reserve  # noqa: PLC0415
+
+                prior_id = await reserve(
+                    conn,
+                    actor,
+                    "definition",
+                    idempotency_key,
+                    body.model_dump(mode="json", by_alias=True),
+                    definition_id,
+                )
+                if prior_id != definition_id:
+                    await conn.rollback()
+                    return await get_definition(prior_id, include_archived=True)
             await _require_unique_name(conn, spec.kind, body.name)
             await _validate_dependencies(conn, spec)
             actor_bytes = actor.bytes if actor is not None else None

@@ -5,21 +5,23 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from fastmcp import Client
 from pydantic import BaseModel, Field, ValidationError
 
 from server.app.agent_memory.lifecycle import get_agent_memory_lifecycle
 from server.app.auth.dependencies import require_admin, require_authenticated
+from server.app.auth.job_principal import JobPrincipal, job_principal
 from server.app.auth.models import AuthContext
 from server.app.automation import jobs as job_repository
 from server.app.automation import notifications, repository, schedules
 from server.app.automation.calendar import next_fire
 from server.app.automation.export import ExportResult, export_definition
+from server.app.automation.idempotency import IdempotencyConflict, find_previous
 from server.app.automation.job_schemas import (
     JobArtifact,
     JobDetail,
@@ -55,6 +57,16 @@ PageLimit = Annotated[int, Query(ge=1, le=200)]
 PageOffset = Annotated[int, Query(ge=0)]
 
 
+async def _with_principal(context: AuthContext, function, *args):
+    principal = context.principal
+    role = "admin" if "admin" in principal.roles else "member"
+    token = job_principal.set(JobPrincipal(principal.user_id, role, principal.username, context.workspace_key))
+    try:
+        return await function(*args)
+    finally:
+        job_principal.reset(token)
+
+
 class SchedulePreview(BaseModel):
     cron_expression: str = Field(min_length=1, max_length=255)
     timezone: str = Field(min_length=1, max_length=128)
@@ -69,6 +81,8 @@ class ExportRequest(BaseModel):
 
 
 def _translate_repository_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, IdempotencyConflict):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, repository.DefinitionNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, repository.DefinitionConflictError):
@@ -79,6 +93,8 @@ def _translate_repository_error(exc: Exception) -> HTTPException:
 
 
 def _translate_job_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, IdempotencyConflict):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, job_repository.JobNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, job_repository.JobConflictError):
@@ -113,11 +129,23 @@ async def list_automation_definitions(
 async def create_automation_definition(
     body: DefinitionCreate,
     context: AuthContext = Depends(require_admin),
+    idempotency_key: str | None = Header(default=None, min_length=1, max_length=255),
 ) -> DefinitionDetail:
-    issues = await validate_definition(body.spec)
+    if idempotency_key:
+        try:
+            previous = await find_previous(
+                context.principal.user_id, "definition", idempotency_key, body.model_dump(mode="json", by_alias=True)
+            )
+            if previous:
+                return await repository.get_definition(previous, include_archived=True)
+        except Exception as exc:
+            raise _translate_repository_error(exc) from None
+    issues = await _with_principal(context, validate_definition, body.spec)
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump() for issue in issues])
     try:
+        if idempotency_key:
+            return await repository.create_definition(body, context.principal.user_id, idempotency_key=idempotency_key)
         return await repository.create_definition(body, context.principal.user_id)
     except Exception as exc:
         raise _translate_repository_error(exc) from None
@@ -180,7 +208,7 @@ async def update_automation_definition(
     body: DefinitionUpdate,
     context: AuthContext = Depends(require_admin),
 ) -> DefinitionDetail:
-    issues = await validate_definition(body.spec)
+    issues = await _with_principal(context, validate_definition, body.spec)
     if issues:
         raise HTTPException(status_code=422, detail=[issue.model_dump() for issue in issues])
     try:
@@ -229,7 +257,7 @@ async def validate_automation_definition(
     issues: list[ValidationIssue] = []
     try:
         spec = parse_definition_spec(body.spec)
-        issues.extend(await validate_definition(spec))
+        issues.extend(await _with_principal(_context, validate_definition, spec))
     except ValidationError as exc:
         issues.extend(
             ValidationIssue(field=".".join(str(part) for part in error["loc"]), message=error["msg"])
@@ -279,6 +307,16 @@ async def _safe_tool_entries() -> tuple[CatalogEntry, ...]:
     client = Client(mcp)
     async with client:
         tools = await client.list_tools()
+    principal = job_principal.get()
+    member_names = {tool.name for tool in tools}
+    if principal is not None and principal.role == "admin":
+        member = JobPrincipal(principal.user_id, "member", principal.username, principal.workspace)
+        token = job_principal.set(member)
+        try:
+            async with Client(mcp) as member_client:
+                member_names = {tool.name for tool in await member_client.list_tools()}
+        finally:
+            job_principal.reset(token)
     entries = []
     for tool in tools:
         payload = tool.model_dump(by_alias=True, mode="json")
@@ -292,6 +330,7 @@ async def _safe_tool_entries() -> tuple[CatalogEntry, ...]:
                 metadata={
                     "description": payload.get("description"),
                     "schema_hash": hashlib.sha256(canonical.encode()).hexdigest(),
+                    "required_role": "member" if payload["name"] in member_names else "admin",
                 },
             )
         )
@@ -353,7 +392,7 @@ async def get_automation_catalog(
         )
     return AutomationCatalog(
         models=_safe_model_entries(),
-        tools=await _safe_tool_entries(),
+        tools=await _with_principal(_context, _safe_tool_entries),
         vector_stores=_safe_vector_entries(),
         memory_stores=_safe_memory_entries(),
         execution_profiles=tuple(profiles),
@@ -364,8 +403,13 @@ async def get_automation_catalog(
 async def submit_automation_job(
     body: JobSubmit,
     context: AuthContext = Depends(require_authenticated),
+    idempotency_key: str | None = Header(default=None, min_length=1, max_length=255),
 ) -> JobDetail:
     try:
+        if idempotency_key:
+            return await job_repository.submit_job(
+                body, context.principal.user_id, context.principal.roles, idempotency_key=idempotency_key
+            )
         return await job_repository.submit_job(body, context.principal.user_id, context.principal.roles)
     except Exception as exc:
         raise _translate_job_error(exc) from None
@@ -394,8 +438,18 @@ async def preview_automation_schedule(
 
 
 @auth.get("/schedules", response_model=list[schedules.Schedule])
-async def list_automation_schedules(context: AuthContext = Depends(require_authenticated)) -> list[schedules.Schedule]:
-    return await schedules.list_schedules(context.principal.user_id, is_admin="admin" in context.principal.roles)
+async def list_automation_schedules(
+    context: AuthContext = Depends(require_authenticated),
+    limit: PageLimit = 200,
+    offset: PageOffset = 0,
+    include_all: bool = True,
+) -> list[schedules.Schedule]:
+    return await schedules.list_schedules(
+        context.principal.user_id,
+        is_admin="admin" in context.principal.roles and include_all,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @auth.post("/schedules", response_model=schedules.Schedule, status_code=status.HTTP_201_CREATED)
@@ -451,10 +505,16 @@ async def delete_automation_schedule(
 async def list_automation_notifications(
     include_all: bool = False,
     context: AuthContext = Depends(require_authenticated),
+    limit: PageLimit = 200,
+    offset: PageOffset = 0,
 ) -> notifications.NotificationList:
     try:
         return await notifications.list_notifications(
-            context.principal.user_id, is_admin="admin" in context.principal.roles, include_all=include_all
+            context.principal.user_id,
+            is_admin="admin" in context.principal.roles,
+            include_all=include_all,
+            limit=limit,
+            offset=offset,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
@@ -479,10 +539,11 @@ async def list_automation_jobs(
     context: AuthContext = Depends(require_authenticated),
     limit: PageLimit = 100,
     offset: PageOffset = 0,
+    include_all: bool = True,
 ) -> JobList:
     return await job_repository.list_jobs(
         context.principal.user_id,
-        is_admin="admin" in context.principal.roles,
+        is_admin="admin" in context.principal.roles and include_all,
         limit=limit,
         offset=offset,
     )
@@ -492,12 +553,20 @@ async def list_automation_jobs(
 async def get_automation_job(
     job_id: UUID,
     context: AuthContext = Depends(require_authenticated),
+    detail_limit: PageLimit = 200,
+    steps_offset: PageOffset = 0,
+    attempts_offset: PageOffset = 0,
+    evaluations_offset: PageOffset = 0,
 ) -> JobDetail:
     try:
         return await job_repository.get_job(
             job_id,
             context.principal.user_id,
             is_admin="admin" in context.principal.roles,
+            detail_limit=detail_limit,
+            steps_offset=steps_offset,
+            attempts_offset=attempts_offset,
+            evaluations_offset=evaluations_offset,
         )
     except Exception as exc:
         raise _translate_job_error(exc) from None
@@ -596,22 +665,26 @@ async def stream_automation_job_events(
 async def list_automation_job_artifacts(
     job_id: UUID,
     context: AuthContext = Depends(require_authenticated),
+    limit: PageLimit = 200,
+    offset: PageOffset = 0,
 ) -> tuple[JobArtifact, ...]:
     try:
         return await job_repository.list_artifacts(
             job_id,
             context.principal.user_id,
             is_admin="admin" in context.principal.roles,
+            limit=limit,
+            offset=offset,
         )
     except Exception as exc:
         raise _translate_job_error(exc) from None
 
 
-@auth.get("/artifacts/{artifact_id}", response_class=Response)
+@auth.get("/artifacts/{artifact_id}", response_class=StreamingResponse)
 async def get_automation_artifact(
     artifact_id: UUID,
     context: AuthContext = Depends(require_authenticated),
-) -> Response:
+) -> StreamingResponse:
     try:
         artifact = await job_repository.get_artifact(
             artifact_id,
@@ -620,8 +693,9 @@ async def get_automation_artifact(
         )
     except Exception as exc:
         raise _translate_job_error(exc) from None
-    return Response(
-        content=artifact.content,
+    data = artifact.content.encode("utf-8")
+    return StreamingResponse(
+        (data[index : index + 65_536] for index in range(0, len(data), 65_536)),
         media_type=artifact.media_type,
-        headers={"Content-Disposition": f'inline; filename="{artifact.name}"'},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(artifact.name, safe='')}"},
     )

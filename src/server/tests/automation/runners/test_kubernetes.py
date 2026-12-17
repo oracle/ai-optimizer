@@ -146,3 +146,40 @@ def test_container_wrapper_frames_stdout_stderr_and_exit(tmp_path):
     assert rejected.returncode != 0 and any(
         json.loads(line).get("error") == "output_limit" for line in rejected.stdout.splitlines()
     )
+
+
+async def test_reconcile_only_removes_terminal_attempts(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    job, step, finished, running = uuid4(), uuid4(), uuid4(), uuid4()
+
+    def resource(attempt):
+        return {
+            "metadata": {
+                "name": "aio-sandbox-" + uuid4().hex,
+                "labels": {
+                    "aio-job": job.hex,
+                    "aio-step": step.hex,
+                    "aio-attempt": attempt.hex,
+                },
+            }
+        }
+
+    resources = [resource(finished), resource(running)]
+    runner = KubernetesRunner(ExecutionLimits(), "sandbox", 32, "sandbox-node")
+    monkeypatch.setattr(
+        runner,
+        "_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"items": resources})),
+            base_url="https://kube",
+        ),
+    )
+    monkeypatch.setattr(
+        "server.app.automation.runners.kubernetes.execute_sql",
+        AsyncMock(side_effect=[[("SUCCEEDED",)], [("RUNNING",)]]),
+    )
+    cleanup = AsyncMock()
+    monkeypatch.setattr(runner, "cleanup", cleanup)
+    assert await runner.reconcile(None) == 1
+    cleanup.assert_awaited_once_with(resources[0]["metadata"]["name"])

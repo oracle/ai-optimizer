@@ -97,7 +97,6 @@ async def test_validation_reports_missing_and_changed_tools():
     with patch("server.app.automation.validation.Client", return_value=CatalogClient()):
         issues = await validate_definition(spec)
 
-    assert [(issue.field, issue.message) for issue in issues] == [
-        ("tools.0", "Selected tool does not exist"),
-        ("tools.1", "Selected tool input schema has changed"),
-    ]
+    assert issues[0].field == "tools.0" and issues[0].message == "Selected tool does not exist"
+    assert issues[1].field == "tools.1" and "saved " + "b" * 64 in issues[1].message
+    assert "current " in issues[1].message

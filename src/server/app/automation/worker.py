@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import socket
@@ -26,6 +27,10 @@ from .schemas import PipelineDefinition, TaskDefinition
 
 LOGGER = logging.getLogger(__name__)
 _ARTIFACT_LIMIT_BYTES = 8 * 1024 * 1024
+
+
+class JobCapacityExceeded(RuntimeError):
+    """A pipeline already has its configured number of running steps."""
 
 
 @dataclass(frozen=True)
@@ -81,7 +86,8 @@ class AutomationWorker:
         consumers.append(asyncio.create_task(self._schedule_consumer(), name=f"automation-schedules:{self.worker_id}"))
         stop = asyncio.create_task(self._stop.wait())
         tasks = [stop, heartbeat, *consumers]
-        if settings.automation_local_runner_enabled:
+        tasks.append(asyncio.create_task(self._retention_loop(), name=f"automation-retention:{self.worker_id}"))
+        if settings.automation_local_runner_enabled or settings.automation_kubernetes_runner_enabled:
             tasks.append(asyncio.create_task(self._sandbox_cleanup_loop(), name=f"sandbox-cleanup:{self.worker_id}"))
         try:
             await self._heartbeat("READY")
@@ -130,17 +136,60 @@ class AutomationWorker:
             await self._heartbeat("READY")
 
     async def _sandbox_cleanup_loop(self) -> None:
+        from .runners.kubernetes import KubernetesRunner  # noqa: PLC0415
         from .runners.local import PodmanRunner  # noqa: PLC0415
         from .schemas import ExecutionLimits  # noqa: PLC0415
 
-        runner = PodmanRunner(ExecutionLimits())
+        runners = []
+        if settings.automation_local_runner_enabled:
+            runners.append(PodmanRunner(ExecutionLimits()))
+        if settings.automation_kubernetes_runner_enabled and settings.automation_kubernetes_network_enforced:
+            for namespace in (
+                settings.automation_kubernetes_isolated_namespace,
+                settings.automation_kubernetes_restricted_namespace,
+            ):
+                if namespace:
+                    runners.append(
+                        KubernetesRunner(
+                            ExecutionLimits(),
+                            namespace,
+                            settings.automation_kubernetes_pod_pids_limit,
+                            settings.automation_kubernetes_node_label,
+                        )
+                    )
+        while True:
+            for runner in runners:
+                try:
+                    async with require_core_pool().acquire() as conn:
+                        await runner.reconcile(conn)
+                except Exception as exc:
+                    LOGGER.warning("Sandbox resource reconciliation failed category=%s", type(exc).__name__)
+            await asyncio.sleep(60)
+
+    async def _retention_loop(self) -> None:
+        from .retention import prune_history  # noqa: PLC0415
+
         while True:
             try:
                 async with require_core_pool().acquire() as conn:
-                    await runner.reconcile(conn)
+                    previous_autocommit = conn.autocommit
+                    conn.autocommit = False
+                    try:
+                        await prune_history(
+                            conn,
+                            events_days=settings.automation_event_retention_days,
+                            artifacts_days=settings.automation_artifact_retention_days,
+                            jobs_days=settings.automation_job_retention_days,
+                        )
+                        await conn.commit()
+                    except BaseException:
+                        await conn.rollback()
+                        raise
+                    finally:
+                        conn.autocommit = previous_autocommit
             except Exception as exc:
-                LOGGER.warning("Sandbox resource reconciliation failed category=%s", type(exc).__name__)
-            await asyncio.sleep(60)
+                LOGGER.warning("Automation retention failed category=%s", type(exc).__name__)
+            await asyncio.sleep(3600)
 
     async def _schedule_consumer(self) -> None:
         from .scheduler import process_due_schedules  # noqa: PLC0415
@@ -215,18 +264,54 @@ class AutomationWorker:
         if envelope.evaluation_id is not None:
             await self._process_evaluation(dequeue_conn, envelope)
             return
-        claimed = await self._claim(envelope, message_id)
+        try:
+            claimed = await self._claim(envelope, message_id)
+        except JobCapacityExceeded:
+            await enqueue_work(dequeue_conn, envelope, delay_seconds=1)
+            await dequeue_conn.commit()
+            return
         if claimed is None:
             await dequeue_conn.commit()
             return
         self._active.add(claimed.step_id)
+        from .runners.base import deferred_cleanup  # noqa: PLC0415
+
+        pending = []
+        cleanup_token = deferred_cleanup.set(pending)
         try:
             result, failure = await self._execute_with_cancellation(claimed)
-            await self._finish(dequeue_conn, claimed, result=result, failure=failure)
+            await self._publish_with_retry(dequeue_conn, claimed, result=result, failure=failure)
+            for runner, handle in pending:
+                try:
+                    await runner.cleanup(handle)
+                except Exception as exc:
+                    LOGGER.warning("Sandbox cleanup failed category=%s", type(exc).__name__)
         finally:
+            deferred_cleanup.reset(cleanup_token)
             self._active.discard(claimed.step_id)
 
-    async def _claim(self, envelope: QueueEnvelope, message_id: bytes) -> ClaimedStep | None:
+    async def _publish_with_retry(
+        self,
+        conn: oracledb.AsyncConnection,
+        claimed: ClaimedStep,
+        *,
+        result: ExecutionResult | None,
+        failure: StepExecutionError | None,
+    ) -> None:
+        """Retry transient publication errors only while the dequeue transaction is intact."""
+        await execute_sql(conn, "SAVEPOINT aio_before_publication", ignored_error_codes=frozenset())
+        for attempt in range(3):
+            try:
+                await self._finish(conn, claimed, result=result, failure=failure)
+                return
+            except oracledb.OperationalError:
+                if attempt == 2:
+                    raise
+                # This fails closed if the session or transaction was lost, including an uncertain commit.
+                await execute_sql(conn, "ROLLBACK TO SAVEPOINT aio_before_publication", ignored_error_codes=frozenset())
+                await asyncio.sleep(0.1 * (2**attempt))
+
+    async def _claim(self, envelope: QueueEnvelope, message_id: bytes) -> ClaimedStep | None:  # noqa: PLR0911, PLR0915
         pool = require_core_pool()
         async with pool.acquire() as conn:
             previous_autocommit = conn.autocommit
@@ -244,7 +329,7 @@ class AutomationWorker:
                       JOIN aio_job_steps s ON s.job_id = j.job_id
                       JOIN aio_users u ON u.user_id = j.submitted_by_user_id
                      WHERE j.job_id = :job_id AND s.step_id = :step_id
-                     FOR UPDATE
+                     FOR UPDATE OF j.status
                     """,
                     binds={"job_id": envelope.job_id.bytes, "step_id": envelope.step_id.bytes},
                     max_rows=1,
@@ -288,6 +373,16 @@ class AutomationWorker:
                 if step_status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                     await conn.rollback()
                     return None
+                if step_status != "RUNNING":
+                    active = await execute_sql(
+                        conn,
+                        "SELECT COUNT(*) FROM aio_job_steps WHERE job_id=:job AND status='RUNNING'",
+                        {"job": envelope.job_id.bytes},
+                        max_rows=1,
+                    )
+                    if active and int(active[0][0]) >= settings.automation_job_concurrency:
+                        await conn.rollback()
+                        raise JobCapacityExceeded()
                 if step_status == "RUNNING":
                     running = await execute_sql(
                         conn,
@@ -296,6 +391,46 @@ class AutomationWorker:
                     )
                     if running and running[0][0] != message_id:
                         await conn.rollback()
+                        return None
+                    saved = json.loads(snapshot) if isinstance(snapshot, str) else snapshot
+                    task = saved.get("tasks", {}).get(node_name, {}).get("spec", {})
+                    if any(tool.get("retry_safety") != "idempotent" for tool in task.get("tools", [])) or (
+                        task.get("execution_profile") and task.get("sandbox_retry_safety") != "idempotent"
+                    ):
+                        error = {
+                            "category": "UNSAFE_REDELIVERY",
+                            "message": "The previous attempt may have invoked a tool that is not safe to retry",
+                        }
+                        await execute_sql(
+                            conn,
+                            "UPDATE aio_job_attempts SET status='INTERRUPTED', finished=SYSTIMESTAMP "
+                            "WHERE step_id=:step AND status='RUNNING'",
+                            {"step": envelope.step_id.bytes},
+                        )
+                        await execute_sql(
+                            conn,
+                            "UPDATE aio_job_steps SET status='FAILED', error=:error, finished=SYSTIMESTAMP "
+                            "WHERE step_id=:step",
+                            {"step": envelope.step_id.bytes, "error": error},
+                            input_sizes={"error": oracledb.DB_TYPE_JSON},
+                        )
+                        await execute_sql(
+                            conn,
+                            "UPDATE aio_job_steps SET status='CANCELLED', finished=SYSTIMESTAMP "
+                            "WHERE job_id=:job AND step_id<>:step AND status IN ('WAITING','QUEUED')",
+                            {"job": envelope.job_id.bytes, "step": envelope.step_id.bytes},
+                        )
+                        await execute_sql(
+                            conn,
+                            "UPDATE aio_jobs SET status='FAILED', error=:error, finished=SYSTIMESTAMP "
+                            "WHERE job_id=:job",
+                            {"job": envelope.job_id.bytes, "error": error},
+                            input_sizes={"error": oracledb.DB_TYPE_JSON},
+                        )
+                        await jobs.record_event(
+                            conn, envelope.job_id, "UNSAFE_REDELIVERY", error, step_id=envelope.step_id
+                        )
+                        await conn.commit()
                         return None
 
                 if user_status != "ACTIVE" or user_role not in {"ADMIN", "MEMBER"}:
@@ -418,6 +553,7 @@ class AutomationWorker:
         claimed: ClaimedStep,
     ) -> tuple[ExecutionResult | None, StepExecutionError | None]:
         timeout = self._timeout_seconds(claimed)
+        from .retrieval import retrieval_sink  # noqa: PLC0415
         from .runners.base import ExecutionIdentity, execution_identity, log_sink  # noqa: PLC0415
 
         async def stream_sandbox_log(run_id: UUID, content: str) -> None:
@@ -431,14 +567,31 @@ class AutomationWorker:
                 )
                 await conn.commit()
 
+        async def record_retrieval(binding) -> None:
+            async with require_core_pool().acquire() as conn:
+                await jobs.record_event(
+                    conn,
+                    claimed.job_id,
+                    "VECTOR_STORE_QUERIED",
+                    {
+                        "database_alias": binding.database_alias,
+                        "vector_store": binding.vector_store,
+                        "attempt": claimed.attempt_number,
+                    },
+                    step_id=claimed.step_id,
+                )
+                await conn.commit()
+
         token = execution_identity.set(ExecutionIdentity(claimed.job_id, claimed.step_id, claimed.attempt_id))
         log_token = log_sink.set(stream_sandbox_log)
+        retrieval_token = retrieval_sink.set(record_retrieval)
         try:
             execution = asyncio.create_task(
                 execute_frozen_step(claimed.snapshot, claimed.node_name, claimed.step_input),
                 name=f"automation-execution:{claimed.step_id}",
             )
         finally:
+            retrieval_sink.reset(retrieval_token)
             log_sink.reset(log_token)
             execution_identity.reset(token)
         try:
@@ -523,7 +676,7 @@ class AutomationWorker:
             await self._record_guardrails(conn, claimed, result.guardrails)
             if claimed.snapshot["target"]["kind"] != "agent":
                 task = TaskDefinition.model_validate(claimed.snapshot["tasks"][claimed.node_name]["spec"])
-                if task.agent_memory:
+                if task.agent_memory and claimed.snapshot.get("use_agent_memory", True):
                     from .memory import append_result  # noqa: PLC0415
 
                     try:
@@ -567,6 +720,7 @@ class AutomationWorker:
                         "attempt": claimed.attempt_number,
                         "score": check.get("score"),
                         "usage": check.get("usage"),
+                        "duration_ms": check.get("duration_ms"),
                     },
                 },
                 input_sizes={"report": oracledb.DB_TYPE_JSON},
@@ -586,6 +740,7 @@ class AutomationWorker:
                     "status": check.get("status", "PASSED" if check["passed"] else "FAILED"),
                     "score": check.get("score"),
                     "usage": check.get("usage"),
+                    "duration_ms": check.get("duration_ms"),
                 },
                 step_id=claimed.step_id,
             )
@@ -662,8 +817,9 @@ class AutomationWorker:
         content = logs.encode("utf-8")[:_ARTIFACT_LIMIT_BYTES].decode("utf-8", errors="ignore")
         await execute_sql(
             conn,
-            "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes) "
-            "VALUES (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', :content, :size_bytes)",
+            "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes, "
+            "attempt_id, sha256) VALUES (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', "
+            ":content, :size_bytes, :attempt_id, :sha256)",
             binds={
                 "artifact_id": uuid4().bytes,
                 "job_id": claimed.job_id.bytes,
@@ -671,6 +827,8 @@ class AutomationWorker:
                 "name": f"{claimed.node_name}-attempt-{claimed.attempt_number}.log",
                 "content": content,
                 "size_bytes": len(content.encode("utf-8")),
+                "attempt_id": claimed.attempt_id.bytes,
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
             },
             input_sizes={"content": oracledb.DB_TYPE_CLOB},
             ignored_error_codes=frozenset(),
@@ -690,6 +848,11 @@ class AutomationWorker:
             and claimed.attempt_number <= policy.max_retries
             and failure.category in policy.retryable_categories
         )
+        task_data = claimed.snapshot.get("tasks", {}).get(claimed.node_name, {}).get("spec", {})
+        if any(tool.get("retry_safety") != "idempotent" for tool in task_data.get("tools", [])):
+            retry = False
+        if task_data.get("execution_profile") and task_data.get("sandbox_retry_safety") != "idempotent":
+            retry = False
         await self._finish_attempt(conn, claimed, "FAILED", error=error)
         await self._record_sandbox_logs(conn, claimed, failure.logs)
         if retry and policy is not None:
@@ -766,9 +929,10 @@ class AutomationWorker:
                 conn,
                 """
                 INSERT INTO aio_job_artifacts
-                    (artifact_id, job_id, step_id, name, media_type, content, size_bytes)
+                    (artifact_id, job_id, step_id, name, media_type, content, size_bytes, attempt_id, sha256)
                 VALUES
-                    (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', :content, :size_bytes)
+                    (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', :content, :size_bytes,
+                     :attempt_id, :sha256)
                 """,
                 binds={
                     "artifact_id": uuid4().bytes,
@@ -777,6 +941,8 @@ class AutomationWorker:
                     "name": f"{claimed.node_name}.txt",
                     "content": result.text,
                     "size_bytes": len(content),
+                    "attempt_id": claimed.attempt_id.bytes,
+                    "sha256": hashlib.sha256(content).hexdigest(),
                 },
                 input_sizes={"content": oracledb.DB_TYPE_CLOB},
                 ignored_error_codes=frozenset(),
@@ -787,9 +953,10 @@ class AutomationWorker:
             content_expression = ":content" if content_text else "EMPTY_CLOB()"
             await execute_sql(
                 conn,
-                "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes) "
+                "INSERT INTO aio_job_artifacts (artifact_id, job_id, step_id, name, media_type, content, size_bytes, "
+                "attempt_id, sha256) "
                 "VALUES (:artifact_id, :job_id, :step_id, :name, 'text/plain; charset=utf-8', "
-                f"{content_expression}, :size_bytes)",
+                f"{content_expression}, :size_bytes, :attempt_id, :sha256)",
                 binds={
                     "artifact_id": uuid4().bytes,
                     "job_id": claimed.job_id.bytes,
@@ -797,6 +964,8 @@ class AutomationWorker:
                     "name": artifact["name"],
                     **({"content": content_text} if content_text else {}),
                     "size_bytes": len(content_text.encode("utf-8")),
+                    "attempt_id": claimed.attempt_id.bytes,
+                    "sha256": hashlib.sha256(content_text.encode("utf-8")).hexdigest(),
                 },
                 input_sizes={"content": oracledb.DB_TYPE_CLOB} if content_text else {},
                 ignored_error_codes=frozenset(),
@@ -805,7 +974,11 @@ class AutomationWorker:
             conn,
             claimed.job_id,
             "STEP_SUCCEEDED",
-            {"node_name": claimed.node_name, "attempt": claimed.attempt_number},
+            {
+                "node_name": claimed.node_name,
+                "attempt": claimed.attempt_number,
+                "instruction_sha256": result.instruction_sha256,
+            },
             step_id=claimed.step_id,
         )
         if claimed.snapshot["target"]["kind"] != "agent":

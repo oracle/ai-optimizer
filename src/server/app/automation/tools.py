@@ -5,17 +5,18 @@ import json
 from uuid import UUID
 
 from langchain_core.tools import StructuredTool
-from mcp.server.auth.middleware.auth_context import auth_context_var
-from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from mcp.server.auth.provider import AccessToken
 
+from server.app.auth.job_principal import JobPrincipal, job_principal
 from server.app.auth.models import workspace_key
 from server.app.auth.repository import get_user_by_id
 from server.app.auth.workspace import ensure_workspace
 from server.app.automation.telemetry import operation
 from server.app.core.mcp import mcp
+from server.app.core.settings import resolve_client
+from server.app.mcp.proxies.sqlcl import automation_tool_role
 
 from .retrieval import retrieve_context
+from .runners.base import execution_identity
 from .schemas import TaskDefinition
 
 
@@ -26,27 +27,26 @@ async def selected_tools(task: TaskDefinition, user_id: UUID) -> list[Structured
     user = await get_user_by_id(user_id)
     if user is None or user.status != "active":
         raise ValueError("The submitting user is not active")
-    identity = AccessToken(
-        token="",
-        client_id=str(user_id),
-        scopes=[],
-        subject=user.subject or user.username,
-        claims={"roles": [user.role], "username": user.username, "workspace": key},
-    )
-    reset = auth_context_var.set(AuthenticatedUser(identity))
+    reset = job_principal.set(JobPrincipal(user_id, user.role, user.username, key))
     try:
         catalog = {tool.name: tool for tool in await mcp.list_tools()}
     finally:
-        auth_context_var.reset(reset)
+        job_principal.reset(reset)
     selected = []
     for binding in task.tools:
+        if binding.name.startswith("sqlcl_") and resolve_client(key).deep_data_security.enabled:
+            raise ValueError("Background jobs cannot reuse an interactive Deep Data Security connection")
+        if automation_tool_role(binding.name) == "admin" and user.role != "admin":
+            raise ValueError(f"Selected tool {binding.name} requires an administrator")
         tool = catalog.get(binding.name)
         if tool is None:
             raise ValueError(f"Selected tool {binding.name} is unavailable")
         schema = tool.parameters
         digest = hashlib.sha256(json.dumps(schema, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
         if digest != binding.schema_hash:
-            raise ValueError(f"Selected tool {binding.name} changed its input schema")
+            raise ValueError(
+                f"Selected tool {binding.name} changed its input schema (saved {binding.schema_hash}, current {digest})"
+            )
 
         def bind_tool(tool_name):
             async def call_tool(**arguments):
@@ -65,18 +65,21 @@ async def selected_tools(task: TaskDefinition, user_id: UUID) -> list[Structured
                 if not task.vector_stores:
                     raise ValueError("The task has no selected vector stores")
                 return await retrieve_context(task.vector_stores, str(arguments.get("question", "")), user_id)
-            token = AccessToken(
-                token="",
-                client_id=str(user_id),
-                scopes=[],
-                subject=user.subject or user.username,
-                claims={"roles": [user.role], "username": user.username, "workspace": key},
+            execution = execution_identity.get()
+            reset = job_principal.set(
+                JobPrincipal(
+                    user_id,
+                    user.role,
+                    user.username,
+                    key,
+                    execution.job_id if execution else None,
+                    execution.step_id if execution else None,
+                )
             )
-            reset = auth_context_var.set(AuthenticatedUser(token))
             try:
                 return str(await mcp.call_tool(tool_name, arguments))
             finally:
-                auth_context_var.reset(reset)
+                job_principal.reset(reset)
 
         selected.append(
             StructuredTool.from_function(

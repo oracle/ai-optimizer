@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
-from .base import Runner, RunnerError, RunnerRequest
+from .base import Runner, RunnerError, RunnerRequest, cleanup_or_defer
 
 _COLLECTOR = r"""
 import json, os, stat, subprocess, sys
@@ -57,7 +57,7 @@ async def collect_text_artifacts(
     try:
         result = await runner.execute(handle, wrapped)
     finally:
-        await runner.cleanup(handle)
+        await cleanup_or_defer(runner, handle)
     if result.exit_code:
         raise RunnerError("Sandbox command or artifact collection failed")
     try:

@@ -66,3 +66,24 @@ async def test_job_not_found_is_http_404(app_client, auth_headers, monkeypatch):
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Job was not found"}
+
+
+async def test_artifact_stream_is_bounded_and_filename_is_encoded(app_client, auth_headers, monkeypatch):
+    from server.app.automation.job_schemas import JobArtifactContent
+
+    artifact_id = uuid4()
+    body = "x" * 100_000
+    artifact = JobArtifactContent(
+        artifact_id=artifact_id,
+        job_id=uuid4(),
+        step_id=None,
+        name='quoted"name.txt',
+        media_type="text/plain",
+        size_bytes=len(body),
+        created=datetime.now(UTC),
+        content=body,
+    )
+    monkeypatch.setattr(jobs, "get_artifact", AsyncMock(return_value=artifact))
+    response = await app_client.get(f"/v1/automation/artifacts/{artifact_id}", headers=auth_headers)
+    assert response.status_code == 200 and response.text == body
+    assert "%22" in response.headers["content-disposition"]

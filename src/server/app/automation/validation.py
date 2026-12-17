@@ -6,6 +6,7 @@ import json
 from fastmcp import Client
 
 from server.app.agent_memory.lifecycle import get_agent_memory_lifecycle
+from server.app.auth.job_principal import JobPrincipal, job_principal
 from server.app.core.mcp import mcp
 from server.app.core.settings import settings
 from server.app.models.litellm_utils import find_model
@@ -54,22 +55,65 @@ def _validate_models(spec: DefinitionSpec) -> list[ValidationIssue]:
 
 async def _validate_tools(spec: TaskDefinition) -> list[ValidationIssue]:
     if not spec.tools:
+        if spec.execution_profile and spec.retry.max_retries and spec.sandbox_retry_safety != "idempotent":
+            return [
+                ValidationIssue(
+                    field="sandbox_retry_safety", message="Declare the sandbox safe before enabling retries"
+                )
+            ]
         return []
     client = Client(mcp)
     async with client:
         live_tools = await client.list_tools()
+    principal = job_principal.get()
+    member_names = {tool.model_dump(by_alias=True, mode="json")["name"] for tool in live_tools}
+    if principal is not None and principal.role == "admin":
+        token = job_principal.set(JobPrincipal(principal.user_id, "member", principal.username, principal.workspace))
+        try:
+            async with Client(mcp) as member_client:
+                member_names = {
+                    tool.model_dump(by_alias=True, mode="json")["name"] for tool in await member_client.list_tools()
+                }
+        finally:
+            job_principal.reset(token)
     live_hashes = {}
     for tool in live_tools:
         payload = tool.model_dump(by_alias=True, mode="json")
         canonical = json.dumps(payload.get("inputSchema", {}), separators=(",", ":"), sort_keys=True)
         live_hashes[payload["name"]] = hashlib.sha256(canonical.encode()).hexdigest()
     issues = []
+    if spec.retry.max_retries:
+        if spec.execution_profile and spec.sandbox_retry_safety != "idempotent":
+            issues.append(
+                ValidationIssue(
+                    field="sandbox_retry_safety", message="Declare the sandbox safe before enabling retries"
+                )
+            )
+        issues.extend(
+            ValidationIssue(
+                field=f"tools.{index}.retry_safety", message="Declare this tool idempotent before enabling retries"
+            )
+            for index, tool in enumerate(spec.tools)
+            if tool.retry_safety != "idempotent"
+        )
     for index, tool in enumerate(spec.tools):
+        actual_role = "member" if tool.name in member_names else "admin"
+        if tool.name in live_hashes and tool.required_role != actual_role:
+            issues.append(
+                ValidationIssue(
+                    field=f"tools.{index}.required_role", message="Tool role differs from its current policy"
+                )
+            )
         live_hash = live_hashes.get(tool.name)
         if live_hash is None:
             issues.append(ValidationIssue(field=f"tools.{index}", message="Selected tool does not exist"))
         elif live_hash != tool.schema_hash:
-            issues.append(ValidationIssue(field=f"tools.{index}", message="Selected tool input schema has changed"))
+            issues.append(
+                ValidationIssue(
+                    field=f"tools.{index}",
+                    message=f"Selected tool input schema has changed (saved {tool.schema_hash}, current {live_hash})",
+                )
+            )
     return issues
 
 

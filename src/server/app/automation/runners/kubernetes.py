@@ -7,10 +7,12 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
 
 from server.app.automation.telemetry import operation
+from server.app.database.sql import execute_sql
 
 from ..schemas import ExecutionLimits
 from .base import RunnerError, RunnerOutputLimit, RunnerRequest, RunnerResult, log_sink, validate_request
@@ -103,7 +105,6 @@ class KubernetesRunner:
             "metadata": {"name": name, "labels": labels},
             "spec": {
                 "backoffLimit": 0,
-                "ttlSecondsAfterFinished": 3600,
                 "activeDeadlineSeconds": limits.timeout_seconds,
                 "template": {
                     "metadata": {"labels": labels},
@@ -200,6 +201,26 @@ class KubernetesRunner:
         return name
 
     async def execute(self, handle: str, request: RunnerRequest) -> RunnerResult:
+        try:
+            return await self._execute(handle, request)
+        except BaseException:
+            # Suspend the Job to stop execution while keeping its record until publication.
+            if self._requests.get(handle) != request:
+                raise
+            try:
+                async with self._client() as client:
+                    response = await client.patch(
+                        f"/apis/batch/v1/namespaces/{self.namespace}/jobs/{self._name(handle)}",
+                        json={"spec": {"suspend": True}},
+                        headers={"Content-Type": "application/merge-patch+json"},
+                    )
+                    if response.status_code != 404:
+                        response.raise_for_status()
+            except Exception:
+                pass
+            raise
+
+    async def _execute(self, handle: str, request: RunnerRequest) -> RunnerResult:
         self._name(handle)
         if self._requests.get(handle) != request:
             raise RunnerError("Sandbox request does not match its creation request")
@@ -262,3 +283,36 @@ class KubernetesRunner:
             if response.status_code != 404:
                 response.raise_for_status()
         self._requests.pop(handle, None)
+
+    async def reconcile(self, conn) -> int:
+        """Remove only sandbox resources whose Oracle attempt has become terminal."""
+        async with self._client() as client:
+            response = await client.get(
+                f"/apis/batch/v1/namespaces/{self.namespace}/jobs",
+                params={"labelSelector": "app.kubernetes.io/component=automation-sandbox"},
+            )
+            response.raise_for_status()
+            resources = response.json().get("items", [])
+        removed = 0
+        for resource in resources:
+            metadata = resource.get("metadata", {})
+            labels = metadata.get("labels", {})
+            name = metadata.get("name", "")
+            try:
+                job_id = UUID(hex=labels["aio-job"])
+                step_id = UUID(hex=labels["aio-step"])
+                attempt_id = UUID(hex=labels["aio-attempt"])
+                self._name(name)
+            except (KeyError, TypeError, ValueError, RunnerError):
+                continue
+            rows = await execute_sql(
+                conn,
+                "SELECT a.status FROM aio_job_attempts a JOIN aio_job_steps s ON s.step_id=a.step_id "
+                "WHERE a.attempt_id=:attempt AND s.step_id=:step AND s.job_id=:job",
+                {"attempt": attempt_id.bytes, "step": step_id.bytes, "job": job_id.bytes},
+                max_rows=1,
+            )
+            if rows and str(rows[0][0]).upper() in {"SUCCEEDED", "FAILED", "INTERRUPTED", "CANCELLED"}:
+                await self.cleanup(name)
+                removed += 1
+        return removed

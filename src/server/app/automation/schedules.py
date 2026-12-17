@@ -87,13 +87,16 @@ _SELECT = (
 )
 
 
-async def list_schedules(user_id: UUID, *, is_admin: bool) -> list[Schedule]:
+async def list_schedules(user_id: UUID, *, is_admin: bool, limit: int = 200, offset: int = 0) -> list[Schedule]:
     pool = require_core_pool()
     async with pool.acquire() as conn:
         rows = await execute_sql(
             conn,
-            _SELECT + ("" if is_admin else " WHERE owner_user_id = :owner") + " ORDER BY created DESC",
-            {} if is_admin else {"owner": user_id.bytes},
+            _SELECT
+            + ("" if is_admin else " WHERE owner_user_id = :owner")
+            + " ORDER BY created DESC, schedule_id DESC OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY",
+            {"limit": limit, "offset": offset, **({} if is_admin else {"owner": user_id.bytes})},
+            max_rows=limit,
         )
     return [_row(row) for row in rows or []]
 

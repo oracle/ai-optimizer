@@ -36,7 +36,9 @@ class NotificationNotFoundError(LookupError):
     """The notification does not exist in the caller's visible scope."""
 
 
-async def list_notifications(user_id: UUID, *, is_admin: bool = False, include_all: bool = False) -> NotificationList:
+async def list_notifications(
+    user_id: UUID, *, is_admin: bool = False, include_all: bool = False, limit: int = 200, offset: int = 0
+) -> NotificationList:
     if include_all and not is_admin:
         raise PermissionError("Only administrators may view other users' notifications")
     predicate = "1=1" if include_all else "owner_user_id = :user_id"
@@ -46,8 +48,10 @@ async def list_notifications(user_id: UUID, *, is_admin: bool = False, include_a
         rows = await execute_sql(
             conn,
             f"SELECT notification_id, owner_user_id, job_id, event_type, created, read_at "
-            f"FROM aio_notifications WHERE {predicate} ORDER BY created DESC FETCH FIRST 200 ROWS ONLY",
-            binds,
+            f"FROM aio_notifications WHERE {predicate} ORDER BY created DESC, notification_id DESC "
+            "OFFSET :offset ROWS FETCH NEXT :limit ROWS ONLY",
+            {**binds, "limit": limit, "offset": offset},
+            max_rows=limit,
         )
         counts = await execute_sql(
             conn, f"SELECT COUNT(*) FROM aio_notifications WHERE {predicate} AND read_at IS NULL", binds, max_rows=1

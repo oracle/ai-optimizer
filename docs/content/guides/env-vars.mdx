@@ -158,6 +158,18 @@ These variables configure the required database connection. Username, password, 
 | `AIO_DB_WALLET_LOCATION` | Path to the wallet directory for mTLS connections | _(none)_ |
 | `AIO_DB_POOL_SIZE`       | Maximum database connection pool size             | `6`      |
 
+`AIO_AUTOMATION_JOB_CONCURRENCY` limits concurrent steps per job across workers and defaults to `2`.
+
+#### Automation retention
+
+Workers periodically prune expired history for terminal jobs. These settings must be consistent across worker replicas. A value of `0` disables the corresponding cleanup.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AIO_AUTOMATION_EVENT_RETENTION_DAYS` | Age in days for job events | `30` |
+| `AIO_AUTOMATION_ARTIFACT_RETENTION_DAYS` | Age in days for job artifacts | `30` |
+| `AIO_AUTOMATION_JOB_RETENTION_DAYS` | Age in days for completed job metadata | `0` |
+
 #### Local automation sandbox
 
 The local Podman runner is disabled by default. Set `AIO_AUTOMATION_LOCAL_RUNNER_ENABLED=true` on both API and worker processes only where the worker can invoke Podman. Execution profiles must stay within these operator-configured limits:
