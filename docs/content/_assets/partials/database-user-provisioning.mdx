@@ -1,0 +1,103 @@
+{/* Copyright (c) 2024, 2026, Oracle and/or its affiliates. */}
+{/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
+
+Set the constants at the beginning of the block before running it:
+
+| Setting | Description |
+| --- | --- |
+| `c_user_name` | Application username. Use an uppercase, unquoted name. |
+| `c_user_password` | Password used only when creating the user. The block does not change an existing user's password. |
+
+The block grants the complete AI Optimizer privilege set, including member administration, Deep Data Security, scheduled jobs, and transactional event queue administration. It also grants unlimited quota on the user's default permanent tablespace and creates `AIO_DDS_ROLE` if needed.
+
+```sql
+DECLARE
+    c_user_name                 CONSTANT VARCHAR2(128) := 'DEMO';
+    c_user_password             CONSTANT VARCHAR2(128) := 'MYSUPERSECRET';
+    l_user_count    PLS_INTEGER;
+    l_role_count    PLS_INTEGER;
+    l_default_perm  database_properties.property_value%TYPE;
+    l_default_temp  database_properties.property_value%TYPE;
+    l_sql           VARCHAR2(1000);
+
+    PROCEDURE grant_to_user(p_privilege VARCHAR2) IS
+    BEGIN
+        EXECUTE IMMEDIATE 'GRANT ' || p_privilege || ' TO ' ||
+            DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
+    END;
+BEGIN
+    SELECT COUNT(*)
+    INTO l_user_count
+    FROM dba_users
+    WHERE username = c_user_name;
+
+    IF l_user_count = 0 THEN
+        SELECT property_value
+        INTO l_default_perm
+        FROM database_properties
+        WHERE property_name = 'DEFAULT_PERMANENT_TABLESPACE';
+
+        SELECT property_value
+        INTO l_default_temp
+        FROM database_properties
+        WHERE property_name = 'DEFAULT_TEMP_TABLESPACE';
+
+        l_sql := 'CREATE USER ' || DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) ||
+                 ' IDENTIFIED BY ' || DBMS_ASSERT.ENQUOTE_NAME(c_user_password, FALSE) ||
+                 ' DEFAULT TABLESPACE ' || DBMS_ASSERT.ENQUOTE_NAME(l_default_perm, FALSE) ||
+                 ' TEMPORARY TABLESPACE ' || DBMS_ASSERT.ENQUOTE_NAME(l_default_temp, FALSE);
+        EXECUTE IMMEDIATE l_sql;
+    END IF;
+
+    SELECT default_tablespace
+    INTO l_default_perm
+    FROM dba_users
+    WHERE username = c_user_name;
+
+    -- Privileges for AI Optimizer and Agent Memory
+    grant_to_user('DB_DEVELOPER_ROLE');
+    grant_to_user('CREATE ROLE');
+    grant_to_user('CREATE JOB');
+    grant_to_user('EXECUTE ON SYS.DBMS_AQ');
+    grant_to_user('EXECUTE ON SYS.DBMS_AQADM');
+
+    -- Privileges for Database Authentication
+    grant_to_user('CREATE END USER');
+    grant_to_user('ALTER END USER');
+    grant_to_user('DROP END USER');
+    grant_to_user('SELECT ON DBA_END_USERS');
+
+    -- Privileges for Deep Data Security
+    grant_to_user('CREATE DATA ROLE');
+    grant_to_user('DROP DATA ROLE');
+    grant_to_user('GRANT ANY DATA ROLE');
+    grant_to_user('CREATE DATA GRANT');
+    grant_to_user('ADMINISTER ANY DATA GRANT');
+    grant_to_user('CREATE END USER CONTEXT');
+    grant_to_user('CREATE END USER SECURITY CONTEXT');
+    grant_to_user('SELECT ON DBA_DATA_ROLES');
+    grant_to_user('SELECT ON DBA_DATA_ROLE_GRANTS');
+
+    SELECT COUNT(*)
+    INTO l_role_count
+    FROM dba_roles
+    WHERE role = 'AIO_DDS_ROLE';
+
+    IF l_role_count = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE ROLE AIO_DDS_ROLE';
+    END IF;
+
+    EXECUTE IMMEDIATE 'GRANT CREATE SESSION TO AIO_DDS_ROLE';
+    EXECUTE IMMEDIATE 'GRANT AIO_DDS_ROLE TO ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' WITH ADMIN OPTION';
+
+    EXECUTE IMMEDIATE 'ALTER USER ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' DEFAULT ROLE ALL';
+
+    EXECUTE IMMEDIATE 'ALTER USER ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' QUOTA UNLIMITED ON ' ||
+        DBMS_ASSERT.ENQUOTE_NAME(l_default_perm, FALSE);
+END;
+/
+EXIT;
+```

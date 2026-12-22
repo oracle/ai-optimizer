@@ -22,6 +22,94 @@ class WorkQueueUnavailable(RuntimeError):
     """Raised when the required TXEventQ is absent or unusable."""
 
 
+async def initialize_work_queues(conn: oracledb.AsyncConnection) -> None:
+    """Create and start the application-owned TXEventQs when needed."""
+    await execute_sql(
+        conn,
+        """
+        DECLARE
+            l_queue_count PLS_INTEGER;
+            l_enqueue_enabled VARCHAR2(8);
+            l_dequeue_enabled VARCHAR2(8);
+        BEGIN
+            FOR queue_config IN (
+                SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name,
+                       'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name,
+                       'AI Optimizer durable automation work' AS queue_comment
+                  FROM dual
+                UNION ALL
+                SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE', NULL FROM dual
+                UNION ALL
+                SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION', NULL FROM dual
+            ) LOOP
+                SELECT COUNT(*) INTO l_queue_count
+                  FROM user_queues
+                 WHERE name = queue_config.queue_name;
+
+                IF l_queue_count = 0 THEN
+                    BEGIN
+                        DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
+                            queue_name => queue_config.queue_name,
+                            queue_payload_type => 'RAW',
+                            multiple_consumers => FALSE,
+                            max_retries => 3,
+                            comment => queue_config.queue_comment
+                        );
+                    EXCEPTION WHEN OTHERS THEN
+                        SELECT COUNT(*) INTO l_queue_count
+                          FROM user_queues
+                         WHERE name = queue_config.queue_name;
+                        IF l_queue_count = 0 THEN
+                            RAISE;
+                        END IF;
+                    END;
+                END IF;
+
+                SELECT COUNT(*) INTO l_queue_count
+                  FROM user_queues
+                 WHERE name = queue_config.exception_name;
+
+                IF l_queue_count = 0 THEN
+                    BEGIN
+                        DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
+                            queue_name => queue_config.queue_name,
+                            exception_queue_name => queue_config.exception_name
+                        );
+                    EXCEPTION WHEN OTHERS THEN
+                        SELECT COUNT(*) INTO l_queue_count
+                          FROM user_queues
+                         WHERE name = queue_config.exception_name;
+                        IF l_queue_count = 0 THEN
+                            RAISE;
+                        END IF;
+                    END;
+                END IF;
+
+                SELECT enqueue_enabled, dequeue_enabled
+                  INTO l_enqueue_enabled, l_dequeue_enabled
+                  FROM user_queues
+                 WHERE name = queue_config.queue_name;
+
+                IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
+                    BEGIN
+                        DBMS_AQADM.START_QUEUE(queue_name => queue_config.queue_name);
+                    EXCEPTION WHEN OTHERS THEN
+                        SELECT enqueue_enabled, dequeue_enabled
+                          INTO l_enqueue_enabled, l_dequeue_enabled
+                          FROM user_queues
+                         WHERE name = queue_config.queue_name;
+                        IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
+                            RAISE;
+                        END IF;
+                    END;
+                END IF;
+            END LOOP;
+        END;
+        """,
+        ignored_error_codes=frozenset(),
+    )
+
+
 async def verify_work_queue(conn: oracledb.AsyncConnection) -> None:
     """Fail with an actionable error unless both persistent queues are started."""
     rows = await execute_sql(

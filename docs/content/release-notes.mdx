@@ -13,8 +13,8 @@ sidebar_position: 40
 ### Upgrade considerations
 
 - On first startup after upgrade, AI Optimizer initializes Oracle AI Agent Memory objects in the application database. Ensure the application database user has the [documented schema-creation privileges](./guides/database#database-user).
-- Agent, task, and pipeline execution requires the persistent Oracle Transactional Event Queues created by the deployment bootstrap and `EXECUTE` on `SYS.DBMS_AQ` for the application identity. Existing externally managed databases must apply the [documented queue setup](./guides/database#database-user) before starting this release.
-- Task evaluations use a separate transactional event queue, provisioned with its exception queue by the same database bootstrap. Apply the updated [queue setup](./guides/database#automation-transactional-event-queue) before upgrading an externally managed database.
+- Agent, task, and pipeline execution requires persistent Oracle Transactional Event Queues. The Server creates its application-owned queues on startup when the application identity has the [documented queue-management permissions](./guides/database#database-user).
+- Task evaluations use a separate transactional event queue and exception queue created by the same Server initialization. Grant the updated [queue-management permissions](./guides/database#database-user) before upgrading an externally managed database.
 - OCI IAM deployments using Autonomous Database require a database OAuth resource, a separate confidential Server client scoped to `connect`, and the dedicated Agent Memory runtime account. The [IaC stack](./advanced-guides/iac#oci-iam-authentication) configures these for a new Autonomous Database; [existing-database deployments](./guides/access-control#agent-memory-with-oci-iam-and-autonomous-ai-database) and [standalone Helm deployments](./advanced-guides/k8s-helm#protect-agent-memory-with-oci-iam) must provide them.
 
 ### Highlights

@@ -497,7 +497,7 @@ def test_authentication_setup_runs_after_database_initialization():
         assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in database_script
 
 
-def test_automation_worker_and_txeq_bootstrap_render_by_default():
+def test_automation_worker_and_txeq_privileges_render_by_default():
     result = _render(
         "client.cookieSecret=cccccccccccccccccccccccccccccccc",
         "server.database.type=SIDB-FREE",
@@ -529,10 +529,9 @@ def test_automation_worker_and_txeq_bootstrap_render_by_default():
         for document in documents
         if document.get("kind") == "ConfigMap" and "db-init" in document["metadata"]["name"]
     )["data"]["init.sh"]
-    assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" in database_script
-    assert "AIO_JOB_WORK_EXCEPTION_QUEUE" in database_script
-    assert "AIO_JOB_EVALUATION_QUEUE" in database_script
-    assert "AIO_JOB_EVAL_EXCEPTION_QUEUE" in database_script
+    assert 'GRANT EXECUTE ON SYS.DBMS_AQ TO "$AIO_DB_USERNAME"' in database_script
+    assert 'GRANT EXECUTE ON SYS.DBMS_AQADM TO "$AIO_DB_USERNAME"' in database_script
+    assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" not in database_script
 
 
 def test_automation_worker_can_be_disabled():

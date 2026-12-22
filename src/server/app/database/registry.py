@@ -14,7 +14,7 @@ import oracledb
 from langchain_oracledb.vectorstores.oraclevs import DistanceStrategy
 
 from server.app.agent_memory.capabilities import require_agent_memory_baseline
-from server.app.automation.queue import WorkQueueUnavailable, verify_work_queue
+from server.app.automation.queue import WorkQueueUnavailable, initialize_work_queues, verify_work_queue
 from server.app.embed.schemas import VectorStoreConfig
 from server.app.models.schemas import ModelIdentity
 
@@ -214,6 +214,9 @@ async def init_core_database(
                 await execute_sql(conn, rename, ignored_error_codes=_STRICT_DDL_ERROR_CODES)
             for ddl in SCHEMA_DDL:
                 await execute_sql(conn, ddl, ignored_error_codes=_STRICT_DDL_ERROR_CODES)
+            stage = "automation TXEventQ initialization"
+            await initialize_work_queues(conn)
+            stage = "schema initialization"
             await run_schema_migrations(conn)
             await verify_core_schema(conn)
             stage = "automation TXEventQ capability check"

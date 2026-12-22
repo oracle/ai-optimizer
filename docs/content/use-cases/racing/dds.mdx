@@ -6,8 +6,6 @@ pagination_next: null
 sidebar_position: 15
 ---
 
-import DeepDataSecurityPrivileges from '../../_assets/partials/deep-data-security-privileges.mdx';
-
 {/*
 Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl.
@@ -51,11 +49,8 @@ If you have already completed this DDS demo in the same clean environment, creat
    **Deep Data Security** tab shows a *"not available"* notice instead of the management UI.
 2. **The racing schema is loaded.** Complete [Setup](./setup) so `DRIVERS`, `RACE_RESULTS`,
    etc. exist in the AI Optimizer's configured database user (referred to below as `<SCHEMA>`).
-3. **DDS privileges on `<SCHEMA>`.** As a DBA, first apply the [Local End-User and Data-Role
-   Foundation](../../guides/database#local-end-user-and-data-role-foundation) to the configured user. In the commands
-   below, replace `<DATABASE_USER>` with `<SCHEMA>`.
-
-   <DeepDataSecurityPrivileges />
+3. **DDS privileges on `<SCHEMA>`.** Provision the configured user using the
+   [database-user setup](../../guides/database#provision-the-application-user).
 
 ---
 

@@ -166,6 +166,7 @@ async def test_init_core_database_success():
             new_callable=AsyncMock,
             return_value="26.1.0.0.0",
         ) as mock_memory_capability,
+        patch("server.app.database.registry.initialize_work_queues", new_callable=AsyncMock) as mock_queue_init,
         patch("server.app.database.registry.run_schema_migrations", new_callable=AsyncMock) as mock_migrations,
         patch("server.app.database.registry.verify_work_queue", new_callable=AsyncMock) as mock_work_queue,
         patch("server.app.database.registry.execute_sql", new_callable=AsyncMock, side_effect=_execute) as mock_exec,
@@ -181,6 +182,7 @@ async def test_init_core_database_success():
 
     assert result is mock_pool
     mock_memory_capability.assert_awaited_once_with(mock_conn)
+    mock_queue_init.assert_awaited_once_with(mock_conn)
     mock_work_queue.assert_awaited_once_with(mock_conn)
     mock_migrations.assert_awaited_once_with(mock_conn)
     assert mock_exec.await_count > 0
@@ -211,6 +213,7 @@ async def test_init_core_database_fails_schema_postconditions():
             new_callable=AsyncMock,
             return_value="26.1.0.0.0",
         ),
+        patch("server.app.database.registry.initialize_work_queues", new_callable=AsyncMock),
         patch("server.app.database.registry.run_schema_migrations", new_callable=AsyncMock),
         patch("server.app.database.registry.execute_sql", new_callable=AsyncMock, side_effect=_execute),
         patch("server.app.database.registry.close_pool", new_callable=AsyncMock) as mock_close,

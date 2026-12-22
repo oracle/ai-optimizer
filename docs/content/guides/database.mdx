@@ -8,119 +8,39 @@ sidebar_position: 15
 {/* Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl. */}
 
 import OracleAiDatabaseFree from '../_assets/partials/oracle-ai-database-free.mdx';
-import DeepDataSecurityPrivileges from '../_assets/partials/deep-data-security-privileges.mdx';
+import DatabaseUserProvisioning from '../_assets/partials/database-user-provisioning.mdx';
 
-The [**Oracle AI Database**](https://www.oracle.com/database/) is required by the **AI Optimizer Server**. The database is used to store:
+The [**Oracle AI Database**](https://www.oracle.com/database/) is required by the **AI Optimizer Server**. It stores the AI Optimizer settings, [Testbed](../client/testbed) question-and-answer sets and evaluations, background job state, and the conversation context and reusable memories managed by [Oracle AI Agent Memory](https://www.oracle.com/database/ai-agent-memory/).
 
-- **AI Optimizer** settings and configuration
-- [Testbed](../client/testbed) question-and-answer test sets and evaluations
-- background job state
-- conversation context and reusable memories managed by [Oracle AI Agent Memory](https://www.oracle.com/database/ai-agent-memory/)
-
-The required connection and any additional database connections can also provide:
-
-- vector stores for document embeddings used in Retrieval-Augmented Generation (RAG)
-- structured data for Natural Language to SQL (NL2SQL)
+The required connection can also provide vector stores for document embeddings used in Retrieval-Augmented Generation (RAG), and structured data for Natural Language to SQL (NL2SQL). You can add other database connections for these features after the Server starts.
 
 ![Database](../_assets/images/vscode-vstore-table.png)
 
-:::warning[Required at startup]
-Server startup requires complete database settings, a successful connection, and schema initialization.
-:::
-
 [Oracle Autonomous AI Database](https://www.oracle.com/autonomous-database/) and [Oracle AI Database Free](https://www.oracle.com/database/free/get-started/) are supported. Oracle AI Database Free provides a no-cost option for local development.
 
-## Agent Memory
-
-AI Optimizer Server uses [Oracle Agent Memory](https://www.oracle.com/uk/database/ai-agent-memory/) to save conversations and reusable memory in the application database. When AI Optimizer Server starts, it creates or updates the required database objects automatically.
-
-The Oracle AI Database user configured for AI Optimizer needs the [database privileges](#database-user) described in this guide. Grant `CREATE JOB` to this user so Oracle Agent Memory can schedule cleanup and automation can schedule jobs.
-
-AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. To use semantic search, an administrator can create a [vector-backed memory store](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/api/stores.html) and select an enabled embedding model. Vector-backed memory stores require Oracle AI Vector Search.
-
-### Retention and operations
-
-AI Optimizer keeps saved conversations and memory until a user removes them with [**Delete** or **Memory** > **Forget all**](../client/chatbot#conversations). The Oracle Agent Memory [cleanup job](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/int-time-to-live.html) reclaims storage from expired records.
-
-An administrator can delete a vector-backed memory store from **Configuration → Memory**. This removes the store's saved conversations and memories for every user. The default keyword store cannot be deleted.
-
-When AI Optimizer Server starts, the logs show whether the cleanup job is enabled and how much database storage Oracle Agent Memory has allocated. Run the following query as the Oracle AI Database user configured for AI Optimizer to check the job:
-
-```sql
-SELECT enabled, state, last_start_date, next_run_date
-FROM user_scheduler_jobs
-WHERE comments = 'OracleAgentMemory expired-record purge';
-```
-
-If the job is not enabled, grant `CREATE JOB` to the same database user and restart AI Optimizer Server. Leave the Oracle Agent Memory database objects in place when upgrading or rolling back AI Optimizer; earlier AI Optimizer versions ignore them. Operational logs report whether memory operations succeeded, how long they took, and how many items they processed. The logs do not include conversation content.
-
-## Database Configuration
-
-How you provide the required Oracle AI Database connection depends on how you run the AI Optimizer.
-
-### Bare Metal and Containers
-
-For bare-metal and container installations, set `AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN` in the environment. You can set them in the shell, in `src/.env.dev`, or pass them to the container. Wallet connections can also use `AIO_DB_WALLET_LOCATION` and `AIO_DB_WALLET_PASSWORD`. See [Environment Variables](./env-vars#database) for details.
-
-If you start the bare-metal client or all-in-one container without the three required variables, the client opens a setup page:
-
-![Oracle AI Database first-run setup](../_assets/images/database-core-setup.png)
-
-Settings entered on the bare-metal setup page last until the client stops. The all-in-one container stores them in its application-data volume.
-
-With database authentication, startup assigns the configured database user the ADMIN role.
-
-:::note[Standalone Server]
-The setup page is provided by the client. If you run the [Server](../server/intro) directly, set the database environment variables before starting it.
+:::warning[Required at startup]
+Server startup requires complete database settings, a successful connection, and permission to initialize the application schema.
 :::
 
-### Helm and Kubernetes
+## Set Up the Database
 
-With Helm, set the database mode and connection details under `server.database`. Store the username, password, and connection service in a Kubernetes Secret, then reference it with `server.database.authn.secretName`. The chart adds those credentials to the Server deployment.
+Infrastructure as Code (IaC) and Helm can do the database setup for you when you provide privileged database credentials. They create or update the application user and grant the permissions needed by the Server. Follow the [IaC database authentication guide](../advanced-guides/iac#database-authentication) for an IaC deployment, or [Configure the Database](../advanced-guides/k8s-helm#configure-the-database) for Helm.
 
-The [Kubernetes / Helm](../advanced-guides/k8s-helm#configure-the-database) guide covers the supported database modes and Secret formats.
+If you are using one of these deployment paths, continue with [Configure the Connection](#configure-the-connection). Otherwise, ask your database administrator to run the SQL in [Database User](#database-user). The same block works for a new or existing user.
 
-### Client Display
+### Local Development Database
 
-After the Server starts, the [Databases](../client/configuration/databases) page displays the required AI Optimizer application-database connection. It appears with the reserved internal alias **CORE** and is controlled by the deployment startup configuration. Use the page to add and select other database connections for Split/Embed, Vector Search, and NL2SQL.
-
-## Run Local Oracle AI Database Free
-
-For a local development environment, you can run Oracle AI Database Free in a container:
+For local development, start Oracle AI Database Free in a container:
 
 <OracleAiDatabaseFree />
 
-After the database is ready, create a database user as described in [Database User](#database-user). When configuring the **AI Optimizer** on the same host, use `//localhost:1521/FREEPDB1` as the connect string.
-
-## Using a Wallet/TNS_ADMIN
-
-For mTLS database connectivity, or to use a TNS alias instead of a full connect string, use the contents of a `TNS_ADMIN` directory.
-
-:::info[Great things come from unzipped files]
-
-For an ADB-S wallet, unzip its contents into the `TNS_ADMIN` directory. The `.zip` file is not recognized.
-
-:::
-
-### Bare-Metal
-
-For bare-metal installations, set the `TNS_ADMIN` environment variable to the location of your unzipped wallet files before starting the **AI Optimizer**.
-
-### Container
-
-When starting the container, mount the `TNS_ADMIN` directory at `/app/tns_admin`.
-
-For example:
-
-```bash
-podman run -v $TNS_ADMIN:/app/tns_admin -p 8501:8501 -it --rm localhost/ai-optimizer-aio:dev
-```
+After the database is ready, provision its [database user](#database-user). When AI Optimizer runs on the same host, use `//localhost:1521/FREEPDB1` as the connect string.
 
 ## Database User
 
-The required database connection uses an application user that can create, read, and write the **AI Optimizer** schema objects. Vector Search and NL2SQL use the account configured for the selected database. Create dedicated application users in application tablespaces and grant the access needed for each connection.
+Run the SQL in this section using a privileged database account, such as `SYS` or `SYSTEM`, or `ADMIN` on Autonomous AI Database.
 
-For Oracle AI Database Free running in a container, connect as a privileged user and select the pluggable database:
+For Oracle AI Database Free running in a container, connect and select its pluggable database:
 
 ```bash
 podman exec -it ai-optimizer-db sqlplus '/ as sysdba'
@@ -130,197 +50,86 @@ podman exec -it ai-optimizer-db sqlplus '/ as sysdba'
 ALTER SESSION SET CONTAINER=FREEPDB1;
 ```
 
-Use the following local-development example to create a database user. It grants `DB_DEVELOPER_ROLE`, `CREATE ROLE`, and an unlimited quota on the default permanent tablespace. For other environments, grant only the privileges and quota required for the intended use. Change the value of `c_user_password`:
+### Provision the Application User
 
-```sql
-DECLARE
-    c_user_name     CONSTANT VARCHAR2(30) := 'DEMO';
-    c_user_password dba_users.password%TYPE := 'MYSUPERSECRET';
-    v_default_perm  database_properties.property_value%TYPE;
-    v_default_temp  database_properties.property_value%TYPE;
-    v_sql           VARCHAR2(500);
-BEGIN
-    SELECT property_value
-    INTO v_default_perm
-    FROM database_properties
-    WHERE property_name = 'DEFAULT_PERMANENT_TABLESPACE';
-
-    SELECT property_value
-    INTO v_default_temp
-    FROM database_properties
-    WHERE property_name = 'DEFAULT_TEMP_TABLESPACE';
-
-    v_sql := 'CREATE USER ' || DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) ||
-            ' IDENTIFIED BY "' || c_user_password || '" ' ||
-            'DEFAULT TABLESPACE ' || v_default_perm || ' ' ||
-            'TEMPORARY TABLESPACE ' || v_default_temp;
-    EXECUTE IMMEDIATE v_sql;
-
-    EXECUTE IMMEDIATE 'GRANT DB_DEVELOPER_ROLE TO ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
-    EXECUTE IMMEDIATE 'GRANT CREATE ROLE TO ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
-    EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQ TO ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE);
-    EXECUTE IMMEDIATE 'ALTER USER ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' DEFAULT ROLE ALL';
-    EXECUTE IMMEDIATE 'ALTER USER ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || ' QUOTA UNLIMITED ON ' ||
-        DBMS_ASSERT.ENQUOTE_NAME(v_default_perm, FALSE);
-
-    DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE',
-        queue_payload_type => 'RAW',
-        multiple_consumers => FALSE,
-        max_retries => 3,
-        comment => 'AI Optimizer durable automation work'
-    );
-    DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE',
-        exception_queue_name => 'AIO_JOB_WORK_EXCEPTION_QUEUE'
-    );
-    DBMS_AQADM.START_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_WORK_QUEUE'
-    );
-    DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_EVALUATION_QUEUE',
-        queue_payload_type => 'RAW',
-        multiple_consumers => FALSE,
-        max_retries => 3
-    );
-    DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_EVALUATION_QUEUE',
-        exception_queue_name => 'AIO_JOB_EVAL_EXCEPTION_QUEUE'
-    );
-    DBMS_AQADM.START_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_JOB_EVALUATION_QUEUE'
-    );
-    DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE',
-        queue_payload_type => 'RAW',
-        multiple_consumers => FALSE,
-        max_retries => 3
-    );
-    DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE',
-        exception_queue_name => 'AIO_SCHEDULE_TICK_EXCEPTION'
-    );
-    DBMS_AQADM.START_QUEUE(
-        queue_name => DBMS_ASSERT.ENQUOTE_NAME(c_user_name, FALSE) || '.AIO_SCHEDULE_TICK_QUEUE'
-    );
-END;
-/
-EXIT;
-```
+<DatabaseUserProvisioning />
 
 :::tip[Separate development schemas]
-
-Creating multiple users in the same database allows developers to separate their experiments by changing the Database User.
-
+Create multiple application users to isolate developer experiments, then select the required database connection in AI Optimizer.
 :::
 
-Each transactional event queue allocates its own partitioned storage. Provision and monitor tablespace for all three queues as well as the application tables, indexes, Agent Memory, and vector stores. Server startup reports an automation TXEventQ capability error when a queue is missing, stopped, or unavailable to the application identity.
+## Configure the Connection
 
-### Automation Transactional Event Queue
+Configure the Server with the provisioned application user's username, password, and connect string.
 
-The Helm and OpenTofu deployment paths create the automation queues during privileged database initialization. For an existing externally managed database, run the following equivalent setup as a privileged identity after replacing `<DATABASE_USER>`. It is safe to run again during an upgrade:
+### Bare Metal and Containers
 
-```sql
-GRANT EXECUTE ON SYS.DBMS_AQ TO "<DATABASE_USER>";
+Set `AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN` in the environment. You can set them in the shell, in `src/.env.dev`, or pass them to the container. See [Environment Variables](./env-vars#database) for details.
 
-DECLARE
-    c_owner CONSTANT VARCHAR2(128) := UPPER('<DATABASE_USER>');
-    l_queue VARCHAR2(511);
-    l_count PLS_INTEGER;
-    l_enqueue_enabled VARCHAR2(8);
-    l_dequeue_enabled VARCHAR2(8);
-BEGIN
-    FOR q IN (
-        SELECT 'AIO_JOB_WORK_QUEUE' AS queue_name, 'AIO_JOB_WORK_EXCEPTION_QUEUE' AS exception_name FROM dual
-        UNION ALL
-        SELECT 'AIO_JOB_EVALUATION_QUEUE', 'AIO_JOB_EVAL_EXCEPTION_QUEUE' FROM dual
-        UNION ALL
-        SELECT 'AIO_SCHEDULE_TICK_QUEUE', 'AIO_SCHEDULE_TICK_EXCEPTION' FROM dual
-    ) LOOP
-    l_queue := DBMS_ASSERT.ENQUOTE_NAME(c_owner, FALSE) || '.' || q.queue_name;
-    SELECT COUNT(*) INTO l_count
-    FROM all_queues
-    WHERE owner = c_owner AND name = q.queue_name;
+If you start the bare-metal client or all-in-one container without these variables, the client opens a setup page:
 
-    IF l_count = 0 THEN
-        DBMS_AQADM.CREATE_TRANSACTIONAL_EVENT_QUEUE(
-            queue_name => l_queue,
-            queue_payload_type => 'RAW',
-            multiple_consumers => FALSE,
-            max_retries => 3,
-            comment => 'AI Optimizer durable automation work'
-        );
-    END IF;
+![Oracle AI Database first-run setup](../_assets/images/database-core-setup.png)
 
-    SELECT COUNT(*) INTO l_count
-    FROM all_queues
-    WHERE owner = c_owner AND name = q.exception_name;
+Settings entered on the bare-metal setup page last until the client stops. The all-in-one container stores them in its application-data volume. With database authentication, the configured database user becomes the initial AI Optimizer ADMIN account.
 
-    IF l_count = 0 THEN
-        DBMS_AQADM.CREATE_EQ_EXCEPTION_QUEUE(
-            queue_name => l_queue,
-            exception_queue_name => q.exception_name
-        );
-    END IF;
+:::note[Standalone Server]
+The setup page is provided by the client. If you run the [Server](../server/intro) directly, set the database environment variables before starting it.
+:::
 
-    SELECT enqueue_enabled, dequeue_enabled
-    INTO l_enqueue_enabled, l_dequeue_enabled
-    FROM all_queues
-    WHERE owner = c_owner AND name = q.queue_name;
+### Helm and Kubernetes
 
-    IF TRIM(l_enqueue_enabled) <> 'YES' OR TRIM(l_dequeue_enabled) <> 'YES' THEN
-        DBMS_AQADM.START_QUEUE(queue_name => l_queue);
-    END IF;
-    END LOOP;
-END;
-/
+Set the database mode and connection details under `server.database`. Store the username, password, and connection service in a Kubernetes Secret, then reference it with `server.database.authn.secretName`. The chart adds those credentials to the Server deployment.
+
+The [Kubernetes / Helm](../advanced-guides/k8s-helm#configure-the-database) guide covers the supported database modes and Secret formats.
+
+### Using a Wallet/TNS_ADMIN
+
+For mTLS database connectivity, or to use a TNS alias instead of a full connect string, use the contents of a `TNS_ADMIN` directory.
+
+:::info[Great things come from unzipped files]
+For an ADB-S wallet, unzip its contents into the `TNS_ADMIN` directory. The `.zip` file is not recognized.
+:::
+
+For bare-metal installations, set `TNS_ADMIN` to that directory before starting AI Optimizer. Wallet connections can also use `AIO_DB_WALLET_LOCATION` and `AIO_DB_WALLET_PASSWORD`.
+
+For a container, mount the directory at `/app/tns_admin`:
+
+```bash
+podman run -v $TNS_ADMIN:/app/tns_admin -p 8501:8501 -it --rm localhost/ai-optimizer-aio:dev
 ```
 
-### Local End-User and Data-Role Foundation
+## Start and Verify the Server
 
-Authentication member administration and Deep Data Security both manage Oracle local end users and data roles. Run the following shared setup as a privileged database user. Replace `<DATABASE_USER>` with the database connection that will perform those operations.
+On startup, the Server connects with the configured application user and creates or updates the AI Optimizer and Oracle Agent Memory schema objects. It also creates and starts its transactional event queues and creates the automation Scheduler job. The Server becomes ready after it has verified the schema and queue configuration.
 
-```sql
-GRANT CREATE END USER TO "<DATABASE_USER>";
-GRANT DROP END USER TO "<DATABASE_USER>";
-GRANT CREATE DATA ROLE TO "<DATABASE_USER>";
-GRANT GRANT ANY DATA ROLE TO "<DATABASE_USER>";
-GRANT SELECT ON DBA_END_USERS TO "<DATABASE_USER>";
-GRANT SELECT ON DBA_DATA_ROLES TO "<DATABASE_USER>";
-GRANT SELECT ON DBA_DATA_ROLE_GRANTS TO "<DATABASE_USER>";
+If the Server cannot connect or initialize the schema, queues, or Scheduler job, startup stops with a database initialization error. Fix the database connection, privilege, or quota reported in the logs, then restart the Server.
 
-CREATE ROLE AIO_DDS_ROLE;
-GRANT CREATE SESSION TO AIO_DDS_ROLE;
-GRANT AIO_DDS_ROLE TO "<DATABASE_USER>" WITH ADMIN OPTION;
-```
+After startup, the [Databases](../client/configuration/databases) page displays this connection with the reserved alias **CORE**. CORE is controlled by the deployment startup configuration. Use the page to add and select other database connections for Split/Embed, Vector Search, and NL2SQL.
 
-### Authentication Member Administration
+## Additional Database Connections
 
-Apply the shared foundation to the CORE account configured by `AIO_DB_USERNAME`. Member password reset and account lock or unlock also require:
-
-```sql
-GRANT ALTER END USER TO "<DATABASE_USER>";
-```
-
-[IaC deployments](../advanced-guides/iac#database-authentication) apply the shared foundation and authentication authority during database provisioning. [Helm deployments](../advanced-guides/k8s-helm#configure-the-database) apply them when `server.database.privAuthn` is configured. Apply the manual grants for bare-metal and standalone-container installations.
-
-These privileges are optional. The ADMIN account remains available without them, while member administration shows an availability notice.
+Vector Search and NL2SQL use the account configured for the selected database. Grant each account only the permissions needed for its intended objects and operations.
 
 ### NL2SQL Access
 
-NL2SQL uses the account configured for the selected database. Grant this account only the permissions needed for the intended objects and operations, such as `CREATE SESSION` and `SELECT` on specific tables or views.
+The NL2SQL prompt requests read-only queries. Database privileges still determine which SQL statements the account can run, and the SQL tool can submit DML, DDL, and PL/SQL when the account has those privileges. SQLcl restrict level `4` blocks host commands, scripts, and configuration-changing SQLcl commands by default.
 
-SQLcl restrict level `4` blocks host commands, scripts, and configuration-changing SQLcl commands by default. Database privileges still determine which SQL statements the account can run.
+## Retention and Operations
 
-The NL2SQL prompt requests read-only queries. The SQL tool can submit DML, DDL, and PL/SQL when the account has those privileges.
+AI Optimizer keeps saved conversations and reusable memory until a user removes them with [**Delete** or **Memory** > **Forget all**](../client/chatbot#conversations). Oracle Agent Memory manages these records in the application database and schedules cleanup for expired data.
 
-## Deep Data Security Privileges
+An administrator can delete a vector-backed memory store from **Configuration > Memory**. This removes the store's saved conversations and memories for every user. The default keyword store cannot be deleted.
 
-First apply the [Local End-User and Data-Role Foundation](#local-end-user-and-data-role-foundation) to the selected database connection.
+AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. Vector-backed memory stores require Oracle AI Vector Search and an enabled embedding model.
 
-<DeepDataSecurityPrivileges />
+Run the following query as the application database user to check the Oracle Agent Memory cleanup job:
+
+```sql
+SELECT enabled, state, last_start_date, next_run_date
+FROM user_scheduler_jobs
+WHERE comments = 'OracleAgentMemory expired-record purge';
+```
+
+Leave the Oracle Agent Memory database objects in place when upgrading or rolling back AI Optimizer. Startup and operational logs report database allocation and memory-operation outcomes without logging conversation content.
+
+Each transactional event queue allocates its own partitioned storage. Provision and monitor tablespace for all three queues as well as the application tables, indexes, Agent Memory, and vector stores. Managing queues in other schemas requires separate database-wide privileges that AI Optimizer does not need.

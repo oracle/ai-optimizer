@@ -375,12 +375,12 @@ def test_vm_installs_app_then_prepares_database_before_binding_authentication():
     assert start.index("-m server.app.auth.setup") < start.index("systemctl start ai-optimizer.service")
 
 
-def test_database_bootstraps_share_privilege_and_queue_contract():
+def test_database_bootstraps_share_privilege_contract():
     vm_bootstrap = VM_DATABASE_TEMPLATE_PATH.read_text()
     helm_bootstrap = HELM_DATABASE_TEMPLATE_PATH.read_text()
     test_bootstrap = TEST_DATABASE_BOOTSTRAP_PATH.read_text()
 
-    def provisioning_contract(sql: str) -> tuple[set[str], set[str]]:
+    def provisioning_contract(sql: str) -> set[str]:
         statements = set()
         for line in sql.splitlines():
             for prefix in ("GRANT ", "CREATE ROLE "):
@@ -390,12 +390,15 @@ def test_database_bootstraps_share_privilege_and_queue_contract():
                 if "DBMS_CLOUD_" in statement:
                     continue
                 statements.add(statement.replace('"$AIO_DB_USERNAME"', '"<APP_USER>"').replace('"&1"', '"<APP_USER>"'))
-        queues = set(re.findall(r"AIO_(?:JOB|SCHEDULE)_[A-Z_]+", sql))
-        return statements, queues
+        return statements
 
     expected = provisioning_contract(test_bootstrap)
     assert provisioning_contract(helm_bootstrap) == expected
     assert provisioning_contract(vm_bootstrap) == expected
+
+    for bootstrap in (vm_bootstrap, helm_bootstrap, test_bootstrap):
+        assert "DBMS_AQADM TO" in bootstrap
+        assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" not in bootstrap
 
     for privilege in ("CREATE END USER", "ALTER END USER", "DROP END USER"):
         assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in helm_bootstrap
