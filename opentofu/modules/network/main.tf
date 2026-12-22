@@ -5,7 +5,7 @@
 resource "oci_core_vcn" "vcn" {
   compartment_id = var.compartment_id
   cidr_blocks    = var.vcn_cidr[var.infra]
-  display_name   = format("%s-vcn", var.label_prefix)
+  display_name   = "${var.label_prefix}-vcn"
   dns_label      = var.label_prefix
   lifecycle {
     ignore_changes = [
@@ -17,7 +17,7 @@ resource "oci_core_vcn" "vcn" {
 // Lock Down Default Sec List
 resource "oci_core_default_security_list" "lockdown" {
   compartment_id             = oci_core_vcn.vcn.compartment_id
-  display_name               = format("%s-default-sec-list", var.label_prefix)
+  display_name               = "${var.label_prefix}-default-sec-list"
   manage_default_resource_id = oci_core_vcn.vcn.default_security_list_id
   egress_security_rules {
     description      = "Egress for Bastion Access"
@@ -32,12 +32,12 @@ resource "oci_core_default_security_list" "lockdown" {
 resource "oci_core_internet_gateway" "igw" {
   compartment_id = oci_core_vcn.vcn.compartment_id
   vcn_id         = oci_core_vcn.vcn.id
-  display_name   = format("%s-igw", var.label_prefix)
+  display_name   = "${var.label_prefix}-igw"
   enabled        = "true"
 }
 
 resource "oci_core_default_route_table" "public_route_table" {
-  display_name = format("%s-public-route-table", var.label_prefix)
+  display_name = "${var.label_prefix}-public-route-table"
   route_rules {
     description       = "traffic to/from internet"
     destination       = "0.0.0.0/0"
@@ -51,7 +51,7 @@ resource "oci_core_subnet" "public" {
   cidr_block                 = cidrsubnet(one(oci_core_vcn.vcn.cidr_blocks), 1, 1)
   compartment_id             = oci_core_vcn.vcn.compartment_id
   vcn_id                     = oci_core_vcn.vcn.id
-  display_name               = format("%s-public", var.label_prefix)
+  display_name               = "${var.label_prefix}-public"
   dns_label                  = oci_core_vcn.vcn.dns_label == null ? null : "publ"
   prohibit_public_ip_on_vnic = false
   route_table_id             = oci_core_default_route_table.public_route_table.id
@@ -66,7 +66,7 @@ resource "oci_core_subnet" "public" {
 resource "oci_core_service_gateway" "sgw" {
   compartment_id = oci_core_vcn.vcn.compartment_id
   vcn_id         = oci_core_vcn.vcn.id
-  display_name   = format("%s-sgw", var.label_prefix)
+  display_name   = "${var.label_prefix}-sgw"
   services {
     service_id = var.oci_services.id
   }
@@ -75,14 +75,14 @@ resource "oci_core_service_gateway" "sgw" {
 resource "oci_core_nat_gateway" "ngw" {
   compartment_id = oci_core_vcn.vcn.compartment_id
   vcn_id         = oci_core_vcn.vcn.id
-  display_name   = format("%s-ngw", var.label_prefix)
+  display_name   = "${var.label_prefix}-ngw"
   block_traffic  = "false"
 }
 
 resource "oci_core_route_table" "private_route_table" {
   compartment_id = oci_core_vcn.vcn.compartment_id
   vcn_id         = oci_core_vcn.vcn.id
-  display_name   = format("%s-private-route-table", var.label_prefix)
+  display_name   = "${var.label_prefix}-private-route-table"
   route_rules {
     description       = "traffic to the internet"
     destination       = "0.0.0.0/0"
@@ -104,7 +104,7 @@ resource "oci_core_subnet" "private" {
   cidr_block                 = cidrsubnet(one(oci_core_vcn.vcn.cidr_blocks), 1, 0)
   compartment_id             = oci_core_vcn.vcn.compartment_id
   vcn_id                     = oci_core_vcn.vcn.id
-  display_name               = format("%s-private", var.label_prefix)
+  display_name               = "${var.label_prefix}-private"
   dns_label                  = oci_core_vcn.vcn.dns_label == null ? null : "priv"
   prohibit_public_ip_on_vnic = true
   route_table_id             = oci_core_route_table.private_route_table.id

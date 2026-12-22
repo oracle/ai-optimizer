@@ -60,7 +60,7 @@ resource "terraform_data" "byo_db_validation" {
 // Load Balancer
 resource "oci_core_public_ip" "lb" {
   compartment_id = local.compartment_ocid
-  display_name   = format("%s-lb-ip", local.label_prefix)
+  display_name   = "${local.label_prefix}-lb-ip"
   lifetime       = "RESERVED"
   lifecycle {
     ignore_changes = [private_ip_id]
@@ -69,7 +69,7 @@ resource "oci_core_public_ip" "lb" {
 
 resource "oci_load_balancer_load_balancer" "lb" {
   compartment_id = local.compartment_ocid
-  display_name   = format("%s-lb", local.label_prefix)
+  display_name   = "${local.label_prefix}-lb"
   shape          = "flexible"
   is_private     = false
   shape_details {
@@ -125,7 +125,7 @@ resource "oci_objectstorage_bucket" "bucket" {
   for_each       = var.prov_object_storage ? { managed = true } : {}
   compartment_id = local.compartment_ocid
   namespace      = local.object_storage_namespace
-  name           = format("%s-bucket", local.label_prefix)
+  name           = "${local.label_prefix}-bucket"
   access_type    = "NoPublicAccess"
   auto_tiering   = "Disabled"
   force_delete   = true

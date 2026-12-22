@@ -16,7 +16,7 @@ resource "random_string" "signoz_authn" {
 resource "oci_artifacts_container_repository" "optimizer_repositories" {
   for_each       = var.byo_ocir_url != "" ? toset([]) : toset(local.optimizer_container_repositories)
   compartment_id = var.compartment_id
-  display_name   = lower(format("%s/%s", var.label_prefix, each.value))
+  display_name   = lower("${var.label_prefix}/${each.value}")
   is_immutable   = false
   is_public      = false
 }
@@ -26,7 +26,7 @@ resource "oci_resourcemanager_private_endpoint" "orm_pe" {
   count          = local.create_orm_pe ? 1 : 0
   compartment_id = var.compartment_id
   vcn_id         = var.vcn_id
-  display_name   = format("%s-orm-pe", var.label_prefix)
+  display_name   = "${var.label_prefix}-orm-pe"
   description    = "Private Endpoint for Resource Manager to OKE"
   subnet_id      = var.private_subnet_id
   nsg_id_list = [
@@ -38,7 +38,7 @@ resource "oci_resourcemanager_private_endpoint" "orm_pe" {
 // Cluster
 resource "oci_containerengine_cluster" "default_cluster" {
   compartment_id     = var.compartment_id
-  kubernetes_version = format("v%s", var.kubernetes_version)
+  kubernetes_version = "v${var.kubernetes_version}"
   name               = local.cluster_name
   vcn_id             = var.vcn_id
   type               = "ENHANCED_CLUSTER"
@@ -136,8 +136,8 @@ resource "oci_containerengine_addon" "ingress_addon" {
 resource "oci_containerengine_node_pool" "cpu_node_pool_details" {
   cluster_id         = oci_containerengine_cluster.default_cluster.id
   compartment_id     = var.compartment_id
-  kubernetes_version = format("v%s", var.kubernetes_version)
-  name               = format("%s-np-cpu", var.label_prefix)
+  kubernetes_version = "v${var.kubernetes_version}"
+  name               = "${var.label_prefix}-np-cpu"
   initial_node_labels {
     key   = "name"
     value = local.cluster_name
@@ -189,8 +189,8 @@ resource "oci_containerengine_node_pool" "gpu_node_pool_details" {
   count              = var.node_pool_gpu_deploy ? 1 : 0
   cluster_id         = oci_containerengine_cluster.default_cluster.id
   compartment_id     = var.compartment_id
-  kubernetes_version = format("v%s", var.kubernetes_version)
-  name               = format("%s-np-gpu", var.label_prefix)
+  kubernetes_version = "v${var.kubernetes_version}"
+  name               = "${var.label_prefix}-np-gpu"
   initial_node_labels {
     key   = "name"
     value = local.cluster_name

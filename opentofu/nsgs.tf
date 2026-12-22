@@ -6,7 +6,7 @@
 resource "oci_core_network_security_group" "lb" {
   compartment_id = local.compartment_ocid
   vcn_id         = local.vcn_ocid
-  display_name   = format("%s-lb", local.label_prefix)
+  display_name   = "${local.label_prefix}-lb"
   lifecycle {
     ignore_changes = [defined_tags, freeform_tags]
   }
@@ -58,7 +58,7 @@ resource "oci_core_network_security_group" "adb" {
   count          = var.byo_vcn_ocid == "" && local.adb_networking == "PRIVATE_ENDPOINT_ACCESS" ? 1 : 0
   compartment_id = local.compartment_ocid
   vcn_id         = local.vcn_ocid
-  display_name   = format("%s-adb", local.label_prefix)
+  display_name   = "${local.label_prefix}-adb"
   lifecycle {
     ignore_changes = [defined_tags, freeform_tags]
   }

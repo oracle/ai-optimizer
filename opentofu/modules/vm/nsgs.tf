@@ -5,7 +5,7 @@
 resource "oci_core_network_security_group" "compute" {
   compartment_id = var.compartment_id
   vcn_id         = var.vcn_id
-  display_name   = format("%s-compute", var.label_prefix)
+  display_name   = "${var.label_prefix}-compute"
   lifecycle {
     ignore_changes = [defined_tags, freeform_tags]
   }

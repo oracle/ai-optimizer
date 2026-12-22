@@ -53,11 +53,7 @@ resource "oci_certificates_management_certificate" "lb_cert" {
   compartment_id        = local.compartment_ocid
   deletion_pending_days = 1
 
-  name = format(
-    "%s-lb-cert-%s",
-    local.label_prefix,
-    substr(sha256(oci_core_public_ip.lb.id), 0, 12),
-  )
+  name = "${local.label_prefix}-lb-cert-${substr(sha256(oci_core_public_ip.lb.id), 0, 12)}"
 
   certificate_config {
     config_type     = "IMPORTED"
@@ -65,9 +61,6 @@ resource "oci_certificates_management_certificate" "lb_cert" {
     private_key_pem = local.ssl_key_pem
     cert_chain_pem  = local.ssl_ca_cert_pem
 
-    version_name = format(
-      "v-%s",
-      substr(sha256(nonsensitive(local.ssl_cert_pem)), 0, 16),
-    )
+    version_name = "v-${substr(sha256(nonsensitive(local.ssl_cert_pem)), 0, 16)}"
   }
 }

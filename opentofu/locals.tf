@@ -60,7 +60,7 @@ locals {
   )
 
   db_name = (
-    var.byo_db_type == "" ? upper(format("%sDB", local.label_prefix)) :
+    var.byo_db_type == "" ? upper("${local.label_prefix}DB") :
     var.byo_db_type == "ADB-S" ? data.oci_database_autonomous_database.byo_adb["byo"].db_name :
     var.byo_odb_service
   )
@@ -69,12 +69,12 @@ locals {
     db_type  = var.byo_db_type == "OTHER" ? "OTHER" : "ADB"
     username = var.byo_db_type == "OTHER" ? "SYSTEM" : "ADMIN"
     password = (
-      var.byo_db_type == "" ? format("%s%s", random_password.adb_char[0].result, random_password.adb_rest[0].result) :
+      var.byo_db_type == "" ? "${random_password.adb_char[0].result}${random_password.adb_rest[0].result}" :
       var.byo_db_password
     )
     service = (
-      var.byo_db_type == "OTHER" ? format("%s:%s/%s", var.byo_odb_host, var.byo_odb_port, var.byo_odb_service) :
-      format("%s_TP", local.db_name)
+      var.byo_db_type == "OTHER" ? "${var.byo_odb_host}:${var.byo_odb_port}/${var.byo_odb_service}" :
+      "${local.db_name}_TP"
     )
   }
 
@@ -117,17 +117,10 @@ locals {
     var.ssl_hostname != "" ? lower(var.ssl_hostname) :
     oci_load_balancer_load_balancer.lb.ip_address_details[0].ip_address
   )
-  optimizer_client_url = format(
-    "https://%s",
-    local.optimizer_public_host,
-  )
-  optimizer_server_base_url = format(
-    "https://%s:%d",
-    local.optimizer_public_host,
-    local.lb_server_https_port,
-  )
-  client_allowed_cidrs = toset(compact(split(",", replace(var.client_allowed_cidrs, "/\\s+/", ""))))
-  server_allowed_cidrs = toset(compact(split(",", replace(var.server_allowed_cidrs, "/\\s+/", ""))))
+  optimizer_client_url      = "https://${local.optimizer_public_host}"
+  optimizer_server_base_url = "https://${local.optimizer_public_host}:${local.lb_server_https_port}"
+  client_allowed_cidrs      = toset(compact(split(",", replace(var.client_allowed_cidrs, "/\\s+/", ""))))
+  server_allowed_cidrs      = toset(compact(split(",", replace(var.server_allowed_cidrs, "/\\s+/", ""))))
   ssl_cert_pem = (
     var.ssl_mode == "self-signed" ? tls_locally_signed_cert.server[0].cert_pem :
     var.ssl_certificate
