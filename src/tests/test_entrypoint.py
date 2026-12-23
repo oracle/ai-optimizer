@@ -8,6 +8,7 @@ Unit tests for entrypoint.py
 
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -319,6 +320,28 @@ class TestStartClient:
 
 
 class TestPrepareStreamlitAuthentication:
+    def test_writes_explicit_issuer_for_independent_discovery_url(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("AIO_OIDC_ISSUER", "https://identity.oraclecloud.com/")
+        monkeypatch.setenv(
+            "AIO_OIDC_DISCOVERY_URL",
+            "https://idcs.example.identity.oraclecloud.com/.well-known/openid-configuration",
+        )
+        monkeypatch.setenv("AIO_OIDC_CLIENT_ID", "optimizer-client")
+        monkeypatch.setenv("AIO_OIDC_CLIENT_SECRET", "client-secret")
+        monkeypatch.setenv("AIO_OIDC_REDIRECT_URI", "https://optimizer.example.test/oauth2callback")
+        monkeypatch.setenv("AIO_CLIENT_COOKIE_SECRET", "cookie-secret")
+
+        entrypoint.prepare_streamlit_authentication()
+
+        config = tomllib.loads((tmp_path / ".streamlit" / "secrets.toml").read_text())
+        provider = config["auth"]["default"]
+        assert provider["issuer"] == "https://identity.oraclecloud.com/"
+        assert (
+            provider["server_metadata_url"]
+            == "https://idcs.example.identity.oraclecloud.com/.well-known/openid-configuration"
+        )
+
     def test_writes_oidc_secrets_file(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("AIO_OIDC_ISSUER", "https://identity.example.test")
