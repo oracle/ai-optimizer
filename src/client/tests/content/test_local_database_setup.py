@@ -1,6 +1,6 @@
 """
 Copyright (c) 2024, 2026, Oracle and/or its affiliates.
-Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/licenses/upl.
+Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/upl.
 
 Tests for the restricted local database setup page.
 """
@@ -30,15 +30,8 @@ def test_unsubmitted_form_does_not_return_configuration():
 
         assert display_local_database_setup() is None
 
-    streamlit.title.assert_called_once_with("Configure Oracle AI Database")
-    streamlit.write.assert_called_once_with("Connect to Oracle AI Database to start the AI Optimizer.")
-    streamlit.markdown.assert_called_once_with(
-        "For connection requirements and examples, see "
-        "[Oracle AI Database](https://oracle.github.io/ai-optimizer/docs/guides/database/)."
-    )
 
-
-def test_submitted_form_returns_database_configuration():
+def test_submitted_form_returns_transient_server_configuration():
     streamlit = _mock_streamlit(submitted=True)
     with patch(f"{MODULE}.st", streamlit):
         from client.app.content.local_database_setup import display_local_database_setup

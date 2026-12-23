@@ -8,13 +8,12 @@ Unit tests for client.app.main — server connection and initialization logic.
 
 import contextlib
 import sys
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pydantic import SecretStr
 
-from client.app.core.local_bootstrap import LocalCoreConfig, LocalCoreSource, ResolvedLocalCore
+from client.app.core.local_bootstrap import LocalCoreConfig
 from client.tests.conftest import AttrDict
 
 MODULE = "client.app.main"
@@ -46,10 +45,10 @@ def _import_main(
     get_settings_side_effect,
     *,
     get_auth_side_effect=None,
-    resolved=None,
+    server_available=True,
     submitted=None,
     server_started=True,
-    config_path=None,
+    server_start_side_effect=None,
 ):
     """Import client.app.main with all module-level dependencies mocked.
 
@@ -64,12 +63,10 @@ def _import_main(
     mock_get_auth = MagicMock(
         side_effect=get_auth_side_effect or [{"mode": "local_users"}],
     )
-    mock_start = MagicMock(return_value=server_started)
+    mock_start = MagicMock(return_value=server_started, side_effect=server_start_side_effect)
     mock_api_get = MagicMock(return_value=[])
-    mock_persist = MagicMock()
     mock_stop = MagicMock()
     mock_display_setup = MagicMock(return_value=submitted)
-    resolved = resolved or ResolvedLocalCore(config=_core_config(), source=LocalCoreSource.ENVIRONMENT)
 
     _remove_main_module()
 
@@ -80,11 +77,9 @@ def _import_main(
         patch(f"{API_MODULE}.get_auth_config", mock_get_auth),
         patch(f"{API_MODULE}.get_server_settings", mock_get_settings),
         patch(f"{API_MODULE}.start_server", mock_start),
+        patch(f"{API_MODULE}._server_module_available", return_value=server_available),
         patch(f"{API_MODULE}.api_get", mock_api_get),
         patch(f"{API_MODULE}.stop_server", mock_stop),
-        patch("client.app.core.local_bootstrap.resolve_local_core", return_value=resolved),
-        patch("client.app.core.local_bootstrap.local_core_config_path", return_value=config_path),
-        patch("client.app.core.local_bootstrap.persist_local_core", mock_persist),
         patch("client.app.content.local_database_setup.display_local_database_setup", mock_display_setup),
         patch("client.app.core.auth.require_sign_in"),
         patch.object(real_st, "stop", side_effect=SystemExit),
@@ -95,7 +90,7 @@ def _import_main(
         with contextlib.suppress(SystemExit):
             import client.app.main  # noqa: F401
 
-    return mock_get_settings, mock_get_auth, mock_start, mock_stop, mock_persist, mock_display_setup
+    return mock_get_settings, mock_get_auth, mock_start, mock_stop, mock_display_setup
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +110,7 @@ class TestMainConnectionLogic:
         state = AttrDict({"optimizer_client": "test-123"})
         valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
 
-        _, _, mock_start, _, _, _ = _import_main(state, get_settings_side_effect=[valid_settings])
+        _, _, mock_start, _, _ = _import_main(state, get_settings_side_effect=[valid_settings])
 
         mock_start.assert_not_called()
         assert "settings" in state
@@ -136,18 +131,43 @@ class TestMainConnectionLogic:
         assert about_values[-1].endswith("User: Admin")
         assert all("Client:" not in value for value in about_values)
 
+    def test_submitted_database_configuration_is_cleared_after_server_launch(self):
+        state = AttrDict(
+            {
+                "optimizer_client": "test-clear-core",
+                "_clear_local_core_configuration": True,
+                "local_core_username": "AI_OPTIMIZER",
+                "local_core_password": "secret",
+                "local_core_dsn": "database",
+                "local_core_wallet_location": "/wallet",
+                "local_core_wallet_password": "wallet-secret",
+            }
+        )
+        valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
+
+        _import_main(state, get_settings_side_effect=[valid_settings])
+
+        for name in (
+            "local_core_username",
+            "local_core_password",
+            "local_core_dsn",
+            "local_core_wallet_location",
+            "local_core_wallet_password",
+        ):
+            assert name not in state
+
     def test_connection_retry_after_start(self):
         """When first connection fails, starts server and retries."""
         state = AttrDict({"optimizer_client": "test-456"})
         valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
 
-        mock_get, mock_get_auth, mock_start, _, _, _ = _import_main(
+        mock_get, mock_get_auth, mock_start, _, _ = _import_main(
             state,
             get_settings_side_effect=[valid_settings],
             get_auth_side_effect=[None, {"mode": "local_users"}],
         )
 
-        mock_start.assert_called_once_with(_core_config().child_environment())
+        mock_start.assert_called_once_with()
         assert mock_get_auth.call_count == 2
         assert mock_get.call_count == 1
 
@@ -155,14 +175,13 @@ class TestMainConnectionLogic:
         """When all connection attempts fail, st.error is called."""
         state = AttrDict({"optimizer_client": "test-789"})
 
-        with patch(f"{API_MODULE}._server_module_available", return_value=False):
-            _import_main(state, get_settings_side_effect=[], get_auth_side_effect=[None])
+        _import_main(state, get_settings_side_effect=[], get_auth_side_effect=[None], server_available=False)
 
         # state.settings should be None after both attempts fail
         assert state.get("settings") is None
 
     def test_split_pod_retries_on_subsequent_rerun(self):
-        """In split client images `_server_module_available()` is False, so
+        """In split client images all-in-one startup is disabled, so
         the inner spawn-and-retry block is skipped. A transient first
         /settings failure must not be cached as a permanent None — the next
         Streamlit rerun has to retry once the remote server pod becomes
@@ -172,22 +191,22 @@ class TestMainConnectionLogic:
         valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
 
         # First rerun: remote server still booting.
-        with patch(f"{API_MODULE}._server_module_available", return_value=False):
-            _, _, mock_start, _, _, _ = _import_main(
-                state,
-                get_settings_side_effect=[],
-                get_auth_side_effect=[None],
-            )
+        _, _, mock_start, _, _ = _import_main(
+            state,
+            get_settings_side_effect=[],
+            get_auth_side_effect=[None],
+            server_available=False,
+        )
         mock_start.assert_not_called()
         assert state.get("settings") is None
 
         # Second rerun (simulated by re-importing main against the same
         # session state): the remote server is now answering /settings.
-        with patch(f"{API_MODULE}._server_module_available", return_value=False):
-            mock_get2, mock_get_auth2, mock_start2, _, _, _ = _import_main(
-                state,
-                get_settings_side_effect=[valid_settings],
-            )
+        mock_get2, mock_get_auth2, mock_start2, _, _ = _import_main(
+            state,
+            get_settings_side_effect=[valid_settings],
+            server_available=False,
+        )
         mock_start2.assert_not_called()
         assert state.get("settings") == valid_settings, (
             "second rerun must retry the connection; the previous failed "
@@ -196,109 +215,50 @@ class TestMainConnectionLogic:
         assert mock_get_auth2.call_count == 1
         assert mock_get2.call_count == 1
 
-    def test_missing_local_core_shows_only_setup(self):
+    def test_missing_configuration_shows_setup_page(self):
         state = AttrDict({"optimizer_client": "test-setup"})
-        missing = ResolvedLocalCore(config=None, source=LocalCoreSource.MISSING)
 
-        _, _, mock_start, _, mock_persist, mock_display = _import_main(
+        _, _, mock_start, _, mock_display = _import_main(
             state,
             get_settings_side_effect=[],
             get_auth_side_effect=[None],
-            resolved=missing,
-        )
-
-        mock_display.assert_called_once()
-        mock_start.assert_not_called()
-        mock_persist.assert_not_called()
-        assert state.get("settings") is None
-        assert "optimizer_help" not in state
-
-    def test_valid_setup_starts_then_retains_in_memory(self):
-        state = AttrDict({"optimizer_client": "test-setup-valid"})
-        missing = ResolvedLocalCore(config=None, source=LocalCoreSource.MISSING)
-        submitted = _core_config()
-
-        _, _, mock_start, _, mock_persist, _ = _import_main(
-            state,
-            get_settings_side_effect=[],
-            get_auth_side_effect=[None],
-            resolved=missing,
-            submitted=submitted,
-        )
-
-        mock_start.assert_called_once_with(submitted.child_environment())
-        assert state.get("_local_core_config") is submitted
-        mock_persist.assert_not_called()
-        assert state.get("_clear_local_core_secrets") is True
-
-    def test_valid_container_setup_persists_to_configured_volume(self):
-        state = AttrDict({"optimizer_client": "test-container-valid"})
-        missing = ResolvedLocalCore(config=None, source=LocalCoreSource.MISSING)
-        submitted = _core_config()
-        config_path = Path("/app/data/core.json")
-
-        _, _, mock_start, _, mock_persist, _ = _import_main(
-            state,
-            get_settings_side_effect=[],
-            get_auth_side_effect=[None],
-            resolved=missing,
-            submitted=submitted,
-            config_path=config_path,
-        )
-
-        mock_start.assert_called_once_with(submitted.child_environment())
-        mock_persist.assert_called_once_with(submitted, config_path)
-
-    def test_failed_setup_is_not_retained(self):
-        state = AttrDict({"optimizer_client": "test-setup-invalid"})
-        missing = ResolvedLocalCore(config=None, source=LocalCoreSource.MISSING)
-
-        _, _, mock_start, mock_stop, mock_persist, _ = _import_main(
-            state,
-            get_settings_side_effect=[],
-            get_auth_side_effect=[None],
-            resolved=missing,
-            submitted=_core_config(),
             server_started=False,
         )
 
-        mock_start.assert_called_once()
-        mock_stop.assert_called_once_with()
-        mock_persist.assert_not_called()
-        assert state.get("_local_core_config") is None
-        assert state.get("_local_core_edit") is True
-        assert "failed" in state.get("_local_core_setup_error", "").lower()
+        mock_display.assert_called_once()
+        mock_start.assert_called_once_with()
 
-    def test_memory_configuration_restarts_without_setup_form(self):
-        state = AttrDict({"optimizer_client": "test-memory"})
-        valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
-        retained = ResolvedLocalCore(config=_core_config(), source=LocalCoreSource.MEMORY)
+    def test_submitted_configuration_is_injected_into_server_child(self):
+        state = AttrDict({"optimizer_client": "test-setup-valid"})
+        submitted = _core_config()
 
-        mock_get, mock_get_auth, mock_start, _, mock_persist, mock_display = _import_main(
-            state,
-            get_settings_side_effect=[valid_settings],
-            get_auth_side_effect=[None, {"mode": "local_users"}],
-            resolved=retained,
-        )
-
-        mock_start.assert_called_once_with(_core_config().child_environment())
-        mock_display.assert_not_called()
-        mock_persist.assert_not_called()
-        assert mock_get_auth.call_count == 2
-        assert mock_get.call_count == 1
-
-    def test_memory_configuration_can_be_explicitly_edited(self):
-        state = AttrDict({"optimizer_client": "test-edit", "_local_core_edit": True})
-        retained = ResolvedLocalCore(config=_core_config(), source=LocalCoreSource.MEMORY)
-
-        _, _, mock_start, _, mock_persist, mock_display = _import_main(
+        _, _, mock_start, mock_stop, _ = _import_main(
             state,
             get_settings_side_effect=[],
             get_auth_side_effect=[None],
-            resolved=retained,
+            submitted=submitted,
+            server_start_side_effect=[False, True],
         )
 
-        mock_display.assert_called_once()
-        assert mock_display.call_args.kwargs["current"] == retained.config
-        mock_start.assert_not_called()
-        mock_persist.assert_not_called()
+        assert mock_start.call_args_list == [
+            call(),
+            call(submitted.child_environment()),
+        ]
+        mock_stop.assert_called_once_with()
+        assert state.get("_local_core_config") is None
+        assert state.get("_clear_local_core_configuration") is True
+
+    def test_failed_submitted_configuration_can_be_edited(self):
+        state = AttrDict({"optimizer_client": "test-setup-invalid"})
+
+        _, _, mock_start, mock_stop, _ = _import_main(
+            state,
+            get_settings_side_effect=[],
+            get_auth_side_effect=[None],
+            submitted=_core_config(),
+            server_start_side_effect=[False, False],
+        )
+
+        assert mock_start.call_count == 2
+        assert mock_stop.call_count == 2
+        assert state.get("_local_core_config") is None

@@ -2,7 +2,7 @@
 Copyright (c) 2024, 2026, Oracle and/or its affiliates.
 Licensed under the Universal Permissive License v1.0 as shown at http://oss.oracle.com/upl.
 
-Real-Oracle validation for client-managed local server bootstrap.
+Real-Oracle validation for client-managed all-in-one Server startup.
 """
 
 import socket
@@ -13,10 +13,8 @@ from unittest.mock import patch
 import httpx
 import oracledb
 import pytest
-from pydantic import SecretStr
 
 from client.app.core import api
-from client.app.core.local_bootstrap import LocalCoreConfig
 from tests.oracle import TEST_DB_CONFIG
 
 pytestmark = [pytest.mark.db, pytest.mark.integration]
@@ -31,14 +29,9 @@ def _unused_local_port() -> int:
         return listener.getsockname()[1]
 
 
-def test_local_bootstrap_starts_server_with_real_core(oracle_db_container, tmp_path):
+def test_all_in_one_client_starts_server_with_real_core(oracle_db_container, tmp_path):
     """The CORE database user authenticates as Admin through the local server lifecycle."""
     del oracle_db_container
-    core = LocalCoreConfig(
-        username=TEST_DB_CONFIG["db_username"],
-        password=SecretStr(TEST_DB_CONFIG["db_password"]),
-        dsn=TEST_DB_CONFIG["db_dsn"],
-    )
     local_settings = SimpleNamespace(
         server_url="https://localhost",
         server_address="127.0.0.1",
@@ -50,7 +43,13 @@ def test_local_bootstrap_starts_server_with_real_core(oracle_db_container, tmp_p
     )
     server_state = {"process": None, "log_file": None}
     original_spawn = api._spawn_server
-    child_environment = core.child_environment()
+    server_environment = {
+        "AIO_DB_USERNAME": TEST_DB_CONFIG["db_username"],
+        "AIO_DB_PASSWORD": TEST_DB_CONFIG["db_password"],
+        "AIO_DB_DSN": TEST_DB_CONFIG["db_dsn"],
+        "AIO_SERVER_ADDRESS": local_settings.server_address,
+        "AIO_SERVER_PORT": str(local_settings.server_port),
+    }
 
     with (
         oracledb.connect(
@@ -65,17 +64,17 @@ def test_local_bootstrap_starts_server_with_real_core(oracle_db_container, tmp_p
                 cursor.execute(f"DELETE FROM {table}")
         connection.commit()
 
-    def _spawn_with_test_log(port, environment, _log_path):
-        return original_spawn(port, environment, tmp_path / "local-server.log")
+    def _spawn_with_test_log(environment, _log_path):
+        return original_spawn(environment, tmp_path / "local-server.log")
 
     with (
         patch.object(api, "settings", local_settings),
         patch.object(api, "_SERVER", server_state),
         patch.object(api, "_spawn_server", side_effect=_spawn_with_test_log),
-        patch.dict(api.os.environ, {}, clear=False),
+        patch.dict(api.os.environ, server_environment, clear=False),
     ):
         try:
-            assert api.start_server(child_environment) is True
+            assert api.start_server(server_environment) is True
             readiness = httpx.get(
                 f"https://127.0.0.1:{local_settings.server_port}/v1/readiness",
                 verify=False,
@@ -116,7 +115,7 @@ def test_local_bootstrap_starts_server_with_real_core(oracle_db_container, tmp_p
                 == 401
             )
             api.stop_server()
-            assert api.start_server(child_environment) is True
+            assert api.start_server(server_environment) is True
             second_login = httpx.post(
                 f"https://127.0.0.1:{local_settings.server_port}/v1/auth/login",
                 verify=False,

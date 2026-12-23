@@ -222,5 +222,5 @@ async def init_core_database(
         core_db_config.pool = None
         if isinstance(exc, CoreSchemaInitializationError):
             raise
-        LOGGER.error("CORE database %s failed; category=%s", stage, type(exc).__name__)
+        LOGGER.error("CORE database %s failed; category=%s: %s", stage, type(exc).__name__, exc)
         raise CoreDatabaseInitializationError(f"CORE database {stage} failed") from None

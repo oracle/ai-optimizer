@@ -71,7 +71,7 @@ To run the **AI Optimizer** on bare-metal:
    cp src/.env.example src/.env.dev
    ```
 
-   Edit `src/.env.dev` as needed. You can supply the required Oracle AI Database connection in this file or enter it on the local setup page for the current client process. See [Environment Variables](./guides/env-vars) for details.
+   Edit `src/.env.dev` as needed. You can supply the required Oracle AI Database connection in this file or enter it on the local setup page when the Client starts. See [Environment Variables](./guides/env-vars) for details.
 
 1. Start the application:
 
@@ -81,7 +81,7 @@ To run the **AI Optimizer** on bare-metal:
 
 1. Navigate to `https://localhost:8501`.
 
-1. If the Oracle AI Database setup page opens, enter the database account that the application will use and select **Connect and start**. This account becomes the AI Optimizer Admin.
+1. If the Oracle AI Database setup page opens, enter the connection details and select **Connect and start**. This account becomes the AI Optimizer Admin.
 
 1. On the **Database Authentication** page, sign in with the same database username and password.
 
@@ -103,7 +103,7 @@ To run the **AI Optimizer** in a container, use the following `podman` commands.
 
 1. Navigate to `https://localhost:8501`.
 
-1. Complete the required Oracle AI Database setup page and select **Connect and start**. The configured database account becomes the AI Optimizer Admin, and a successful configuration is stored in the `ai-optimizer-data` container volume.
+1. Complete the required Oracle AI Database setup page and select **Connect and start**. The configured database account becomes the AI Optimizer Admin.
 
 1. On the **Database Authentication** page, sign in with the same database username and password.
 

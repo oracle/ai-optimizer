@@ -66,7 +66,7 @@ To run the application on bare metal, download the [source](https://github.com/o
    cp src/.env.example src/.env.dev
    ```
 
-   Edit `src/.env.dev` and set the required `AIO_DB_*` values for the Oracle AI Database connection, or complete the local database setup page when the client first starts.
+   Edit `src/.env.dev` and set the required `AIO_DB_*` values for the Oracle AI Database connection, or provide the connection on the local setup page when the Client starts.
 
 1. Start the AI Optimizer Client:
 
@@ -98,7 +98,7 @@ To run the application in a container, download the [source](https://github.com/
 
 1. Navigate to `https://localhost:8501`.
 
-1. Complete the required Oracle AI Database setup page. A successful configuration is stored in the `ai-optimizer-data` container volume.
+1. If `AIO_DB_*` was not supplied, complete the Oracle AI Database setup page. The Client passes the submitted connection to the Server process it starts.
 
 1. [Configure](https://oracle.github.io/ai-optimizer/docs/client/configuration/) the **AI Optimizer**.
 

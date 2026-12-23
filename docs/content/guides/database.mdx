@@ -62,13 +62,9 @@ How you provide the required Oracle AI Database connection depends on how you ru
 
 For bare-metal and container installations, set `AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN` in the environment. You can set them in the shell, in `src/.env.dev`, or pass them to the container. Wallet connections can also use `AIO_DB_WALLET_LOCATION` and `AIO_DB_WALLET_PASSWORD`. See [Environment Variables](./env-vars#database) for details.
 
-If you start the bare-metal client or all-in-one container without the three required variables, the client opens a setup page:
+If you start the bare-metal client or all-in-one installation starts without the three required variables, the Client opens a setup page:
 
 ![Oracle AI Database first-run setup](../_assets/images/database-core-setup.png)
-
-Settings entered on the bare-metal setup page last until the client stops. The all-in-one container stores them in its application-data volume.
-
-With database authentication, startup assigns the configured database user the ADMIN role.
 
 :::note[Standalone Server]
 The setup page is provided by the client. If you run the [Server](../server/intro) directly, set the database environment variables before starting it.

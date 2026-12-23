@@ -71,12 +71,13 @@ def detect_component(script_dir: Path, arg: str) -> str:
     return "client"
 
 
-def start_server(script_dir: Path) -> None:
+def start_server(script_dir: Path, *, managed: bool = False) -> None:
     """Launch uvicorn for the FastAPI server, with optional TLS."""
     print("Starting Optimizer Server")
+    target = "server.app.main:create_managed_app" if managed else "server.app.main:app"
     args = [
         "uvicorn",
-        "server.app.main:app",
+        target,
         "--host",
         os.environ.get("AIO_SERVER_ADDRESS", "0.0.0.0"),
         "--port",
@@ -86,6 +87,8 @@ def start_server(script_dir: Path) -> None:
     if os.environ.get("AIO_SERVER_SSL", "true").lower() == "true":
         cert, key = ensure_ssl_cert(script_dir, "AIO_SERVER_SSL_CERT_FILE", "AIO_SERVER_SSL_KEY_FILE")
         args.extend(["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)])
+    if managed:
+        args.append("--factory")
 
     os.execvp("uvicorn", args)
 
@@ -162,6 +165,11 @@ def setup_authentication() -> None:
     os.execvp(sys.executable, [sys.executable, "-m", "server.app.auth.setup"])
 
 
+def start_managed_server(script_dir: Path) -> None:
+    """Launch the Server with all-in-one authentication setup enabled."""
+    start_server(script_dir, managed=True)
+
+
 def main() -> None:
     """Configure the environment and launch the appropriate component."""
     script_dir = Path(__file__).resolve().parent
@@ -178,8 +186,10 @@ def main() -> None:
         start_client(script_dir)
     elif component == "auth-setup":
         setup_authentication()
+    elif component == "managed-server":
+        start_managed_server(script_dir)
     else:
-        print("Usage: entrypoint.py [client|server|auth-setup]", file=sys.stderr)
+        print("Usage: entrypoint.py [client|server|auth-setup|managed-server]", file=sys.stderr)
         sys.exit(1)
 
 
