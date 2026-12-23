@@ -170,6 +170,14 @@ class TestApplyConfiguredOverlay:
 class TestLifespan:
     """Tests for the FastAPI lifespan context manager."""
 
+    def test_managed_app_enables_server_owned_authority_setup(self, monkeypatch):
+        from server.app import main as main_module
+
+        monkeypatch.setitem(main_module._STARTUP_MODE, "provision_authentication_authority", False)
+
+        assert main_module.create_managed_app() is main_module.app
+        assert main_module._STARTUP_MODE["provision_authentication_authority"] is True
+
     async def test_authority_retry_recovers_after_setup_reconciles_mismatch(self):
         initialize = AsyncMock(
             side_effect=[
@@ -223,6 +231,31 @@ class TestLifespan:
                     pass
 
         mock_init.assert_not_awaited()
+
+    async def test_all_in_one_provisions_authority_after_core_initialization(self, monkeypatch):
+        """Managed all-in-one startup keeps authentication setup inside the Server."""
+        from server.app import main as main_module
+
+        core = DatabaseConfig(alias="CORE")
+        error = RuntimeError("stop after authority setup")
+        monkeypatch.setitem(main_module._STARTUP_MODE, "provision_authentication_authority", True)
+        with (
+            patch(f"{MODULE}.require_core_database_config", return_value=core),
+            patch(f"{MODULE}.init_core_database", new_callable=AsyncMock) as mock_init,
+            patch(
+                f"{MODULE}.provision_authentication_authority",
+                new_callable=AsyncMock,
+                side_effect=error,
+            ) as mock_provision,
+        ):
+            from server.app.main import lifespan
+
+            with pytest.raises(RuntimeError, match="stop after authority setup"):
+                async with lifespan(MagicMock()):
+                    pass
+
+        mock_init.assert_awaited_once_with(core)
+        mock_provision.assert_awaited_once_with(core)
 
     async def test_startup_persistence_failure_closes_core_pool(self):
         """A later startup failure closes the successfully initialized CORE pool."""

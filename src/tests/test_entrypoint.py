@@ -8,6 +8,7 @@ Unit tests for entrypoint.py
 
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -200,6 +201,16 @@ class TestStartServer:
         assert "127.0.0.1" in args
         assert "0.0.0.0" not in args
 
+    def test_managed_server_uses_server_factory(self, tmp_path):
+        from unittest.mock import patch
+
+        with patch("os.execvp") as mock_exec:
+            entrypoint.start_server(tmp_path, managed=True)
+
+        args = mock_exec.call_args.args[1]
+        assert "server.app.main:create_managed_app" in args
+        assert "--factory" in args
+
 
 class TestStartClient:
     """Tests for start_client."""
@@ -309,6 +320,28 @@ class TestStartClient:
 
 
 class TestPrepareStreamlitAuthentication:
+    def test_writes_explicit_issuer_for_independent_discovery_url(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("AIO_OIDC_ISSUER", "https://identity.oraclecloud.com/")
+        monkeypatch.setenv(
+            "AIO_OIDC_DISCOVERY_URL",
+            "https://idcs.example.identity.oraclecloud.com/.well-known/openid-configuration",
+        )
+        monkeypatch.setenv("AIO_OIDC_CLIENT_ID", "optimizer-client")
+        monkeypatch.setenv("AIO_OIDC_CLIENT_SECRET", "client-secret")
+        monkeypatch.setenv("AIO_OIDC_REDIRECT_URI", "https://optimizer.example.test/oauth2callback")
+        monkeypatch.setenv("AIO_CLIENT_COOKIE_SECRET", "cookie-secret")
+
+        entrypoint.prepare_streamlit_authentication()
+
+        config = tomllib.loads((tmp_path / ".streamlit" / "secrets.toml").read_text())
+        provider = config["auth"]["default"]
+        assert provider["issuer"] == "https://identity.oraclecloud.com/"
+        assert (
+            provider["server_metadata_url"]
+            == "https://idcs.example.identity.oraclecloud.com/.well-known/openid-configuration"
+        )
+
     def test_writes_oidc_secrets_file(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("AIO_OIDC_ISSUER", "https://identity.example.test")
@@ -409,6 +442,21 @@ class TestMain:
             entrypoint.main()
         mock_setup.assert_called_once_with()
 
+    def test_dispatches_to_managed_server(self, monkeypatch):
+        """The all-in-one Client can launch the managed Server entrypoint."""
+        from unittest.mock import patch
+
+        monkeypatch.setattr(sys, "argv", ["entrypoint.py", "managed-server"])
+        with (
+            patch.object(entrypoint, "setup_pythonpath"),
+            patch.object(entrypoint, "load_env_file"),
+            patch.object(entrypoint, "prepare_oci_config"),
+            patch.object(entrypoint, "detect_component", return_value="managed-server"),
+            patch.object(entrypoint, "start_managed_server") as mock_start,
+        ):
+            entrypoint.main()
+        mock_start.assert_called_once()
+
     def test_unknown_component_exits(self, monkeypatch):
         """main should sys.exit(1) for an unknown component."""
         import sys
@@ -442,3 +490,12 @@ class TestMain:
             entrypoint.main()
         # Second argument to detect_component should be the CLI arg
         assert mock_detect.call_args[0][1] == "server"
+
+
+def test_managed_server_enables_server_owned_authentication_setup(tmp_path):
+    from unittest.mock import patch
+
+    with patch.object(entrypoint, "start_server") as mock_start:
+        entrypoint.start_managed_server(tmp_path)
+
+    mock_start.assert_called_once_with(tmp_path, managed=True)
