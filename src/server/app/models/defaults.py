@@ -16,6 +16,7 @@ ENV_OVERRIDES: list[tuple[str, str, str]] = [
     ("PPLX_API_KEY", "perplexity", "api_key"),
     ("ON_PREM_HF_URL", "huggingface", "api_base"),
     ("ON_PREM_VLLM_URL", "hosted_vllm", "api_base"),
+    ("ON_PREM_OLLAMA_URL", "ollama", "api_base"),
 ]
 
 # fmt: off
