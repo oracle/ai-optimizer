@@ -290,14 +290,25 @@ async def rotate_active_thread(
 ) -> ActiveMemoryThread:
     """Atomically point to a new or previously verified thread."""
     binds = {"user_id": user_id.bytes, "memory_store_id": memory_store_id}
-    rows = await execute_sql(
-        conn,
-        "SELECT user_id, memory_store_id, thread_id, version, created, updated "
-        "FROM aio_memory_active_threads "
-        "WHERE user_id = :user_id AND memory_store_id = :memory_store_id FOR UPDATE",
-        binds,
-        max_rows=1,
-    )
+    try:
+        # Versioned rotations must fail immediately if another caller holds
+        # the row lock. A blocking SELECT FOR UPDATE can resume from a pre-wait
+        # snapshot on some Oracle timings, allowing both callers to accept the
+        # same version. Unversioned rotations retain their existing wait behavior.
+        rows = await execute_sql(
+            conn,
+            "SELECT user_id, memory_store_id, thread_id, version, created, updated "
+            "FROM aio_memory_active_threads "
+            "WHERE user_id = :user_id AND memory_store_id = :memory_store_id FOR UPDATE"
+            + (" NOWAIT" if expected_version is not None else ""),
+            binds,
+            max_rows=1,
+            ignored_error_codes=frozenset(),
+        )
+    except oracledb.DatabaseError as exc:
+        if exc.args and getattr(exc.args[0], "code", None) == 54:
+            raise ActiveThreadConflictError("Active memory thread changed; retry with the current version") from None
+        raise
     if not rows:
         if expected_version is not None:
             raise ActiveThreadConflictError("Active conversation is no longer available")
