@@ -7,8 +7,7 @@ Unit tests for client.app.core.api
 # spell-checker: disable
 
 import json
-import os
-from pathlib import Path
+import sys
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -606,6 +605,42 @@ def test_toast_shown(verb, resp):
 
 
 # ---------------------------------------------------------------------------
+# get_auth_config
+# ---------------------------------------------------------------------------
+class TestGetAuthConfig:
+    def test_retries_three_times_before_reporting_unavailable(self):
+        ctx, instance = _mock_client_ctx(side_effect=httpx.ConnectError("connection refused"))
+        settings = _mock_settings()
+        with (
+            patch(f"{MODULE}.settings", settings),
+            patch(f"{MODULE}.httpx.Client", return_value=ctx),
+            patch(f"{MODULE}.time.sleep") as sleep,
+        ):
+            from client.app.core.api import get_auth_config
+
+            assert get_auth_config() is None
+
+        assert instance.get.call_count == 3
+        assert sleep.call_count == 2
+
+    def test_stops_retrying_after_success(self):
+        response = _resp(200, json_data={"mode": "local_users"})
+        ctx, instance = _mock_client_ctx(response=response)
+        settings = _mock_settings()
+        with (
+            patch(f"{MODULE}.settings", settings),
+            patch(f"{MODULE}.httpx.Client", return_value=ctx),
+            patch(f"{MODULE}.time.sleep") as sleep,
+        ):
+            from client.app.core.api import get_auth_config
+
+            assert get_auth_config() == {"mode": "local_users"}
+
+        instance.get.assert_called_once_with("https://localhost:8000/v1/auth/config")
+        sleep.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # get_server_settings
 # ---------------------------------------------------------------------------
 class TestGetServerSettings:
@@ -710,112 +745,22 @@ class TestGetServerSettings:
 class TestSpawnServer:
     """Tests for _spawn_server."""
 
-    @pytest.fixture(autouse=True)
-    def _server_certificate(self, tmp_path):
-        with patch(
-            f"{MODULE}.resolve_or_generate_cert",
-            return_value=(tmp_path / "cert.pem", tmp_path / "key.pem"),
-        ):
-            yield
-
-    def test_subprocess_called(self, tmp_path):
-        """Verify _spawn_server invokes subprocess.Popen with uvicorn arguments."""
+    def test_uses_shared_entrypoint_and_returns_process_with_log(self, tmp_path):
         log_path = tmp_path / "test.log"
         mock_proc = MagicMock()
-        settings = _mock_settings()
         with (
-            patch(f"{MODULE}.settings", settings),
+            patch(f"{MODULE}._SRC_DIR", tmp_path),
             patch(f"{MODULE}.subprocess.Popen", return_value=mock_proc) as mock_popen,
         ):
             from client.app.core.api import _spawn_server
 
-            proc, log_fh = _spawn_server("8000", {"PATH": "/usr/bin"}, log_path)
-        assert proc is mock_proc
-        assert not log_fh.closed
-        log_fh.close()
-        mock_popen.assert_called_once()
-        args = mock_popen.call_args[0][0]
-        assert "uvicorn" in args
-        assert "127.0.0.1" in args
-        assert "8000" in args
+            process, log_file = _spawn_server({"PATH": "/usr/bin"}, log_path)
 
-    def test_subprocess_uses_configured_bind_address(self, tmp_path):
-        """The local spawned server honors AIO_SERVER_ADDRESS/settings.server_address."""
-        log_path = tmp_path / "test.log"
-        mock_proc = MagicMock()
-        settings = _mock_settings(server_address="0.0.0.0")
-        with (
-            patch(f"{MODULE}.settings", settings),
-            patch(f"{MODULE}.subprocess.Popen", return_value=mock_proc) as mock_popen,
-        ):
-            from client.app.core.api import _spawn_server
-
-            _, log_fh = _spawn_server("8000", {"PATH": "/usr/bin"}, log_path)
-        log_fh.close()
-        args = mock_popen.call_args[0][0]
-        assert "0.0.0.0" in args
-
-    def test_subprocess_adds_ssl_flags(self, tmp_path):
-        """Verify _spawn_server adds the resolved server SSL flags."""
-        log_path = tmp_path / "test.log"
-        mock_proc = MagicMock()
-        settings = _mock_settings()
-        with (
-            patch(f"{MODULE}.settings", settings),
-            patch(f"{MODULE}.resolve_or_generate_cert", return_value=(tmp_path / "cert.pem", tmp_path / "key.pem")),
-            patch(f"{MODULE}.subprocess.Popen", return_value=mock_proc) as mock_popen,
-        ):
-            from client.app.core.api import _spawn_server
-
-            _, log_fh = _spawn_server("8000", {"PATH": "/usr/bin"}, log_path)
-        log_fh.close()
-        args = mock_popen.call_args[0][0]
-        assert "--ssl-certfile" in args
-        assert str(tmp_path / "cert.pem") in args
-        assert "--ssl-keyfile" in args
-        assert str(tmp_path / "key.pem") in args
-
-    def test_subprocess_forwards_configured_ssl_files_to_resolver(self, tmp_path):
-        """Configured cert/key paths from settings (e.g. loaded from .env) are
-        forwarded to the resolver rather than read from os.environ."""
-        log_path = tmp_path / "test.log"
-        mock_proc = MagicMock()
-        cert_file = tmp_path / "configured.crt"
-        key_file = tmp_path / "configured.key"
-        settings = _mock_settings(
-            server_ssl=True,
-            server_ssl_cert_file=str(cert_file),
-            server_ssl_key_file=str(key_file),
-        )
-
-        def _echo(cert, key, _script_dir):
-            return Path(cert), Path(key)
-
-        with (
-            patch(f"{MODULE}.settings", settings),
-            patch(f"{MODULE}.resolve_or_generate_cert", side_effect=_echo) as mock_resolve,
-            patch(f"{MODULE}.subprocess.Popen", return_value=mock_proc) as mock_popen,
-        ):
-            from client.app.core.api import _spawn_server
-
-            _, log_fh = _spawn_server("8000", {"PATH": "/usr/bin"}, log_path)
-        log_fh.close()
-        assert mock_resolve.call_args[0][:2] == (str(cert_file), str(key_file))
-        args = mock_popen.call_args[0][0]
-        assert str(cert_file) in args
-        assert str(key_file) in args
-
-    def test_returns_tuple(self, tmp_path):
-        """Verify _spawn_server returns a (process, log_file) tuple."""
-        log_path = tmp_path / "test.log"
-        mock_proc = MagicMock()
-        with patch(f"{MODULE}.subprocess.Popen", return_value=mock_proc):
-            from client.app.core.api import _spawn_server
-
-            result = _spawn_server("8000", {}, log_path)
-        assert isinstance(result, tuple)
-        assert len(result) == 2
-        result[1].close()
+        assert process is mock_proc
+        assert mock_popen.call_args.args[0] == [sys.executable, str(tmp_path / "entrypoint.py"), "managed-server"]
+        assert mock_popen.call_args.kwargs["env"] == {"PATH": "/usr/bin"}
+        assert not log_file.closed
+        log_file.close()
 
 
 class TestWaitForServerReady:
@@ -977,13 +922,8 @@ class TestStartServer:
         assert "apiserver_8000.log" in caplog.text
         mock_fh.close.assert_called_once_with()
 
-    def test_skips_spawn_when_server_module_absent(self, tmp_path):
-        """Component-specific images (Helm client pod, server-only image)
-        strip the unused tree. With no `server/` directory under src/, the
-        spawn target `server.app.main:app` cannot resolve — and on a
-        read-only Helm filesystem the spawn would crash trying to open the
-        uvicorn log file. The gate must short-circuit before any of that."""
-        # tmp_path has no `server` subdirectory.
+    def test_split_client_does_not_spawn_server(self, tmp_path):
+        """A split Client reports connection failure without launching locally."""
         with (
             patch(f"{MODULE}._SERVER", {"process": None, "log_file": None}),
             patch(f"{MODULE}._SRC_DIR", tmp_path),
@@ -996,10 +936,7 @@ class TestStartServer:
         mock_spawn.assert_not_called()
         mock_wait.assert_not_called()
 
-    def test_spawns_when_server_module_present(self, tmp_path):
-        """Positive gate: when the server tree IS present, the spawn path
-        runs as before. Locks in that the directory check doesn't suppress
-        all-in-one mode where both trees coexist."""
+    def test_all_in_one_client_spawns_server(self, tmp_path):
         (tmp_path / "server").mkdir()
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
@@ -1018,11 +955,11 @@ class TestStartServer:
             assert start_server() is True
         mock_spawn.assert_called_once()
 
-    def test_injects_local_core_environment_into_child(self):
-        mock_proc = MagicMock()
-        mock_proc.poll.return_value = None
-        mock_fh = MagicMock()
-        settings = _mock_settings()
+    def test_transient_core_configuration_is_injected_into_server_child(self, tmp_path):
+        (tmp_path / "server").mkdir()
+        process = MagicMock()
+        process.poll.return_value = None
+        log_file = MagicMock()
         core_environment = {
             "AIO_DB_USERNAME": "AI_OPTIMIZER",
             "AIO_DB_PASSWORD": "secret",
@@ -1030,52 +967,33 @@ class TestStartServer:
         }
         with (
             patch(f"{MODULE}._SERVER", {"process": None, "log_file": None}),
-            patch(f"{MODULE}.settings", settings),
-            patch(f"{MODULE}._spawn_server", return_value=(mock_proc, mock_fh)) as mock_spawn,
-            patch(f"{MODULE}.subprocess.run") as mock_setup,
+            patch(f"{MODULE}._SRC_DIR", tmp_path),
+            patch(f"{MODULE}.settings", _mock_settings()),
+            patch(f"{MODULE}._spawn_server", return_value=(process, log_file)) as spawn,
             patch(f"{MODULE}._wait_for_server_ready", return_value=True),
             patch(f"{MODULE}.atexit.register"),
         ):
-            mock_setup.return_value.returncode = 0
             from client.app.core.api import start_server
 
             assert start_server(core_environment) is True
 
-        child_environment = mock_spawn.call_args.args[1]
-        assert {key: child_environment[key] for key in core_environment} == core_environment
-        setup_environment = mock_setup.call_args.kwargs["env"]
-        assert setup_environment["AIO_DB_USERNAME"] == "AI_OPTIMIZER"
-        assert setup_environment["AIO_DB_PASSWORD"] == "secret"
+        child_environment = spawn.call_args.args[0]
+        assert {name: child_environment[name] for name in core_environment} == core_environment
 
-    def test_oidc_configuration_runs_authority_setup(self):
-        environment = {"AIO_OIDC_ISSUER": "https://identity.example.test"}
-        with patch(f"{MODULE}.subprocess.run") as mock_setup:
-            mock_setup.return_value.returncode = 0
-            from client.app.core.api import _prepare_authentication
-
-            assert _prepare_authentication(environment) is True
-
-        mock_setup.assert_called_once()
-
-    def test_start_server_does_not_generate_shared_credentials(self):
-        """Local startup forwards configuration without creating a shared key."""
-        mock_proc = MagicMock()
-        mock_proc.poll.return_value = None
-        mock_fh = MagicMock()
-        settings = _mock_settings()
+    def test_spawn_uses_shared_entrypoint_not_server_module(self, tmp_path):
+        log_path = tmp_path / "server.log"
+        process = MagicMock()
         with (
-            patch(f"{MODULE}._SERVER", {"process": None, "log_file": None}),
-            patch(f"{MODULE}.settings", settings),
-            patch(f"{MODULE}._spawn_server", return_value=(mock_proc, mock_fh)) as mock_spawn,
-            patch(f"{MODULE}._wait_for_server_ready", return_value=True),
-            patch(f"{MODULE}.atexit.register"),
-            patch.dict(os.environ, {"AIO_API_KEY": "legacy", "AIO_ADMIN_PASSWORD": "legacy"}),
+            patch(f"{MODULE}._SRC_DIR", tmp_path),
+            patch(f"{MODULE}.subprocess.Popen", return_value=process) as popen,
         ):
-            from client.app.core.api import start_server
+            from client.app.core.api import _spawn_server
 
-            assert start_server() is True
-        assert "AIO_API_KEY" not in mock_spawn.call_args.args[1]
-        assert "AIO_ADMIN_PASSWORD" not in mock_spawn.call_args.args[1]
+            spawned, log_file = _spawn_server({}, log_path)
+
+        assert spawned is process
+        assert popen.call_args.args[0] == [sys.executable, str(tmp_path / "entrypoint.py"), "managed-server"]
+        log_file.close()
 
 
 # ---------------------------------------------------------------------------

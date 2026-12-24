@@ -145,27 +145,22 @@ async def _lock_retired_local_members(conn: oracledb.AsyncConnection) -> None:
         LOGGER.info("Locked %d retired local member account(s)", len(members))
 
 
-async def setup_authentication(wait_seconds: float = 0, *, memory_database_only: bool = False) -> None:
-    """Bind the deployment identity and install available member administration."""
-    validate_auth_authority_configuration(settings)
-    memory_security = MemorySecurityConfig.from_settings(settings)
-    core_config = require_core_database_config()
+def _validate_memory_runtime_account(
+    memory_security: MemorySecurityConfig | None,
+    core_config: DatabaseConfig,
+) -> None:
     if memory_security is not None and (
         not core_config.username
         or memory_security.runtime_username.upper() in {core_config.username.upper(), "ADMIN", "SYS", "SYSTEM"}
     ):
         raise RuntimeError("Agent Memory requires a dedicated runtime account")
-    if memory_database_only:
-        if memory_security is None:
-            raise RuntimeError("Agent Memory database setup requires OCI IAM configuration")
-        privileged_conn = await _privileged_setup_connection(core_config)
-        try:
-            await configure_memory_database(privileged_conn, memory_security, core_config.username)
-        finally:
-            if privileged_conn is not None:
-                await privileged_conn.close()
-        return
-    await _init_core_database_with_retry(core_config, wait_seconds)
+
+
+async def provision_authentication_authority(core_config: DatabaseConfig) -> None:
+    """Provision authentication using an initialized CORE connection."""
+    validate_auth_authority_configuration(settings)
+    memory_security = MemorySecurityConfig.from_settings(settings)
+    _validate_memory_runtime_account(memory_security, core_config)
     pool = core_config.pool
     if pool is None:
         raise CoreDatabaseConfigurationError("CORE connection pool is unavailable after initialization")
@@ -192,6 +187,29 @@ async def setup_authentication(wait_seconds: float = 0, *, memory_database_only:
     finally:
         if privileged_conn is not None:
             await privileged_conn.close()
+
+
+async def setup_authentication(wait_seconds: float = 0, *, memory_database_only: bool = False) -> None:
+    """Bind the deployment identity and install available member administration."""
+    validate_auth_authority_configuration(settings)
+    memory_security = MemorySecurityConfig.from_settings(settings)
+    core_config = require_core_database_config()
+    _validate_memory_runtime_account(memory_security, core_config)
+    if memory_database_only:
+        if memory_security is None:
+            raise RuntimeError("Agent Memory database setup requires OCI IAM configuration")
+        privileged_conn = await _privileged_setup_connection(core_config)
+        try:
+            await configure_memory_database(privileged_conn, memory_security, core_config.username)
+        finally:
+            if privileged_conn is not None:
+                await privileged_conn.close()
+        return
+    await _init_core_database_with_retry(core_config, wait_seconds)
+    try:
+        await provision_authentication_authority(core_config)
+    finally:
+        pool = core_config.pool
         await close_pool(pool)
         core_config.pool = None
         core_config.usable = False

@@ -22,6 +22,7 @@ from server.app.auth.setup import (
     _init_core_database_with_retry,
     _install_local_user_management,
     _lock_retired_local_members,
+    setup_authentication,
 )
 from server.app.core.settings import (
     CoreDatabaseConfigurationError,
@@ -119,6 +120,22 @@ async def test_authentication_setup_retries_until_core_is_initialized(monkeypatc
 
     assert initialize.await_count == 2
     sleep.assert_awaited_once_with(0)
+
+
+async def test_memory_database_setup_requires_dedicated_runtime_account(monkeypatch):
+    app_settings = _settings()
+    core = app_settings.database_configs[0]
+    configure = AsyncMock()
+    security = type("MemorySecurity", (), {"runtime_username": core.username})()
+    monkeypatch.setattr("server.app.auth.setup.settings", app_settings)
+    monkeypatch.setattr("server.app.auth.setup.MemorySecurityConfig.from_settings", lambda _settings: security)
+    monkeypatch.setattr("server.app.auth.setup.require_core_database_config", lambda: core)
+    monkeypatch.setattr("server.app.auth.setup.configure_memory_database", configure)
+
+    with pytest.raises(RuntimeError, match="dedicated runtime account"):
+        await setup_authentication(memory_database_only=True)
+
+    configure.assert_not_awaited()
 
 
 def test_authentication_validation_preserves_initialized_core_pool():

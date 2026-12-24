@@ -22,7 +22,7 @@ import httpx
 import streamlit as st
 
 from client.app.core.settings import settings
-from net_addressing import connect_host, netloc, resolve_or_generate_cert, should_inject_server_port, verify_for_url
+from net_addressing import connect_host, netloc, should_inject_server_port, verify_for_url
 
 LOGGER = logging.getLogger(__name__)
 
@@ -69,38 +69,23 @@ _SERVER: dict = {"process": None, "log_file": None}
 
 _SERVER_READY_TIMEOUT_SECONDS = float(os.environ.get("AIO_SERVER_READY_TIMEOUT", "180"))
 _SERVER_READY_POLL_INTERVAL = 5.0
+_SERVER_CONNECT_ATTEMPTS = 3
+_SERVER_CONNECT_RETRY_INTERVAL = 1.0
 
 
 _SRC_DIR = Path(__file__).resolve().parents[3]
 
 
 def _server_module_available() -> bool:
-    """The spawn path runs `uvicorn server.app.main:app`, which only resolves
-    when the server source ships in this image. Component-specific Docker
-    images and Helm split-pod deployments strip the unused tree (mirrors
-    entrypoint.py:detect_component), so an absent `server/` directory is
-    hard proof that the server is running in another process or pod."""
+    """Return whether this distribution includes the Server source tree."""
     return (_SRC_DIR / "server").is_dir()
 
 
-def _spawn_server(port: str, env: dict, log_path: Path) -> tuple[subprocess.Popen, TextIOWrapper]:
-    """Spawn a uvicorn server subprocess and return the Popen handle and log file."""
+def _spawn_server(env: dict, log_path: Path) -> tuple[subprocess.Popen, TextIOWrapper]:
+    """Ask the shared entrypoint to spawn the all-in-one Server."""
     LOGGER.info("Writing API Server logs to: %s", log_path)
     log_fh = log_path.open("a")
-    args = [
-        sys.executable,
-        "-m",
-        "uvicorn",
-        "server.app.main:app",
-        "--host",
-        settings.server_address,
-        "--port",
-        port,
-    ]
-
-    if getattr(settings, "server_ssl", True):
-        cert, key = resolve_or_generate_cert(settings.server_ssl_cert_file, settings.server_ssl_key_file, _SRC_DIR)
-        args.extend(["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)])
+    args = [sys.executable, str(_SRC_DIR / "entrypoint.py"), "managed-server"]
 
     proc = subprocess.Popen(  # keep handle open for uvicorn logging; closed in _stop_server
         args,
@@ -109,21 +94,6 @@ def _spawn_server(port: str, env: dict, log_path: Path) -> tuple[subprocess.Pope
         stderr=log_fh,
     )
     return proc, log_fh
-
-
-def _prepare_authentication(env: dict[str, str]) -> bool:
-    setup = subprocess.run(
-        [sys.executable, "-m", "server.app.auth.setup"],
-        cwd=_SRC_DIR,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if setup.returncode != 0:
-        LOGGER.error("Authentication setup failed: %s", setup.stderr.strip())
-        return False
-    return True
 
 
 def _wait_for_server_ready(proc: subprocess.Popen, timeout: float = _SERVER_READY_TIMEOUT_SECONDS) -> bool:
@@ -152,7 +122,7 @@ def _wait_for_server_ready(proc: subprocess.Popen, timeout: float = _SERVER_READ
 def start_server(core_environment: Mapping[str, str] | None = None) -> bool:
     """Start the local server and return whether lifespan completed."""
     if not _server_module_available():
-        LOGGER.info("Server source not present in this image; skipping local spawn.")
+        LOGGER.info("Server source is not present; skipping local Server launch.")
         return False
     LOGGER.info("Starting the AI Optimizer All-In-One mode...")
     proc = _SERVER["process"]
@@ -166,13 +136,9 @@ def start_server(core_environment: Mapping[str, str] | None = None) -> bool:
     existing_pypath = os.environ.get("PYTHONPATH", "")
     pypath = f"{src_dir}{os.pathsep}{existing_pypath}" if existing_pypath else src_dir
     env = {**os.environ, "PYTHONPATH": pypath, **(core_environment or {})}
-    for name in ("AIO_API_KEY", "AIO_ADMIN_PASSWORD"):
-        env.pop(name, None)
-    if core_environment is not None and not _prepare_authentication(env):
-        return False
 
     log_path = Path(src_dir) / f"apiserver_{port}.log"
-    proc, log_fh = _spawn_server(port, env, log_path)
+    proc, log_fh = _spawn_server(env, log_path)
     settings.server_url = _local_server_origin_url()
     LOGGER.info("Using local API Server URL after subprocess start: %s", settings.server_url)
 
@@ -265,16 +231,25 @@ def _request_headers(extra_headers: dict | None = None) -> dict:
 
 
 def get_auth_config() -> dict | None:
-    """Fetch the public authentication flow configuration."""
+    """Fetch the public authentication flow configuration with bounded retries."""
     base = _base_url()
-    try:
-        with httpx.Client(timeout=5, verify=verify_for_url(base)) as client:
-            response = client.get(f"{base}/auth/config")
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPError as exc:
-        LOGGER.warning("Failed to fetch authentication configuration from %s: %s", base, exc)
-        return None
+    for attempt in range(1, _SERVER_CONNECT_ATTEMPTS + 1):
+        try:
+            with httpx.Client(timeout=5, verify=verify_for_url(base)) as client:
+                response = client.get(f"{base}/auth/config")
+                response.raise_for_status()
+                return response.json()
+        except httpx.HTTPError as exc:
+            LOGGER.warning(
+                "Failed to fetch authentication configuration from %s (attempt %d/%d): %s",
+                base,
+                attempt,
+                _SERVER_CONNECT_ATTEMPTS,
+                exc,
+            )
+            if attempt < _SERVER_CONNECT_ATTEMPTS:
+                time.sleep(_SERVER_CONNECT_RETRY_INTERVAL)
+    return None
 
 
 def api_get(

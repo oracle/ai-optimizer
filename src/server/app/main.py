@@ -26,6 +26,7 @@ from server.app.auth.local import initialize_database_authenticator
 from server.app.auth.oidc import initialize_oidc_authenticator
 from server.app.auth.repository import AuthAuthorityNotInitialized, verify_authority
 from server.app.auth.service import AuthAuthorityUnavailable, authenticator_ready
+from server.app.auth.setup import provision_authentication_authority
 from server.app.automation.factory import seed_factory_definitions
 from server.app.core.etc import apply_overlay, load_config_file
 from server.app.core.mcp import MCPOriginMiddleware, mcp
@@ -57,6 +58,7 @@ from server.app.otel import init_telemetry, instrument_fastapi
 init_telemetry()
 
 _AUTHORITY_RETRY_INTERVAL_SECONDS = 5
+_STARTUP_MODE = {"provision_authentication_authority": False}
 
 #############################################################################
 # APP FACTORY
@@ -137,6 +139,8 @@ async def lifespan(_app: FastAPI):
     # --- Phase 2: Init required CORE database ---
     core_db = require_core_database_config()
     await init_core_database(core_db)
+    if _STARTUP_MODE["provision_authentication_authority"]:
+        await provision_authentication_authority(core_db)
     background_tasks: list[asyncio.Task] = []
     try:
         await _initialize_auth_authority()
@@ -244,6 +248,12 @@ app = FastAPI(
     },
 )
 instrument_fastapi(app)
+
+
+def create_managed_app() -> FastAPI:
+    """Return the app with all-in-one authentication setup enabled."""
+    _STARTUP_MODE["provision_authentication_authority"] = True
+    return app
 
 
 @app.exception_handler(CoreDatabaseUnavailable)

@@ -73,7 +73,7 @@ COPY --chown=$RUNUSER:$RUNUSER src /app/src
 # Mount points (supply via -v at runtime):
 # - /app/.oci      — OCI config (read-only); entrypoint copies to /app/runtime/.oci
 # - /app/tns_admin — Oracle TNS admin directory
-# - /app/data      — protected Oracle AI Database configuration
+# - /app/data      — generated local TLS material
 VOLUME ["/app/data"]
 
 # Set user and working directory

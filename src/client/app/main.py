@@ -22,14 +22,6 @@ from client.app.core.api import (
     stop_server,
 )
 from client.app.core.auth import require_sign_in
-from client.app.core.local_bootstrap import (
-    IncompleteLocalCoreEnvironment,
-    LocalCoreConfigurationError,
-    LocalCoreSource,
-    local_core_config_path,
-    persist_local_core,
-    resolve_local_core,
-)
 from logging_config import configure_logging
 
 configure_logging()
@@ -87,90 +79,50 @@ st.html(
 st.logo(str(ASSETS_DIR / "logo.png"))
 
 
-def _clear_local_core_secrets() -> None:
-    if state.pop("_clear_local_core_secrets", False):
-        state.pop("local_core_password", None)
-        state.pop("local_core_wallet_password", None)
-
-
-def _retry_or_edit_local_core(source: LocalCoreSource) -> None:
-    st.error("The local server could not start with the configured CORE database. Check the server log and retry.")
-    retry_column, edit_column = st.columns(2)
-    if retry_column.button("Retry", type="primary"):
-        state.pop("_local_core_startup_failed", None)
-        st.rerun()
-    if source in (LocalCoreSource.MEMORY, LocalCoreSource.SAVED) and edit_column.button("Edit CORE configuration"):
-        stop_server()
-        state["_local_core_edit"] = True
-        state.pop("_local_core_startup_failed", None)
-        st.rerun()
-    st.stop()
+def _clear_local_core_configuration() -> None:
+    if state.pop("_clear_local_core_configuration", False):
+        for name in (
+            "local_core_username",
+            "local_core_password",
+            "local_core_dsn",
+            "local_core_wallet_location",
+            "local_core_wallet_password",
+        ):
+            state.pop(name, None)
 
 
 def _start_local_server() -> None:
-    try:
-        resolved = resolve_local_core(in_memory=state.get("_local_core_config"))
-        load_error = None
-    except IncompleteLocalCoreEnvironment as exc:
-        st.error(str(exc))
-        st.info("Complete or remove the CORE database environment variables, then restart the client.")
-        st.stop()
-    except LocalCoreConfigurationError as exc:
-        resolved = None
-        load_error = str(exc)
-
-    edit_requested = state.get("_local_core_edit", False)
-    if resolved is not None and resolved.config is not None and not edit_requested:
-        if state.get("_local_core_startup_failed"):
-            _retry_or_edit_local_core(resolved.source)
-        with st.spinner("Starting server...", show_time=True):
-            started = start_server(resolved.config.child_environment())
-        if started:
+    with st.spinner("Starting Server...", show_time=True):
+        if start_server():
             return
-        state["_local_core_startup_failed"] = True
-        _retry_or_edit_local_core(resolved.source)
+    stop_server()
 
-    current = resolved.config if resolved is not None else None
     candidate = display_local_database_setup(
-        current=current,
-        error=load_error or state.pop("_local_core_setup_error", None),
+        error=state.pop("_local_core_setup_error", None),
     )
     if candidate is None:
         st.stop()
 
-    with st.spinner("Connecting to CORE and starting server...", show_time=True):
+    with st.spinner("Connecting to CORE and starting Server...", show_time=True):
         started = start_server(candidate.child_environment())
-    state["_clear_local_core_secrets"] = True
+    state["_clear_local_core_configuration"] = True
     if not started:
         stop_server()
-        state["_local_core_edit"] = True
         state["_local_core_setup_error"] = (
-            "CORE connection or initialization failed. Check the server log and try again."
+            "CORE connection or initialization failed. Check the Server log and try again."
         )
         st.rerun()
 
-    state["_local_core_config"] = candidate
-    config_path = local_core_config_path()
-    if config_path is not None:
-        try:
-            persist_local_core(candidate, config_path)
-        except OSError:
-            stop_server()
-            state["_local_core_edit"] = True
-            state["_local_core_setup_error"] = "CORE connected, but its container configuration could not be saved."
-            st.rerun()
-    state.pop("_local_core_edit", None)
-    state.pop("_local_core_startup_failed", None)
     st.rerun()
 
 
-_clear_local_core_secrets()
+_clear_local_core_configuration()
 
 st.sidebar.space(size="small")
 with st.sidebar.spinner("Connecting to server...", show_time=True):
     auth_config = get_auth_config()
 if auth_config is None:
-    if auth_config is None and _server_module_available():
+    if _server_module_available():
         _start_local_server()
         auth_config = get_auth_config()
 

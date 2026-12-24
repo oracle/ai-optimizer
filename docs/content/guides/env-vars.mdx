@@ -37,7 +37,7 @@ export AIO_DB_DSN=localhost:1521/FREEPDB1
 ```
 
 :::note[Required database connection]
-A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN`) is required before the Server can start. The Server uses this database for application settings, Testbed data, background job state, saved conversations, and memory. The bare-metal client launcher can retain setup-page values in memory for the current process; the all-in-one container stores them in its configured application-data volume.
+A valid database configuration (`AIO_DB_USERNAME`, `AIO_DB_PASSWORD`, and `AIO_DB_DSN`) is required before the Server can start. The Server uses this database for application settings, Testbed data, background job state, saved conversations, and memory.
 :::
 
 ### Common Starting Configurations
@@ -147,7 +147,7 @@ AI Optimizer Server uses Oracle AI Database authentication when its OIDC resourc
 
 ### Database
 
-These variables configure the required database connection. Username, password, and DSN must be supplied together. See [Database Configuration](./database) for connection formats, wallet setup, and required privileges.
+These variables configure the Server's required database connection. Username, password, and DSN must be supplied together. See [Database Configuration](./database) for connection formats, wallet setup, and required privileges.
 
 | Variable                 | Description                                       | Default  |
 | ------------------------ | ------------------------------------------------- | -------- |

@@ -70,7 +70,7 @@ If you start the bare-metal client or all-in-one container without these variabl
 
 ![Oracle AI Database first-run setup](../_assets/images/database-core-setup.png)
 
-Settings entered on the bare-metal setup page last until the client stops. The all-in-one container stores them in its application-data volume. With database authentication, the configured database user becomes the initial AI Optimizer ADMIN account.
+The setup page passes the connection details to the Server for that launch. To reuse the same connection on future launches, set the database environment variables. With database authentication, the configured database user becomes the initial AI Optimizer ADMIN account.
 
 :::note[Standalone Server]
 The setup page is provided by the client. If you run the [Server](../server/intro) directly, set the database environment variables before starting it.
@@ -120,9 +120,9 @@ AI Optimizer keeps saved conversations and reusable memory until a user removes 
 
 An administrator can delete a vector-backed memory store from **Configuration > Memory**. This removes the store's saved conversations and memories for every user. The default keyword store cannot be deleted.
 
-AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. Vector-backed memory stores require Oracle AI Vector Search and an enabled embedding model.
+AI Optimizer uses [keyword search](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/get-started.html) for saved memory by default. Keyword search does not require an embedding model. To use semantic search, an administrator can create a [vector-backed memory store](https://docs.oracle.com/en/database/oracle/agent-memory/26.8/guide/api/stores.html) and select an enabled embedding model. Vector-backed memory stores require Oracle AI Vector Search.
 
-Run the following query as the application database user to check the Oracle Agent Memory cleanup job:
+Startup logs show whether the Oracle Agent Memory cleanup job is enabled and how much database storage Agent Memory has allocated. Run the following query as the application database user to check the job:
 
 ```sql
 SELECT enabled, state, last_start_date, next_run_date
@@ -130,6 +130,8 @@ FROM user_scheduler_jobs
 WHERE comments = 'OracleAgentMemory expired-record purge';
 ```
 
-Leave the Oracle Agent Memory database objects in place when upgrading or rolling back AI Optimizer. Startup and operational logs report database allocation and memory-operation outcomes without logging conversation content.
+If the job is disabled, verify the application database user has the `CREATE JOB` privilege and restart AI Optimizer Server.
+
+Leave the Oracle Agent Memory database objects in place when upgrading or rolling back AI Optimizer. Operational logs report memory-operation outcomes without logging conversation content.
 
 Each transactional event queue allocates its own partitioned storage. Provision and monitor tablespace for all three queues as well as the application tables, indexes, Agent Memory, and vector stores. Managing queues in other schemas requires separate database-wide privileges that AI Optimizer does not need.

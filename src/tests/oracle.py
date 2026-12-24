@@ -85,23 +85,12 @@ def _wait_for_ready(container, timeout: int = 300) -> None:
         logs = container.logs(tail=200).decode("utf-8", errors="ignore")
         if READY_LOG_MARKER in logs:
             try:
-                with (
-                    oracledb.connect(
-                        user=TEST_DB_CONFIG["db_username"],
-                        password=TEST_DB_CONFIG["db_password"],
-                        dsn=TEST_DB_CONFIG["db_dsn"],
-                    ) as connection,
-                    connection.cursor() as cursor,
+                with oracledb.connect(
+                    user=TEST_DB_CONFIG["db_username"],
+                    password=TEST_DB_CONFIG["db_password"],
+                    dsn=TEST_DB_CONFIG["db_dsn"],
                 ):
-                    cursor.execute(
-                        "SELECT COUNT(*) FROM user_queues WHERE name IN "
-                        "('AIO_JOB_WORK_QUEUE','AIO_JOB_WORK_EXCEPTION_QUEUE',"
-                        "'AIO_JOB_EVALUATION_QUEUE','AIO_JOB_EVAL_EXCEPTION_QUEUE',"
-                        "'AIO_SCHEDULE_TICK_QUEUE','AIO_SCHEDULE_TICK_EXCEPTION') "
-                        "AND TRIM(dequeue_enabled) = 'YES'"
-                    )
-                    if cursor.fetchone()[0] == 6:
-                        return
+                    return
             except oracledb.Error as exc:
                 last_error = exc
         time.sleep(5)

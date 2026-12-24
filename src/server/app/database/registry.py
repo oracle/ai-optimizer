@@ -232,5 +232,5 @@ async def init_core_database(
             raise
         if isinstance(exc, WorkQueueUnavailable):
             raise CoreDatabaseInitializationError(str(exc)) from None
-        LOGGER.error("CORE database %s failed; category=%s", stage, type(exc).__name__)
+        LOGGER.error("CORE database %s failed; category=%s: %s", stage, type(exc).__name__, exc)
         raise CoreDatabaseInitializationError(f"CORE database {stage} failed") from None
