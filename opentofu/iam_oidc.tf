@@ -101,11 +101,8 @@ resource "terraform_data" "authentication_validation" {
 data "oci_identity_domains_users" "optimizer_admin" {
   count         = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint = local.optimizer_identity_domain.url
-  user_filter = format(
-    "userName eq \"%s\"",
-    replace(local.optimizer_identity_domain_username, "\"", "\\\""),
-  )
-  provider = oci.home_region
+  user_filter   = "userName eq \"${replace(local.optimizer_identity_domain_username, "\"", "\\\"")}\""
+  provider      = oci.home_region
 }
 
 data "oci_identity_domains_setting" "optimizer" {
@@ -247,7 +244,7 @@ resource "oci_identity_domains_app" "optimizer" {
   count         = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint = local.optimizer_identity_domain.url
   schemas       = ["urn:ietf:params:scim:schemas:oracle:idcs:App"]
-  display_name  = format("%s AI Optimizer", local.label_prefix)
+  display_name  = "${local.label_prefix} AI Optimizer"
   description   = "OIDC client and resource server for AI Optimizer."
 
   based_on_template {
@@ -305,7 +302,7 @@ resource "oci_identity_domains_group" "optimizer_users" {
   count         = local.uses_oci_oidc ? 1 : 0
   idcs_endpoint = local.optimizer_identity_domain.url
   schemas       = ["urn:ietf:params:scim:schemas:core:2.0:Group"]
-  display_name  = format("AIO_%s_Users", replace(local.label_prefix, "/[^a-z0-9_.:-]/", "_"))
+  display_name  = "AIO_${replace(local.label_prefix, "/[^a-z0-9_.:-]/", "_")}_Users"
 
   members {
     type  = "User"

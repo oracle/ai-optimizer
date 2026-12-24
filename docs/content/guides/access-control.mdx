@@ -9,7 +9,7 @@ sidebar_position: 10
 
 AI Optimizer supports Oracle AI Database and OIDC authentication. Each deployment starts with an administrator identity.
 
-Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
+Changing the configured authority starts a fresh authentication realm in the existing installation. Setup removes users, sessions, authentication audit records, user workspaces, user-owned embedding jobs, automation jobs, schedules and notifications, and Agent Memory data. If memory cleanup has not completed, the realm reset stops before removing the identities. Shared deployment configuration, automation definitions, test sets, evaluations, and vector data remain. A switch from database authentication to OIDC also locks managed member database accounts before activating the new realm.
 
 Complete an authentication-authority rollout before admitting traffic. A Server replica whose configured authority differs from the persisted authority remains unready and does not accept authentication.
 
@@ -17,7 +17,7 @@ Complete an authentication-authority rollout before admitting traffic. A Server 
 
 The Oracle account configured by `AIO_DB_USERNAME` is the administrator. Database members require the `AIO_LOGIN_ROLE` data role.
 
-With the [end-user administration privileges](./database#authentication-member-administration), the administrator can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
+With the [end-user administration privileges](./database#provision-the-application-user), the administrator can create members, update profiles, lock or unlock accounts, and reset passwords from **Configuration → Users**.
 
 Agent Memory scopes local records to the verified application user. OCI IAM deployments add the database-enforced own-row policy described in [Agent Memory with OCI IAM and Autonomous AI Database](#agent-memory-with-oci-iam-and-autonomous-ai-database).
 

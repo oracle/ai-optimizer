@@ -61,13 +61,13 @@ locals {
   ]
   region_map      = { for r in data.oci_identity_regions.identity_regions.regions : r.name => r.key }
   image_region    = lookup(local.region_map, var.region)
-  repository_host = lower(format("%s.ocir.io", local.image_region))
-  repository_base = var.byo_ocir_url != "" ? var.byo_ocir_url : lower(format("%s/%s/%s", local.repository_host, var.namespace, var.label_prefix))
+  repository_host = lower("${local.image_region}.ocir.io")
+  repository_base = var.byo_ocir_url != "" ? var.byo_ocir_url : lower("${local.repository_host}/${var.namespace}/${var.label_prefix}")
 }
 
 // Cluster Details
 locals {
-  cluster_name = format("%s-k8s", var.label_prefix)
+  cluster_name = "${var.label_prefix}-k8s"
 
   // Compute Images
   compute_cpu_arch = (

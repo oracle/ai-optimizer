@@ -272,6 +272,19 @@ def api_get(
         return resp.json()
 
 
+def api_get_bytes(path: str, *, api_prefix: str = "/v1", timeout: int = 10) -> bytes:
+    """Fetch an authenticated bounded artifact response."""
+    base = _base_url(api_prefix)
+    url = f"{base}/{path.lstrip('/')}"
+    with (
+        _translate_transport_errors(url),
+        httpx.Client(headers=_request_headers(None), timeout=timeout, verify=verify_for_url(base)) as client,
+    ):
+        response = client.get(url)
+        response.raise_for_status()
+        return response.content
+
+
 def api_post(
     path: str,
     json: dict | list | None = None,

@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastmcp.server.dependencies import get_access_token
 
+from server.app.auth.job_principal import job_principal
 from server.app.auth.models import workspace_key
 from server.app.core.settings import (
     _apply_default_ll_model,
@@ -46,6 +47,10 @@ async def ensure_workspace(key: str) -> None:
 
 async def mcp_workspace_key(fallback: str) -> str:
     """Resolve the workspace owned by the active MCP principal."""
+    internal = job_principal.get()
+    if internal is not None:
+        await ensure_workspace(internal.workspace)
+        return internal.workspace
     token = get_access_token()
     if token is None or not token.client_id:
         return fallback

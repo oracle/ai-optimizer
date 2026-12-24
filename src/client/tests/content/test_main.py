@@ -131,6 +131,15 @@ class TestMainConnectionLogic:
         assert about_values[-1].endswith("User: Admin")
         assert all("Client:" not in value for value in about_values)
 
+    def test_navigation_includes_agents_page(self):
+        state = AttrDict({"optimizer_client": "test-123"})
+        valid_settings = {"database_configs": [], "model_configs": [], "client_settings": {}}
+
+        with patch("streamlit.Page") as page:
+            _import_main(state, get_settings_side_effect=[valid_settings])
+
+        assert any(call.kwargs.get("title") == "Agents" for call in page.call_args_list)
+
     def test_submitted_database_configuration_is_cleared_after_server_launch(self):
         state = AttrDict(
             {

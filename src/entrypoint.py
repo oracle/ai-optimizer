@@ -168,6 +168,12 @@ def setup_authentication() -> None:
     os.execvp(sys.executable, [sys.executable, "-m", "server.app.auth.setup"])
 
 
+def start_worker() -> None:
+    """Launch the standalone durable automation worker."""
+    print("Starting Optimizer Automation Worker")
+    os.execvp(sys.executable, [sys.executable, "-m", "server.app.automation.worker_main"])
+
+
 def start_managed_server(script_dir: Path) -> None:
     """Launch the Server with all-in-one authentication setup enabled."""
     start_server(script_dir, managed=True)
@@ -189,10 +195,12 @@ def main() -> None:
         start_client(script_dir)
     elif component == "auth-setup":
         setup_authentication()
+    elif component == "worker":
+        start_worker()
     elif component == "managed-server":
         start_managed_server(script_dir)
     else:
-        print("Usage: entrypoint.py [client|server|auth-setup|managed-server]", file=sys.stderr)
+        print("Usage: entrypoint.py [client|server|worker|auth-setup|managed-server]", file=sys.stderr)
         sys.exit(1)
 
 

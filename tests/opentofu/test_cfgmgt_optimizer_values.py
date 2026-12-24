@@ -33,6 +33,8 @@ K8S_MANIFEST_PATH = REPO_ROOT / "opentofu" / "modules" / "kubernetes" / "templat
 VM_VARIABLES_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "variables.tf"
 VM_COMPUTE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-compute.tpl"
 VM_DATABASE_TEMPLATE_PATH = REPO_ROOT / "opentofu" / "modules" / "vm" / "templates" / "cloudinit-database.tpl"
+HELM_DATABASE_TEMPLATE_PATH = REPO_ROOT / "helm" / "templates" / "server" / "database" / "init-configmap.yaml"
+TEST_DATABASE_BOOTSTRAP_PATH = REPO_ROOT / "src" / "tests" / "oracle_bootstrap.sql"
 BYO_URL = "iad.ocir.io/byo-namespace"
 COOKIE_SECRET = "cccccccccccccccccccccccccccccccc"
 
@@ -373,11 +375,34 @@ def test_vm_installs_app_then_prepares_database_before_binding_authentication():
     assert start.index("-m server.app.auth.setup") < start.index("systemctl start ai-optimizer.service")
 
 
-def test_vm_database_provisioning_grants_local_member_administration():
-    template = VM_DATABASE_TEMPLATE_PATH.read_text()
+def test_database_bootstraps_share_privilege_contract():
+    vm_bootstrap = VM_DATABASE_TEMPLATE_PATH.read_text()
+    helm_bootstrap = HELM_DATABASE_TEMPLATE_PATH.read_text()
+    test_bootstrap = TEST_DATABASE_BOOTSTRAP_PATH.read_text()
+
+    def provisioning_contract(sql: str) -> set[str]:
+        statements = set()
+        for line in sql.splitlines():
+            for prefix in ("GRANT ", "CREATE ROLE "):
+                if prefix not in line:
+                    continue
+                statement = line[line.index(prefix) :].rstrip("',;")
+                if "DBMS_CLOUD_" in statement:
+                    continue
+                statements.add(statement.replace('"$AIO_DB_USERNAME"', '"<APP_USER>"').replace('"&1"', '"<APP_USER>"'))
+        return statements
+
+    expected = provisioning_contract(test_bootstrap)
+    assert provisioning_contract(helm_bootstrap) == expected
+    assert provisioning_contract(vm_bootstrap) == expected
+
+    for bootstrap in (vm_bootstrap, helm_bootstrap, test_bootstrap):
+        assert "DBMS_AQADM TO" in bootstrap
+        assert "CREATE_TRANSACTIONAL_EVENT_QUEUE" not in bootstrap
 
     for privilege in ("CREATE END USER", "ALTER END USER", "DROP END USER"):
-        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in template
+        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in helm_bootstrap
+        assert f'GRANT {privilege} TO "$AIO_DB_USERNAME"' in vm_bootstrap
 
 
 @pytest.fixture(scope="module")

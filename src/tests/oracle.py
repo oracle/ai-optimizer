@@ -68,38 +68,11 @@ def _oracle_container() -> Generator:
 
 
 def _write_startup_scripts(temp_dir: Path) -> None:
-    sql_content = f"""
-    alter system set vector_memory_size=512M scope=spfile;
-
-    alter session set container=FREEPDB1;
-    CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 100M;
-    CREATE USER IF NOT EXISTS "{TEST_DB_CONFIG["db_username"]}" IDENTIFIED BY {TEST_DB_CONFIG["db_password"]}
-        DEFAULT TABLESPACE "USERS"
-        TEMPORARY TABLESPACE "TEMP";
-    GRANT "DB_DEVELOPER_ROLE" TO "{TEST_DB_CONFIG["db_username"]}";
-    ALTER USER "{TEST_DB_CONFIG["db_username"]}" DEFAULT ROLE ALL;
-    ALTER USER "{TEST_DB_CONFIG["db_username"]}" QUOTA UNLIMITED ON USERS;
-
-    GRANT CREATE DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT DROP DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT ALTER END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT DROP END USER TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE DATA GRANT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT ADMINISTER ANY DATA GRANT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER CONTEXT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT CREATE END USER SECURITY CONTEXT TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_DATA_ROLES TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_DATA_ROLE_GRANTS TO "{TEST_DB_CONFIG["db_username"]}";
-    GRANT SELECT ON DBA_END_USERS TO "{TEST_DB_CONFIG["db_username"]}";
-    CREATE ROLE AIO_DDS_ROLE;
-    GRANT CREATE SESSION TO AIO_DDS_ROLE;
-    GRANT AIO_DDS_ROLE TO "{TEST_DB_CONFIG["db_username"]}" WITH ADMIN OPTION;
-    GRANT GRANT ANY DATA ROLE TO "{TEST_DB_CONFIG["db_username"]}";
-
-    EXIT;
-    """
-
+    bootstrap = Path(__file__).with_name("oracle_bootstrap.sql").read_text(encoding="utf-8")
+    sql_content = "ALTER SYSTEM SET vector_memory_size=512M SCOPE=SPFILE;\n" + bootstrap
+    sql_content = sql_content.replace("&1", TEST_DB_CONFIG["db_username"])
+    sql_content = sql_content.replace("&2", TEST_DB_CONFIG["db_password"])
+    sql_content += "\nEXIT;\n"
     (temp_dir / "01_db_user.sql").write_text(sql_content, encoding="UTF-8")
 
 

@@ -8,6 +8,7 @@ for each configured database, then mounts a proxy onto the main MCP server.
 # spell-checker: ignore sqlcl fastmcp connmgr noupdates savepwd dbtools
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -56,8 +57,30 @@ _TYPE_COERCIONS: dict[str, tuple[type, type]] = {
 }
 
 _BOOL_STRINGS = {"true": True, "false": False, "1": True, "0": False}
-_ADMIN_TOOL_AUTH = require_roles("admin", extract=lambda claims: claims.get("roles", ()))
+_EXTERNAL_ADMIN_TOOL_AUTH = require_roles("admin", extract=lambda claims: claims.get("roles", ()))
+
+
+async def _admin_tool_auth(context) -> bool:
+    from server.app.auth.job_principal import job_principal  # noqa: PLC0415
+
+    principal = job_principal.get()
+    if principal is not None:
+        return principal.role == "admin"
+    result = _EXTERNAL_ADMIN_TOOL_AUTH(context)
+    return await result if inspect.isawaitable(result) else result
+
+
+_ADMIN_TOOL_AUTH = _admin_tool_auth
 _MEMBER_SQLCL_TOOLS = frozenset({"connect", "schema_information", "sql_run", "request_status"})
+
+
+def automation_tool_role(name: str) -> str:
+    """Return the deployment's role boundary for a published MCP tool name."""
+    if name.startswith("sqlcl_") and name.removeprefix("sqlcl_") not in _MEMBER_SQLCL_TOOLS:
+        return "admin"
+    return "member"
+
+
 _SQL_IGNORED = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\r\n]*|/\*.*?\*/", re.DOTALL)
 _BLOCKED_SQL_WORDS = frozenset(
     {
@@ -181,6 +204,11 @@ class _AuthorizedConnectTool(Tool):
 
 
 def _mcp_claims() -> dict[str, Any]:
+    from server.app.auth.job_principal import job_principal  # noqa: PLC0415
+
+    principal = job_principal.get()
+    if principal is not None:
+        return {"roles": [principal.role], "workspace": principal.workspace, "username": principal.username}
     token = get_access_token()
     claims = getattr(token, "claims", None)
     return claims if isinstance(claims, dict) else {}

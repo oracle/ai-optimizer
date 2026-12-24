@@ -26,13 +26,13 @@ def _normalize_server_url(server_url: str) -> str:
     return server_url.rstrip("/") + "/"
 
 
-def build_mcp_transport(server_url: str, api_key: str) -> StreamableHTTPTransport:
+def build_mcp_transport(server_url: str, api_key: str | None) -> StreamableHTTPTransport:
     """Create a StreamableHTTPTransport for the MCP server."""
 
     return StreamableHTTPTransport(
         name="mcp-transport",
         url=_normalize_server_url(server_url),
-        sensitive_headers={"Authorization": f"Bearer {api_key}"},
+        sensitive_headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
     )
 
 

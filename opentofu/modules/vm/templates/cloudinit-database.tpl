@@ -56,7 +56,9 @@ write_files:
         EXECUTE IMMEDIATE 'ALTER USER "$AIO_DB_USERNAME" QUOTA UNLIMITED ON ' || l_tblspace;
         EXECUTE IMMEDIATE 'GRANT DB_DEVELOPER_ROLE TO "$AIO_DB_USERNAME"';
         EXECUTE IMMEDIATE 'GRANT CREATE ROLE TO "$AIO_DB_USERNAME"';
+        EXECUTE IMMEDIATE 'GRANT CREATE JOB TO "$AIO_DB_USERNAME"';
         EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQ TO "$AIO_DB_USERNAME"';
+        EXECUTE IMMEDIATE 'GRANT EXECUTE ON SYS.DBMS_AQADM TO "$AIO_DB_USERNAME"';
         BEGIN
           EXECUTE IMMEDIATE 'GRANT EXECUTE ON DBMS_CLOUD_AI TO "$AIO_DB_USERNAME"';
           EXECUTE IMMEDIATE 'GRANT EXECUTE ON DBMS_CLOUD_PIPELINE TO "$AIO_DB_USERNAME"';
@@ -66,11 +68,7 @@ write_files:
         EXECUTE IMMEDIATE 'ALTER USER "$AIO_DB_USERNAME" DEFAULT ROLE ALL';
       END;
       /
-      -- Deep Data Security privileges (Oracle AI Database 26ai). Applied independently and tolerant
-      -- of failure, so provisioning continues unchanged on databases that do not support Deep Data
-      -- Security (each unsupported grant errors and is skipped). AIO_DDS_ROLE is a standard role
-      -- carrying CREATE SESSION: the app grants it to local data roles at creation, so end users
-      -- assigned those data roles can connect (connect-as). CREATE ROLE re-runs error harmlessly.
+      -- Deep Data Security privileges are optional across supported database configurations.
       BEGIN
         FOR g IN (SELECT column_value AS stmt FROM TABLE(sys.odcivarchar2list(
           'GRANT CREATE DATA ROLE TO "$AIO_DB_USERNAME"',
@@ -93,7 +91,7 @@ write_files:
           BEGIN
             EXECUTE IMMEDIATE g.stmt;
           EXCEPTION WHEN OTHERS THEN
-            DBMS_OUTPUT.PUT_LINE('Skipping (Deep Data Security unavailable?): ' || g.stmt || ' -> ' || SQLERRM);
+            DBMS_OUTPUT.PUT_LINE('Skipping optional Deep Data Security statement: ' || g.stmt || ' -> ' || SQLERRM);
           END;
         END LOOP;
       END;

@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 
+import oracledb
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastmcp.utilities.lifespan import combine_lifespans
@@ -26,6 +27,7 @@ from server.app.auth.oidc import initialize_oidc_authenticator
 from server.app.auth.repository import AuthAuthorityNotInitialized, verify_authority
 from server.app.auth.service import AuthAuthorityUnavailable, authenticator_ready
 from server.app.auth.setup import provision_authentication_authority
+from server.app.automation.factory import seed_factory_definitions
 from server.app.core.etc import apply_overlay, load_config_file
 from server.app.core.mcp import MCPOriginMiddleware, mcp
 from server.app.core.settings import _client_store, require_core_database_config, settings, validate_auth_configuration
@@ -178,6 +180,7 @@ async def lifespan(_app: FastAPI):
         await load_ollama_models()
         register_mcp_prompts()
         register_mcp_tools()
+        await seed_factory_definitions()
 
         # Persist after OCI loading so the saved GenAI overlay is retained.
         await persist_settings("CONFIGURED", is_current=True)
@@ -257,6 +260,12 @@ def create_managed_app() -> FastAPI:
 async def core_database_unavailable_handler(_request: Request, _exc: CoreDatabaseUnavailable) -> JSONResponse:
     """Translate required CORE dependency failures into a retryable response."""
     return JSONResponse(status_code=503, content={"detail": "CORE database is unavailable"})
+
+
+@app.exception_handler(oracledb.OperationalError)
+async def database_operational_error_handler(_request: Request, _exc: oracledb.OperationalError) -> JSONResponse:
+    """Report a temporary database connection failure without exposing connection details."""
+    return JSONResponse(status_code=503, content={"detail": "Database is unavailable"}, headers={"Retry-After": "5"})
 
 
 app.include_router(v1_router, prefix=API_PREFIX)

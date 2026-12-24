@@ -6,11 +6,12 @@ Giskard checks for testbed evaluation.
 """
 # spell-checker:ignore giskard litellm
 
-import json
 from typing import Any, cast
 
 import litellm
 from giskard.checks import Check, CheckResult, Scenario, Suite
+
+from server.app.models.judge import parse_judge_json
 
 CORRECTNESS_INPUT_TEMPLATE = """
 ### AGENT DESCRIPTION
@@ -42,17 +43,7 @@ def _record_value(record: Any, name: str, default: Any = None) -> Any:
 
 
 def _parse_json_object(content: str) -> dict:
-    start = content.find("{")
-    end = content.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("The judge returned invalid JSON")
-    try:
-        result = json.loads(content[start : end + 1])
-    except json.JSONDecodeError as ex:
-        raise ValueError("The judge returned invalid JSON") from ex
-    if not isinstance(result, dict):
-        raise ValueError("The judge returned an invalid result")
-    return result
+    return parse_judge_json(content)
 
 
 @Check.register("testbed_correctness")

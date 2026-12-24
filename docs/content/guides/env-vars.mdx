@@ -156,7 +156,45 @@ These variables configure the Server's required database connection. Username, p
 | `AIO_DB_DSN`             | Connection string or TNS alias                    | _(none)_ |
 | `AIO_DB_WALLET_PASSWORD` | Wallet password for mTLS connections              | _(none)_ |
 | `AIO_DB_WALLET_LOCATION` | Path to the wallet directory for mTLS connections | _(none)_ |
-| `AIO_DB_POOL_SIZE`       | Maximum database connection pool size             | `5`      |
+| `AIO_DB_POOL_SIZE`       | Maximum database connection pool size             | `6`      |
+
+`AIO_AUTOMATION_JOB_CONCURRENCY` limits concurrent steps per job across workers and defaults to `2`.
+
+#### Automation retention
+
+Workers periodically prune expired history for terminal jobs. These settings must be consistent across worker replicas. A value of `0` disables the corresponding cleanup.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AIO_AUTOMATION_EVENT_RETENTION_DAYS` | Age in days for job events | `30` |
+| `AIO_AUTOMATION_ARTIFACT_RETENTION_DAYS` | Age in days for job artifacts | `30` |
+| `AIO_AUTOMATION_JOB_RETENTION_DAYS` | Age in days for completed job metadata | `0` |
+
+#### Local automation sandbox
+
+The local Podman runner is disabled by default. Set `AIO_AUTOMATION_LOCAL_RUNNER_ENABLED=true` on both API and worker processes only where the worker can invoke Podman. Execution profiles must stay within these operator-configured limits:
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AIO_AUTOMATION_SANDBOX_MAX_CPU` | Maximum CPU allocation | `1` |
+| `AIO_AUTOMATION_SANDBOX_MAX_MEMORY_MB` | Maximum memory in MiB | `1024` |
+| `AIO_AUTOMATION_SANDBOX_MAX_PROCESSES` | Maximum processes | `64` |
+| `AIO_AUTOMATION_SANDBOX_MAX_WORKSPACE_MB` | Maximum workspace size in MiB | `1024` |
+| `AIO_AUTOMATION_SANDBOX_MAX_TIMEOUT_SECONDS` | Maximum execution time | `900` |
+| `AIO_AUTOMATION_SANDBOX_MAX_OUTPUT_MB` | Maximum output in MiB | `64` |
+
+#### Kubernetes automation sandbox
+
+Kubernetes execution is disabled until the operator configures dedicated namespaces and a sandbox node pool. The network plugin must enforce the namespaces' pre-existing deny-all or restricted egress policies. Set the API and worker values consistently; the Helm chart exposes these through `server.automation.kubernetesSandbox` and creates a separate worker service account and namespace-scoped Roles. It does not create namespaces, configure the CNI, or set kubelet PID limits.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `AIO_AUTOMATION_KUBERNETES_RUNNER_ENABLED` | Enable Kubernetes sandbox execution | `false` |
+| `AIO_AUTOMATION_KUBERNETES_NETWORK_ENFORCED` | Operator confirms that the configured namespace policies are enforced | `false` |
+| `AIO_AUTOMATION_KUBERNETES_ISOLATED_NAMESPACE` | Dedicated namespace with deny-all sandbox networking | _(none)_ |
+| `AIO_AUTOMATION_KUBERNETES_RESTRICTED_NAMESPACE` | Separate dedicated namespace with operator-defined restricted egress | _(none)_ |
+| `AIO_AUTOMATION_KUBERNETES_NODE_LABEL` | Node label key with value `true`, selecting the sandbox node pool | _(none)_ |
+| `AIO_AUTOMATION_KUBERNETES_POD_PIDS_LIMIT` | Kubelet per-pod PID ceiling configured on every sandbox node | `0` |
 
 #### Agent Memory with OCI IAM
 

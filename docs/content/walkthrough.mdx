@@ -8,6 +8,7 @@ sidebar_position: 10
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import DatabaseUserProvisioning from './_assets/partials/database-user-provisioning.mdx';
 import LocalContainer from './_assets/partials/local-container.mdx';
 import OracleAiDatabaseFree from './_assets/partials/oracle-ai-database-free.mdx';
 
@@ -180,30 +181,9 @@ The **AI Optimizer** provides a full harness for experimenting with language-mod
 AI Vector Search in Oracle AI Database provides the ability to store and query private business data using a natural language interface. The **AI Optimizer** uses these capabilities to ground model responses via Retrieval-Augmented Generation (**RAG**). [Oracle AI Database Free](https://www.oracle.com/database/free/get-started/) provides an ideal, no-cost vector store for this walkthrough.
 
 <OracleAiDatabaseFree />
-   5. Create a [database user](./guides/database#database-user) for the walkthrough:
+   5. [Provision the database user](./guides/database#provision-the-application-user) with `c_user_name` set to `WALKTHROUGH` and `c_user_password` set to `OrA_41_OpTIMIZER`.
 
-      ```bash
-      podman exec -it ai-optimizer-db sqlplus '/ as sysdba'
-      ```
-
-      ```sql
-      alter session set container=FREEPDB1;
-
-      CREATE TABLESPACE IF NOT EXISTS USERS DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users_01.dbf' SIZE 100M;
-      CREATE USER "WALKTHROUGH" IDENTIFIED BY OrA_41_OpTIMIZER
-         DEFAULT TABLESPACE "USERS"
-         TEMPORARY TABLESPACE "TEMP";
-      GRANT "DB_DEVELOPER_ROLE" TO "WALKTHROUGH";
-      GRANT CREATE ROLE TO "WALKTHROUGH";
-      GRANT EXECUTE ON SYS.DBMS_AQ TO "WALKTHROUGH"'
-      ALTER USER "WALKTHROUGH" DEFAULT ROLE ALL;
-      ALTER USER "WALKTHROUGH" QUOTA UNLIMITED ON USERS;
-      -- For Deep Data Security
-      CREATE ROLE AIO_DDS_ROLE;
-      GRANT CREATE SESSION TO AIO_DDS_ROLE;
-      GRANT AIO_DDS_ROLE TO "WALKTHROUGH" WITH ADMIN OPTION;
-      EXIT;
-      ```
+      <DatabaseUserProvisioning />
 
 ## Configuration
 

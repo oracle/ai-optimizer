@@ -32,7 +32,8 @@ def _restore_settings_state():
     saved_models = list(settings.model_configs)
     saved_dbs = list(settings.database_configs)
     saved_cs = settings.client_settings.model_copy(deep=True)
-    yield
+    with patch(f"{MODULE}.seed_factory_definitions", new_callable=AsyncMock):
+        yield
     settings.model_configs = saved_models
     settings.database_configs = saved_dbs
     settings.client_settings = saved_cs

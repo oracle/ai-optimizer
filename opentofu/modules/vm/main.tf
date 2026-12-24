@@ -5,7 +5,7 @@
 // Loadbalancer
 resource "oci_load_balancer_backend_set" "client_lb_backend_set" {
   load_balancer_id = var.lb_id
-  name             = format("%s-client-lbbs", var.label_prefix)
+  name             = "${var.label_prefix}-client-lbbs"
   policy           = "LEAST_CONNECTIONS"
   health_checker {
     port                = local.streamlit_client_port
@@ -20,7 +20,7 @@ resource "oci_load_balancer_backend_set" "client_lb_backend_set" {
 
 resource "oci_load_balancer_backend_set" "server_lb_backend_set" {
   load_balancer_id = var.lb_id
-  name             = format("%s-server-lbbs", var.label_prefix)
+  name             = "${var.label_prefix}-server-lbbs"
   policy           = "LEAST_CONNECTIONS"
   health_checker {
     port                = local.fastapi_server_port
@@ -35,7 +35,7 @@ resource "oci_load_balancer_backend_set" "server_lb_backend_set" {
 
 resource "oci_load_balancer_rule_set" "client_headers" {
   load_balancer_id = var.lb_id
-  name             = format("%s_client_headers", var.label_prefix)
+  name             = "${var.label_prefix}_client_headers"
 
   items {
     action                       = "HTTP_HEADER"
@@ -45,7 +45,7 @@ resource "oci_load_balancer_rule_set" "client_headers" {
 
 resource "oci_load_balancer_listener" "client_https_lb_listener" {
   load_balancer_id         = var.lb_id
-  name                     = format("%s-client-https-lb-listener", var.label_prefix)
+  name                     = "${var.label_prefix}-client-https-lb-listener"
   default_backend_set_name = oci_load_balancer_backend_set.client_lb_backend_set.name
   port                     = var.lb_client_https_port
   protocol                 = "HTTP"
@@ -62,7 +62,7 @@ resource "oci_load_balancer_listener" "client_https_lb_listener" {
 
 resource "oci_load_balancer_listener" "server_https_lb_listener" {
   load_balancer_id         = var.lb_id
-  name                     = format("%s-server-https-lb-listener", var.label_prefix)
+  name                     = "${var.label_prefix}-server-https-lb-listener"
   default_backend_set_name = oci_load_balancer_backend_set.server_lb_backend_set.name
   port                     = var.lb_server_https_port
   protocol                 = "HTTP"
@@ -93,7 +93,7 @@ resource "oci_load_balancer_backend" "server_lb_backend" {
 // Compute Instance
 resource "oci_core_instance" "instance" {
   compartment_id      = var.compartment_id
-  display_name        = format("%s-compute", var.label_prefix)
+  display_name        = "${var.label_prefix}-compute"
   availability_domain = var.availability_domains[0]
   shape               = local.vm_compute_shape
   dynamic "shape_config" {

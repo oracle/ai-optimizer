@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from time import monotonic
 from typing import Any, NoReturn
@@ -70,6 +70,7 @@ from .security import MemorySecurityContextResolver, memory_end_user_name
 AGENT_ID = "AI_OPTIMIZER"
 LOGGER = logging.getLogger(__name__)
 _TURN_ID_NAMESPACE = UUID("1694e15c-ab7c-44c7-936a-7b819bd3bb18")
+_JOB_THREAD_NAMESPACE = UUID("0087f267-0ca3-4c56-aa61-ef279ca53ce0")
 _CONTEXT_MAX_RESULTS = 5
 _CONTEXT_TOKEN_BUDGET = 2_000
 _CONTEXT_QUERY_MAX_CHARS = 16_384
@@ -398,6 +399,56 @@ class AgentMemoryService:
         )
         async with self._operation(scope):
             await run_memory_operation("history_read", lambda: self._thread(scope, ensure_exists=True))
+        return scope
+
+    async def resolve_job_scope(
+        self, user_id: UUID, memory_store_id: str, *, step_id: UUID | None = None
+    ) -> MemoryScope:
+        """Resolve a worker-owned scope from a revalidated persisted job owner."""
+        state = next((item for item in self._lifecycle.stores if item.config.memory_store_id == memory_store_id), None)
+        if state is None or not state.available:
+            raise AgentMemoryUnavailableError("The selected memory store is unavailable")
+        security_context = None
+        if self._own_row_policy_enabled:
+            resolver = self._security_context_resolver
+            if not isinstance(resolver, MemorySecurityContextResolver):
+                raise AgentMemoryForbiddenError("A worker database security context is required")
+            security_context = await resolver.for_user(user_id)
+            await self._lifecycle.ensure_end_user(user_id, memory_store_id)
+        async with self._lifecycle.metadata_pool.acquire() as conn:
+            active = await get_or_create_active_thread(conn, user_id, memory_store_id)
+        scope = MemoryScope.create(
+            user_id=user_id,
+            memory_store_id=memory_store_id,
+            active_thread=active,
+            seal=self._scope_seal,
+            end_user_security_context=security_context,
+            memory_user_id=self._memory_user_id(user_id),
+        )
+        async with self._operation(scope):
+            if step_id is None:
+                await run_memory_operation("history_read", lambda: self._thread(scope, ensure_exists=True))
+            else:
+                thread_id = str(uuid5(_JOB_THREAD_NAMESPACE, f"{user_id}:{memory_store_id}:{step_id}"))
+                scope = MemoryScope.create(
+                    user_id=user_id,
+                    memory_store_id=memory_store_id,
+                    active_thread=replace(active, thread_id=thread_id),
+                    seal=self._scope_seal,
+                    end_user_security_context=security_context,
+                    memory_user_id=self._memory_user_id(user_id),
+                )
+                client = await self._client(scope)
+                try:
+                    await client.get_thread_async(thread_id)
+                except KeyError:
+                    try:
+                        await client.create_thread_async(
+                            thread_id=thread_id, user_id=scope.memory_user_id, agent_id=scope.agent_id
+                        )
+                    except Exception:
+                        await client.get_thread_async(thread_id)
+                await self._thread(scope)
         return scope
 
     async def list_stores(self, context: AuthContext) -> tuple[MemoryStoreSummary, ...]:
